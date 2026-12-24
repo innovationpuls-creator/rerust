@@ -9,15 +9,19 @@
     <title>创剧 CineForge</title>
     <script>
 // Tauri v2 compatibility shim for Electron tudouApp bridge
-(function(){'use strict';var I=window.__TAURI_INTERNALS__;if(!I){console.warn('Tauri IPC not available');window.tudouApp={screenplay:{},seedance:{},on:function(){return function(){}}};return}
+(function(){'use strict';var I=window.__TAURI_INTERNALS__;var PREVIEW_AUTH_ERROR='请在 CineForge 桌面客户端中登录或注册（当前为浏览器静态预览，无法访问本地数据库）';var _fetch=window.fetch;
+function syncAuthState(token,refreshToken,emit){var tok=token||'';var ref=refreshToken||'';window.__CINEFORGE_AUTH__={token:tok,refreshToken:ref};if(ref){try{localStorage.setItem('cineforge_refresh_token',ref)}catch(_){}}if(emit){try{window.dispatchEvent(new CustomEvent('cineforge:auth-changed',{detail:{token:tok,refreshToken:ref}}))}catch(_){}}}
+function authErrorResp(msg,isRefresh){return new Response(JSON.stringify({error:msg}),{status:isRefresh?401:400,headers:{'Content-Type':'application/json'}})}
+window.__CINEFORGE_AUTH__={token:'',refreshToken:''};
+window.fetch=function(u,i){var url=typeof u==='string'?u:(u&&u.url?u.url:String(u));if(url&&url.indexOf('150.158.54.16/api/auth')>=0){var opts=i||{};var body={};try{body=JSON.parse(opts.body||'{}')}catch(_){}var isRefresh=url.indexOf('/refresh')>=0;if(!I)return Promise.resolve(authErrorResp(PREVIEW_AUTH_ERROR,isRefresh));var p;if(url.indexOf('/login')>=0)p=invoke('auth_login',{username:body.username,password:body.password});else if(url.indexOf('/register')>=0)p=invoke('auth_register',{username:body.username,password:body.password,email:body.email||''});else if(isRefresh)p=invoke('auth_refresh',{refreshToken:body.refreshToken});else p=Promise.reject('Unknown auth endpoint');
+return p.then(function(d){var hasErr=Boolean(d&&d.error);if(!hasErr&&d&&d.token){syncAuthState(d.token,d.refreshToken,false)}var status=hasErr?(isRefresh?401:400):200;return new Response(JSON.stringify(d),{status:status,headers:{'Content-Type':'application/json'}})}).catch(function(e){return new Response(JSON.stringify({error:'网络错误: '+e}),{status:502,headers:{'Content-Type':'application/json'}})})}
+return _fetch.call(this,u,i)}
+if(!I){console.warn('Tauri IPC not available');window.tudouApp={setAuthToken:function(token,refreshToken){syncAuthState(token,refreshToken,true);return Promise.resolve()},getCurrentUser:function(){return Promise.resolve({error:PREVIEW_AUTH_ERROR})},logout:function(){syncAuthState('','',true);return Promise.resolve({ok:true})},changePassword:function(){return Promise.resolve({error:PREVIEW_AUTH_ERROR})},resetPassword:function(){return Promise.resolve({error:PREVIEW_AUTH_ERROR})},listLocalAccounts:function(){return Promise.resolve([])},screenplay:{},seedance:{},on:function(){return function(){}}};return}
 function invoke(c,a){return I.invoke(c,a||{})}
 function toJsonStr(v){return typeof v==='string'?v:JSON.stringify(v===void 0||v===null?[]:v)}
 function listen(e,h){var unlistenFn=null,disposed=false;var id=I.transformCallback(function(d){if(!disposed)h(d&&d.payload!==void 0?d.payload:d)});invoke('plugin:event|listen',{event:e,target:{kind:'Any'},handler:id}).then(function(eid){if(disposed){invoke('plugin:event|unlisten',{event:e,eventId:eid}).catch(function(){})}else{unlistenFn=function(){invoke('plugin:event|unlisten',{event:e,eventId:eid}).catch(function(){})}}}).catch(function(){});return function(){disposed=true;if(unlistenFn)unlistenFn()}}
-function onEvent(e,h){return listen(e,function(d){h(d&&d.payload!==void 0?d.payload:d)})}
-// Auth fetch proxy: intercept calls to 150.158.54.16/api/auth and route through IPC
-var _fetch=window.fetch;window.fetch=function(u,i){var url=typeof u==='string'?u:(u&&u.url?u.url:String(u));if(url&&url.indexOf('150.158.54.16/api/auth')>=0){var opts=i||{};var body={};try{body=JSON.parse(opts.body||'{}')}catch(_){}var isRefresh=url.indexOf('/refresh')>=0;var p;if(url.indexOf('/login')>=0)p=invoke('auth_login',{username:body.username,password:body.password});else if(url.indexOf('/register')>=0)p=invoke('auth_register',{username:body.username,password:body.password,email:body.email||''});else if(isRefresh)p=invoke('auth_refresh',{refreshToken:body.refreshToken});else p=Promise.reject('Unknown auth endpoint');
-return p.then(function(d){var status=(d&&d.error)?(isRefresh?401:400):200;return new Response(JSON.stringify(d),{status:status,headers:{'Content-Type':'application/json'}})}).catch(function(e){return new Response(JSON.stringify({error:'网络错误: '+e}),{status:502,headers:{'Content-Type':'application/json'}})})}
-return _fetch.call(this,u,i)}
+function onEvent(e,h){return listen(e,h)}
+var _open=window.open;window.open=function(u,t,f){var url=typeof u==='string'?u:(u?String(u):'');if(/^https?:\/\//i.test(url)){invoke('plugin:shell|open',{path:url}).catch(function(err){console.warn('plugin:shell|open failed:',err);if(_open){try{_open.call(window,url,t,f)}catch(_){}}});return null}return _open?_open.call(window,u,t,f):null};
 window.tudouApp={
 getAppVersion:function(){return invoke('get_version')},
 getAppSettings:function(){return invoke('get_app_settings')},
@@ -58,7 +62,12 @@ getOutline:function(taskId){return invoke('get_outline',{taskId:taskId})},
 getProjects:function(){return invoke('get_projects')},
 renameProject:function(projectId,newName){return invoke('rename_project',{projectId:projectId,newName:newName})},
 deleteProject:function(projectId){return invoke('delete_project',{projectId:projectId})},
-setAuthToken:function(token,refreshToken){return invoke('set_auth_token',{token:token||'',refreshToken:refreshToken||''})},
+setAuthToken:function(token,refreshToken){var tok=token||'';var ref=refreshToken||'';syncAuthState(tok,ref,true);return invoke('set_auth_token',{token:tok,refreshToken:ref})},
+getCurrentUser:function(token){return invoke('auth_get_current_user',{token:token||null})},
+logout:function(token,refreshToken){return invoke('auth_logout',{token:token||null,refreshToken:refreshToken||null})},
+changePassword:function(currentPassword,newPassword,token){return invoke('auth_change_password',{token:token||null,currentPassword:currentPassword,newPassword:newPassword})},
+resetPassword:function(username,email,newPassword){return invoke('auth_reset_password',{username:username,email:email,newPassword:newPassword})},
+listLocalAccounts:function(){return invoke('auth_list_local_accounts')},
 onScriptGenerationChunk:function(fn){return onEvent('script:stream-chunk',fn)},
 onSessionExpired:function(fn){return onEvent('auth:session-expired',fn)},
 selectTextFile:function(){return invoke('select_text_file')},
@@ -97,8 +106,10 @@ on:function(e,cb){return onEvent(e,cb)}}})();
 </script>
     <script type="module" crossorigin src="./assets/index-Cg69QKQS.js"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-BgRjVoSc.css">
+    <link rel="stylesheet" href="./cineforge-runtime.css">
   </head>
   <body>
     <div id="root"></div>
+    <script defer src="./cineforge-runtime.js"></script>
   </body>
 </html>
