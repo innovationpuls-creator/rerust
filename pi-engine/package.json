@@ -1,0 +1,15 @@
+{
+  "name": "cineforge-pi-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Managed local Node ESM sidecar powered by @mariozechner/pi-ai",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "^0.73.1"
+  }
+}
