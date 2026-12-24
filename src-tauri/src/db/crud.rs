@@ -55,6 +55,7 @@ fn delete_script_task_children(tx: &Transaction<'_>, task_id: &str) -> Result<()
         "prompt_output_records",
         "seedance_analysis",
         "seedance_units",
+        "media_generations",
     ] {
         tx.execute(&format!("DELETE FROM {} WHERE task_id = ?1", tbl), params![task_id])
             .map_err(|e| e.to_string())?;
@@ -2806,6 +2807,924 @@ pub fn get_pi_context(conn: &Connection, session_key: &str) -> Option<serde_json
     .ok()
 }
 
+// ── Media Generations & Project Archive Export/Import ──
+
+fn opt_non_empty_str(val: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = val.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn json_text_or_default(val: &serde_json::Value, json_key: &str, raw_key: &str, default: &str) -> String {
+    if let Some(v) = val.get(json_key) {
+        if let Some(s) = v.as_str() {
+            return s.to_string();
+        }
+        if !v.is_null() {
+            return v.to_string();
+        }
+    }
+    if let Some(v) = val.get(raw_key) {
+        if let Some(s) = v.as_str() {
+            return s.to_string();
+        }
+        if !v.is_null() {
+            return v.to_string();
+        }
+    }
+    default.to_string()
+}
+
+fn row_to_media_generation(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "id": row.get::<_, String>(0)?,
+        "kind": row.get::<_, String>(1)?,
+        "taskId": row.get::<_, Option<String>>(2)?,
+        "unitIndex": row.get::<_, Option<i64>>(3)?,
+        "prompt": row.get::<_, String>(4)?,
+        "model": row.get::<_, Option<String>>(5)?,
+        "provider": row.get::<_, Option<String>>(6)?,
+        "status": row.get::<_, String>(7)?,
+        "jobId": row.get::<_, Option<String>>(8)?,
+        "filePath": row.get::<_, Option<String>>(9)?,
+        "dataUrl": row.get::<_, Option<String>>(10)?,
+        "videoUrl": row.get::<_, Option<String>>(11)?,
+        "mimeType": row.get::<_, Option<String>>(12)?,
+        "errorMessage": row.get::<_, Option<String>>(13)?,
+        "createdAt": row.get::<_, String>(14)?,
+        "updatedAt": row.get::<_, String>(15)?,
+    }))
+}
+
+pub fn save_media_generation(
+    conn: &Connection,
+    record: &serde_json::Value,
+) -> Result<(), String> {
+    let job_id = opt_non_empty_str(record, &["jobId", "job_id"]);
+    let id = opt_non_empty_str(record, &["id"])
+        .or_else(|| job_id.clone())
+        .unwrap_or_else(uuid);
+    let file_path = opt_non_empty_str(record, &["filePath", "file_path"]);
+    let data_url = opt_non_empty_str(record, &["dataUrl", "data_url"]);
+    let video_url = opt_non_empty_str(record, &["videoUrl", "video_url"]);
+    let mime_type = opt_non_empty_str(record, &["mimeType", "mime_type"]);
+    let error_message = opt_non_empty_str(record, &["errorMessage", "error_message", "error"]);
+
+    let kind = opt_non_empty_str(record, &["kind"]).unwrap_or_else(|| {
+        if video_url.is_some() || job_id.is_some() {
+            "video".to_string()
+        } else {
+            "image".to_string()
+        }
+    });
+    let task_id = opt_non_empty_str(record, &["taskId", "task_id"]);
+    let unit_index = value_as_i64(record.get("unitIndex").or_else(|| record.get("unit_index")));
+    let prompt = record
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let model = opt_non_empty_str(record, &["model"]);
+    let provider = opt_non_empty_str(record, &["provider"]);
+    let status = opt_non_empty_str(record, &["status"]).unwrap_or_else(|| {
+        if kind == "video" && video_url.is_none() && file_path.is_none() {
+            "queued".to_string()
+        } else {
+            "completed".to_string()
+        }
+    });
+    let ts_now = now();
+    let created_at = opt_non_empty_str(record, &["createdAt", "created_at"])
+        .unwrap_or_else(|| ts_now.clone());
+    let updated_at = opt_non_empty_str(record, &["updatedAt", "updated_at"]).unwrap_or(ts_now);
+
+    conn.execute(
+        "INSERT INTO media_generations (
+            id, kind, task_id, unit_index, prompt, model, provider, status,
+            job_id, file_path, data_url, video_url, mime_type, error_message,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            task_id = COALESCE(excluded.task_id, media_generations.task_id),
+            unit_index = COALESCE(excluded.unit_index, media_generations.unit_index),
+            prompt = CASE WHEN excluded.prompt != '' THEN excluded.prompt ELSE media_generations.prompt END,
+            model = COALESCE(excluded.model, media_generations.model),
+            provider = COALESCE(excluded.provider, media_generations.provider),
+            status = excluded.status,
+            job_id = COALESCE(excluded.job_id, media_generations.job_id),
+            file_path = COALESCE(excluded.file_path, media_generations.file_path),
+            data_url = COALESCE(excluded.data_url, media_generations.data_url),
+            video_url = COALESCE(excluded.video_url, media_generations.video_url),
+            mime_type = COALESCE(excluded.mime_type, media_generations.mime_type),
+            error_message = excluded.error_message,
+            updated_at = excluded.updated_at",
+        params![
+            id,
+            kind,
+            task_id,
+            unit_index,
+            prompt,
+            model,
+            provider,
+            status,
+            job_id,
+            file_path,
+            data_url,
+            video_url,
+            mime_type,
+            error_message,
+            created_at,
+            updated_at,
+        ],
+    )
+    .map_err(|e| format!("save_media_generation failed: {}", e))?;
+
+    Ok(())
+}
+
+pub fn update_media_generation_status(
+    conn: &Connection,
+    job_id: &str,
+    status_payload: &serde_json::Value,
+) -> Result<(), String> {
+    let trimmed_job_id = job_id.trim();
+    if trimmed_job_id.is_empty() {
+        return Err("job_id cannot be empty".to_string());
+    }
+
+    let status = opt_non_empty_str(status_payload, &["status"]);
+    let file_path = opt_non_empty_str(status_payload, &["filePath", "file_path"]);
+    let data_url = opt_non_empty_str(status_payload, &["dataUrl", "data_url"]);
+    let video_url = opt_non_empty_str(status_payload, &["videoUrl", "video_url"]);
+    let mime_type = opt_non_empty_str(status_payload, &["mimeType", "mime_type"]);
+    let has_explicit_error = status_payload.get("errorMessage").is_some()
+        || status_payload.get("error_message").is_some()
+        || status_payload.get("error").is_some();
+    let error_message = opt_non_empty_str(status_payload, &["errorMessage", "error_message", "error"]);
+    let clear_error = if (has_explicit_error && error_message.is_none())
+        || matches!(status.as_deref(), Some("completed" | "done" | "succeeded"))
+    {
+        1i64
+    } else {
+        0i64
+    };
+
+    conn.execute(
+        "UPDATE media_generations
+         SET status = COALESCE(?1, status),
+             file_path = COALESCE(?2, file_path),
+             data_url = COALESCE(?3, data_url),
+             video_url = COALESCE(?4, video_url),
+             mime_type = COALESCE(?5, mime_type),
+             error_message = CASE
+                 WHEN ?6 = 1 THEN NULL
+                 WHEN ?7 IS NOT NULL THEN ?7
+                 ELSE error_message
+             END,
+             updated_at = ?8
+         WHERE job_id = ?9 OR id = ?9",
+        params![
+            status,
+            file_path,
+            data_url,
+            video_url,
+            mime_type,
+            clear_error,
+            error_message,
+            now(),
+            trimmed_job_id,
+        ],
+    )
+    .map_err(|e| format!("update_media_generation_status failed: {}", e))?;
+
+    Ok(())
+}
+
+pub fn list_media_generations(
+    conn: &Connection,
+    kind: Option<&str>,
+    task_id: Option<&str>,
+) -> Vec<serde_json::Value> {
+    let clean_kind = kind.map(str::trim).filter(|s| !s.is_empty());
+    let clean_task_id = task_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let sql = "SELECT id, kind, task_id, unit_index, prompt, model, provider, status,
+                      job_id, file_path, data_url, video_url, mime_type, error_message,
+                      created_at, updated_at
+               FROM media_generations
+               WHERE (?1 IS NULL OR kind = ?1)
+                 AND (?2 IS NULL OR task_id = ?2)
+               ORDER BY created_at DESC, rowid DESC
+               LIMIT 200";
+
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("list_media_generations prepare failed: {}", e);
+            return Vec::new();
+        }
+    };
+    let rows = match stmt.query_map(params![clean_kind, clean_task_id], row_to_media_generation) {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("list_media_generations query failed: {}", e);
+            return Vec::new();
+        }
+    };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+pub fn delete_media_generation(conn: &Connection, id: &str) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("媒体记录 ID 不能为空".to_string());
+    }
+    conn.execute("DELETE FROM media_generations WHERE id = ?1", params![trimmed])
+        .map_err(|e| format!("delete_media_generation failed: {}", e))?;
+    Ok(())
+}
+
+fn find_matching_screenplay_project(
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+) -> serde_json::Value {
+    let recent = crate::services::screenplay_store::list_recent_projects(100);
+    for item in recent {
+        let Some(sp_id) = item.get("projectId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(rec) = crate::services::screenplay_store::load_project(sp_id) else {
+            continue;
+        };
+        let task_match = task_id.is_some() && rec.linked_script_task_id.as_deref() == task_id;
+        let project_match = project_id == Some(rec.project_id.as_str());
+        if task_match || project_match {
+            if let Ok(val) = serde_json::to_value(&rec) {
+                return val;
+            }
+        }
+    }
+    serde_json::Value::Null
+}
+
+pub fn export_project_archive(
+    conn: &Connection,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let req_project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let req_task_id = task_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if req_project_id.is_none() && req_task_id.is_none() {
+        return Err("请提供 projectId 或 taskId 以导出项目归档".to_string());
+    }
+
+    let mut resolved_project_id: Option<String> = req_project_id.map(String::from);
+    let mut resolved_task_id: Option<String> = req_task_id.map(String::from);
+
+    if let Some(tid) = resolved_task_id.as_deref() {
+        if resolved_project_id.is_none() {
+            resolved_project_id = conn
+                .query_row(
+                    "SELECT project_id FROM script_tasks WHERE id = ?1",
+                    params![tid],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok();
+        }
+    } else if let Some(pid) = resolved_project_id.as_deref() {
+        resolved_task_id = conn
+            .query_row(
+                "SELECT id FROM script_tasks WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                params![pid],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+    }
+
+    let project = resolved_project_id
+        .as_deref()
+        .and_then(|pid| {
+            conn.query_row(
+                "SELECT id, name, module_type, status, created_at, updated_at
+                 FROM projects WHERE id = ?1",
+                params![pid],
+                |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                        "moduleType": row.get::<_, String>(2)?,
+                        "status": row.get::<_, String>(3)?,
+                        "createdAt": row.get::<_, String>(4)?,
+                        "updatedAt": row.get::<_, String>(5)?,
+                    }))
+                },
+            )
+            .ok()
+        })
+        .unwrap_or(serde_json::Value::Null);
+
+    let script_task = resolved_task_id
+        .as_deref()
+        .and_then(|tid| {
+            conn.query_row(
+                "SELECT id, project_id, mode, input_summary, genre, style, duration, stage, created_at, updated_at
+                 FROM script_tasks WHERE id = ?1",
+                params![tid],
+                |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "projectId": row.get::<_, String>(1)?,
+                        "mode": row.get::<_, String>(2)?,
+                        "inputSummary": row.get::<_, Option<String>>(3)?,
+                        "genre": row.get::<_, Option<String>>(4)?,
+                        "style": row.get::<_, Option<String>>(5)?,
+                        "duration": row.get::<_, Option<String>>(6)?,
+                        "stage": row.get::<_, String>(7)?,
+                        "createdAt": row.get::<_, String>(8)?,
+                        "updatedAt": row.get::<_, String>(9)?,
+                    }))
+                },
+            )
+            .ok()
+        })
+        .unwrap_or(serde_json::Value::Null);
+
+    if project.is_null() && script_task.is_null() {
+        return Err("未找到对应的项目或剧本任务，无法导出归档".to_string());
+    }
+
+    let script_outputs: Vec<serde_json::Value> = resolved_task_id
+        .as_deref()
+        .map(|tid| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, task_id, characters_json, plot_outline, script_body, hook_opening, storyboard_base, raw_response, created_at
+                 FROM script_outputs WHERE task_id = ?1 ORDER BY created_at DESC",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![tid], |row| {
+                Ok(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "taskId": row.get::<_, String>(1)?,
+                    "charactersJson": row.get::<_, Option<String>>(2)?,
+                    "plotOutline": row.get::<_, Option<String>>(3)?,
+                    "scriptBody": row.get::<_, Option<String>>(4)?,
+                    "hookOpening": row.get::<_, Option<String>>(5)?,
+                    "storyboardBase": row.get::<_, Option<String>>(6)?,
+                    "rawResponse": row.get::<_, Option<String>>(7)?,
+                    "createdAt": row.get::<_, String>(8)?,
+                }))
+            }) else {
+                return Vec::new();
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        })
+        .unwrap_or_default();
+
+    let assets: Vec<serde_json::Value> = resolved_task_id
+        .as_deref()
+        .map(|tid| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, task_id, asset_type, asset_data_json, created_at
+                 FROM asset_records WHERE task_id = ?1 ORDER BY created_at ASC",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![tid], |row| {
+                let raw: String = row.get(3)?;
+                let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+                Ok(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "taskId": row.get::<_, String>(1)?,
+                    "assetType": row.get::<_, String>(2)?,
+                    "assetDataJson": raw,
+                    "assetData": parsed,
+                    "createdAt": row.get::<_, String>(4)?,
+                }))
+            }) else {
+                return Vec::new();
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        })
+        .unwrap_or_default();
+
+    let seedance_analysis = resolved_task_id
+        .as_deref()
+        .and_then(|tid| {
+            conn.query_row(
+                "SELECT task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at
+                 FROM seedance_analysis WHERE task_id = ?1",
+                params![tid],
+                |row| {
+                    Ok(serde_json::json!({
+                        "taskId": row.get::<_, String>(0)?,
+                        "paragraphIndexJson": row.get::<_, String>(1)?,
+                        "structureType": row.get::<_, Option<String>>(2)?,
+                        "emotionMapJson": row.get::<_, String>(3)?,
+                        "unitsPlanJson": row.get::<_, String>(4)?,
+                        "totalSec": row.get::<_, Option<i64>>(5)?,
+                        "totalUnits": row.get::<_, Option<i64>>(6)?,
+                        "createdAt": row.get::<_, String>(7)?,
+                        "updatedAt": row.get::<_, String>(8)?,
+                    }))
+                },
+            )
+            .ok()
+        })
+        .unwrap_or(serde_json::Value::Null);
+
+    let seedance_units: Vec<serde_json::Value> = resolved_task_id
+        .as_deref()
+        .map(|tid| {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, error_message, created_at, updated_at
+                 FROM seedance_units WHERE task_id = ?1 ORDER BY unit_index ASC",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(params![tid], |row| {
+                Ok(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "taskId": row.get::<_, String>(1)?,
+                    "unitIndex": row.get::<_, i64>(2)?,
+                    "durationSec": row.get::<_, Option<i64>>(3)?,
+                    "sceneType": row.get::<_, Option<String>>(4)?,
+                    "subShotCount": row.get::<_, Option<i64>>(5)?,
+                    "copyArea": row.get::<_, Option<String>>(6)?,
+                    "noteAreaJson": row.get::<_, Option<String>>(7)?,
+                    "status": row.get::<_, String>(8)?,
+                    "retryCount": row.get::<_, i64>(9)?,
+                    "errorMessage": row.get::<_, Option<String>>(10)?,
+                    "createdAt": row.get::<_, String>(11)?,
+                    "updatedAt": row.get::<_, String>(12)?,
+                }))
+            }) else {
+                return Vec::new();
+            };
+            rows.filter_map(|r| r.ok()).collect()
+        })
+        .unwrap_or_default();
+
+    let prompt_output = resolved_task_id
+        .as_deref()
+        .and_then(|tid| {
+            conn.query_row(
+                "SELECT id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at
+                 FROM prompt_output_records WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![tid],
+                |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "taskId": row.get::<_, String>(1)?,
+                        "gridGroupsJson": row.get::<_, String>(2)?,
+                        "seedanceGroupsJson": row.get::<_, String>(3)?,
+                        "generationModel": row.get::<_, Option<String>>(4)?,
+                        "createdAt": row.get::<_, String>(5)?,
+                    }))
+                },
+            )
+            .ok()
+        })
+        .unwrap_or(serde_json::Value::Null);
+
+    let media_generations = resolved_task_id
+        .as_deref()
+        .map(|tid| list_media_generations(conn, None, Some(tid)))
+        .unwrap_or_default();
+
+    let screenplay_project = find_matching_screenplay_project(
+        resolved_project_id.as_deref(),
+        resolved_task_id.as_deref(),
+    );
+
+    Ok(serde_json::json!({
+        "version": "3.1.0",
+        "exportedAt": now(),
+        "project": project,
+        "scriptTask": script_task,
+        "scriptOutputs": script_outputs,
+        "assets": assets,
+        "seedanceAnalysis": seedance_analysis,
+        "seedanceUnits": seedance_units,
+        "promptOutput": prompt_output,
+        "mediaGenerations": media_generations,
+        "screenplayProject": screenplay_project,
+    }))
+}
+
+pub fn import_project_archive(
+    conn: &Connection,
+    archive_json: &str,
+) -> Result<serde_json::Value, String> {
+    let trimmed = archive_json.trim();
+    if trimmed.is_empty() {
+        return Err("归档 JSON 内容为空".to_string());
+    }
+    let archive: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("归档 JSON 解析失败：{}", e))?;
+    let Some(obj) = archive.as_object() else {
+        return Err("归档格式无效：顶层必须为 JSON 对象".to_string());
+    };
+
+    let has_content = [
+        "project",
+        "scriptTask",
+        "scriptOutputs",
+        "assets",
+        "seedanceAnalysis",
+        "seedanceUnits",
+        "promptOutput",
+        "mediaGenerations",
+        "screenplayProject",
+    ]
+    .iter()
+    .any(|k| match obj.get(*k) {
+        Some(serde_json::Value::Null) | None => false,
+        Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    });
+
+    if !has_content {
+        return Err("归档不包含任何可导入的项目数据".to_string());
+    }
+
+    let new_project_id = uuid();
+    let new_task_id = uuid();
+    let ts = now();
+
+    let proj_val = obj.get("project").filter(|v| v.is_object());
+    let task_val = obj.get("scriptTask").filter(|v| v.is_object());
+
+    let project_name = proj_val
+        .and_then(|p| opt_non_empty_str(p, &["name"]))
+        .or_else(|| {
+            task_val
+                .and_then(|t| opt_non_empty_str(t, &["inputSummary", "input_summary"]))
+                .map(|s| s.chars().take(28).collect())
+        })
+        .or_else(|| {
+            obj.get("screenplayProject")
+                .and_then(|sp| sp.get("init"))
+                .and_then(|init| opt_non_empty_str(init, &["name"]))
+        })
+        .unwrap_or_else(|| "导入项目".to_string());
+
+    let module_type = proj_val
+        .and_then(|p| opt_non_empty_str(p, &["moduleType", "module_type"]))
+        .unwrap_or_else(|| "script".to_string());
+    let project_status = proj_val
+        .and_then(|p| opt_non_empty_str(p, &["status"]))
+        .unwrap_or_else(|| "active".to_string());
+    let project_created_at = proj_val
+        .and_then(|p| opt_non_empty_str(p, &["createdAt", "created_at"]))
+        .unwrap_or_else(|| ts.clone());
+    let project_updated_at = ts.clone();
+
+    let task_mode = task_val
+        .and_then(|t| opt_non_empty_str(t, &["mode"]))
+        .unwrap_or_else(|| "plot".to_string());
+    let input_summary = task_val
+        .and_then(|t| opt_non_empty_str(t, &["inputSummary", "input_summary"]))
+        .unwrap_or_default();
+    let genre = task_val
+        .and_then(|t| opt_non_empty_str(t, &["genre"]))
+        .unwrap_or_default();
+    let style = task_val
+        .and_then(|t| opt_non_empty_str(t, &["style"]))
+        .unwrap_or_default();
+    let duration = task_val
+        .and_then(|t| opt_non_empty_str(t, &["duration"]))
+        .unwrap_or_default();
+    let stage = task_val
+        .and_then(|t| opt_non_empty_str(t, &["stage"]))
+        .unwrap_or_else(|| "ready".to_string());
+    let task_created_at = task_val
+        .and_then(|t| opt_non_empty_str(t, &["createdAt", "created_at"]))
+        .unwrap_or_else(|| ts.clone());
+
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启导入事务失败：{}", e))?;
+
+    tx.execute(
+        "INSERT INTO projects (id, name, module_type, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            new_project_id,
+            project_name,
+            module_type,
+            project_status,
+            project_created_at,
+            project_updated_at,
+        ],
+    )
+    .map_err(|e| format!("导入项目失败：{}", e))?;
+
+    tx.execute(
+        "INSERT INTO script_tasks (
+            id, project_id, mode, input_summary, genre, style, duration, stage, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            new_task_id,
+            new_project_id,
+            task_mode,
+            input_summary,
+            genre,
+            style,
+            duration,
+            stage,
+            task_created_at,
+            ts,
+        ],
+    )
+    .map_err(|e| format!("导入剧本任务失败：{}", e))?;
+
+    if let Some(outputs) = obj.get("scriptOutputs").and_then(|v| v.as_array()) {
+        for out in outputs {
+            if !out.is_object() {
+                continue;
+            }
+            let characters_json = json_text_or_default(out, "charactersJson", "characters", "[]");
+            let plot_outline = out
+                .get("plotOutline")
+                .or_else(|| out.get("plot_outline"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let script_body = out
+                .get("scriptBody")
+                .or_else(|| out.get("script_body"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let hook_opening = out
+                .get("hookOpening")
+                .or_else(|| out.get("hook_opening"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let storyboard_base = out
+                .get("storyboardBase")
+                .or_else(|| out.get("storyboard_base"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let raw_response = out
+                .get("rawResponse")
+                .or_else(|| out.get("raw_response"))
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other if !other.is_null() => other.to_string(),
+                    _ => String::new(),
+                })
+                .filter(|s| !s.is_empty());
+            let created_at = opt_non_empty_str(out, &["createdAt", "created_at"])
+                .unwrap_or_else(|| ts.clone());
+
+            tx.execute(
+                "INSERT INTO script_outputs (
+                    id, task_id, characters_json, plot_outline, script_body, hook_opening, storyboard_base, raw_response, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    uuid(),
+                    new_task_id,
+                    characters_json,
+                    plot_outline,
+                    script_body,
+                    hook_opening,
+                    storyboard_base,
+                    raw_response,
+                    created_at,
+                ],
+            )
+            .map_err(|e| format!("导入剧本输出失败：{}", e))?;
+        }
+    }
+
+    if let Some(assets) = obj.get("assets").and_then(|v| v.as_array()) {
+        for asset in assets {
+            if !asset.is_object() {
+                continue;
+            }
+            let asset_type = opt_non_empty_str(asset, &["assetType", "asset_type"])
+                .unwrap_or_else(|| "character".to_string());
+            let asset_data_json =
+                json_text_or_default(asset, "assetDataJson", "assetData", "{}");
+            let created_at = opt_non_empty_str(asset, &["createdAt", "created_at"])
+                .unwrap_or_else(|| ts.clone());
+
+            tx.execute(
+                "INSERT INTO asset_records (id, task_id, asset_type, asset_data_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![uuid(), new_task_id, asset_type, asset_data_json, created_at],
+            )
+            .map_err(|e| format!("导入视觉资产失败：{}", e))?;
+        }
+    }
+
+    if let Some(analysis) = obj.get("seedanceAnalysis").filter(|v| v.is_object()) {
+        let paragraph_index_json =
+            json_text_or_default(analysis, "paragraphIndexJson", "paragraphIndex", "[]");
+        let structure_type = opt_non_empty_str(analysis, &["structureType", "structure_type"]);
+        let emotion_map_json =
+            json_text_or_default(analysis, "emotionMapJson", "emotionMap", "[]");
+        let units_plan_json =
+            json_text_or_default(analysis, "unitsPlanJson", "unitsPlan", "[]");
+        let total_sec = value_as_i64(analysis.get("totalSec").or_else(|| analysis.get("total_sec")));
+        let total_units =
+            value_as_i64(analysis.get("totalUnits").or_else(|| analysis.get("total_units")));
+        let created_at = opt_non_empty_str(analysis, &["createdAt", "created_at"])
+            .unwrap_or_else(|| ts.clone());
+        let updated_at = opt_non_empty_str(analysis, &["updatedAt", "updated_at"])
+            .unwrap_or_else(|| ts.clone());
+
+        tx.execute(
+            "INSERT INTO seedance_analysis (
+                task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json,
+                total_sec, total_units, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new_task_id,
+                paragraph_index_json,
+                structure_type,
+                emotion_map_json,
+                units_plan_json,
+                total_sec,
+                total_units,
+                created_at,
+                updated_at,
+            ],
+        )
+        .map_err(|e| format!("导入 Seedance 分析失败：{}", e))?;
+    }
+
+    if let Some(units) = obj.get("seedanceUnits").and_then(|v| v.as_array()) {
+        let mut used_indices = std::collections::HashSet::new();
+        for (fallback_idx, unit) in units.iter().enumerate() {
+            if !unit.is_object() {
+                continue;
+            }
+            let mut unit_index =
+                value_as_i64(unit.get("unitIndex").or_else(|| unit.get("unit_index")))
+                    .unwrap_or(fallback_idx as i64);
+            while !used_indices.insert(unit_index) {
+                unit_index += 1;
+            }
+            let duration_sec =
+                value_as_i64(unit.get("durationSec").or_else(|| unit.get("duration_sec")));
+            let scene_type = opt_non_empty_str(unit, &["sceneType", "scene_type"]);
+            let sub_shot_count =
+                value_as_i64(unit.get("subShotCount").or_else(|| unit.get("sub_shot_count")));
+            let copy_area = unit
+                .get("copyArea")
+                .or_else(|| unit.get("copy_area"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let note_area_json = if unit.get("noteAreaJson").is_some()
+                || unit.get("note_area_json").is_some()
+                || unit.get("noteArea").is_some()
+            {
+                Some(json_text_or_default(unit, "noteAreaJson", "noteArea", "{}"))
+            } else {
+                None
+            };
+            let status = opt_non_empty_str(unit, &["status"])
+                .unwrap_or_else(|| "done".to_string());
+            let retry_count =
+                value_as_i64(unit.get("retryCount").or_else(|| unit.get("retry_count")))
+                    .unwrap_or(0)
+                    .max(0);
+            let error_message = opt_non_empty_str(unit, &["errorMessage", "error_message"]);
+            let created_at = opt_non_empty_str(unit, &["createdAt", "created_at"])
+                .unwrap_or_else(|| ts.clone());
+            let updated_at = opt_non_empty_str(unit, &["updatedAt", "updated_at"])
+                .unwrap_or_else(|| ts.clone());
+
+            tx.execute(
+                "INSERT INTO seedance_units (
+                    id, task_id, unit_index, duration_sec, scene_type, sub_shot_count,
+                    copy_area, note_area_json, status, retry_count, error_message, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    uuid(),
+                    new_task_id,
+                    unit_index,
+                    duration_sec,
+                    scene_type,
+                    sub_shot_count,
+                    copy_area,
+                    note_area_json,
+                    status,
+                    retry_count,
+                    error_message,
+                    created_at,
+                    updated_at,
+                ],
+            )
+            .map_err(|e| format!("导入 Seedance 分镜单元失败：{}", e))?;
+        }
+    }
+
+    if let Some(prompt_out) = obj.get("promptOutput").filter(|v| v.is_object()) {
+        let grid_groups_json =
+            json_text_or_default(prompt_out, "gridGroupsJson", "gridGroups", "[]");
+        let seedance_groups_json =
+            json_text_or_default(prompt_out, "seedanceGroupsJson", "seedanceGroups", "[]");
+        let generation_model =
+            opt_non_empty_str(prompt_out, &["generationModel", "generation_model"]);
+        let created_at = opt_non_empty_str(prompt_out, &["createdAt", "created_at"])
+            .unwrap_or_else(|| ts.clone());
+
+        tx.execute(
+            "INSERT INTO prompt_output_records (
+                id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                uuid(),
+                new_task_id,
+                grid_groups_json,
+                seedance_groups_json,
+                generation_model,
+                created_at,
+            ],
+        )
+        .map_err(|e| format!("导入提示词记录失败：{}", e))?;
+    }
+
+    if let Some(media_list) = obj.get("mediaGenerations").and_then(|v| v.as_array()) {
+        for item in media_list {
+            if !item.is_object() {
+                continue;
+            }
+            let kind = opt_non_empty_str(item, &["kind"]).unwrap_or_else(|| "image".to_string());
+            let unit_index =
+                value_as_i64(item.get("unitIndex").or_else(|| item.get("unit_index")));
+            let prompt = item
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let model = opt_non_empty_str(item, &["model"]);
+            let provider = opt_non_empty_str(item, &["provider"]);
+            let status =
+                opt_non_empty_str(item, &["status"]).unwrap_or_else(|| "completed".to_string());
+            let job_id = opt_non_empty_str(item, &["jobId", "job_id"]);
+            let file_path = opt_non_empty_str(item, &["filePath", "file_path"]);
+            let data_url = opt_non_empty_str(item, &["dataUrl", "data_url"]);
+            let video_url = opt_non_empty_str(item, &["videoUrl", "video_url"]);
+            let mime_type = opt_non_empty_str(item, &["mimeType", "mime_type"]);
+            let error_message = opt_non_empty_str(item, &["errorMessage", "error_message", "error"]);
+            let created_at = opt_non_empty_str(item, &["createdAt", "created_at"])
+                .unwrap_or_else(|| ts.clone());
+            let updated_at = opt_non_empty_str(item, &["updatedAt", "updated_at"])
+                .unwrap_or_else(|| ts.clone());
+
+            tx.execute(
+                "INSERT INTO media_generations (
+                    id, kind, task_id, unit_index, prompt, model, provider, status,
+                    job_id, file_path, data_url, video_url, mime_type, error_message,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    uuid(),
+                    kind,
+                    new_task_id,
+                    unit_index,
+                    prompt,
+                    model,
+                    provider,
+                    status,
+                    job_id,
+                    file_path,
+                    data_url,
+                    video_url,
+                    mime_type,
+                    error_message,
+                    created_at,
+                    updated_at,
+                ],
+            )
+            .map_err(|e| format!("导入媒体生成记录失败：{}", e))?;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("提交导入事务失败：{}", e))?;
+
+    Ok(serde_json::json!({
+        "projectId": new_project_id,
+        "taskId": new_task_id,
+        "projectName": project_name,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3992,5 +4911,215 @@ mod tests {
         assert_eq!(loaded2["provider"], "openai");
         assert_eq!(loaded2["modelId"], "gpt-4.1");
         assert_eq!(loaded2["context"], ctx2);
+    }
+
+    #[test]
+    fn media_generations_crud_and_status_update() {
+        let conn = setup_memory_db();
+        let draft = save_script_draft(
+            &conn,
+            &ScriptDraftInput {
+                mode: "plot".into(),
+                input_summary: "媒体测试".into(),
+                genre: None,
+                style: None,
+                duration: None,
+            },
+        );
+
+        save_media_generation(
+            &conn,
+            &serde_json::json!({
+                "id": "img-1",
+                "kind": "image",
+                "taskId": draft.task_id,
+                "unitIndex": 0,
+                "prompt": "雨夜霓虹",
+                "model": "gpt-image-1",
+                "provider": "openai",
+                "status": "completed",
+                "filePath": "/tmp/img-1.png",
+                "dataUrl": "data:image/png;base64,AAA",
+                "mimeType": "image/png"
+            }),
+        )
+        .unwrap();
+
+        save_media_generation(
+            &conn,
+            &serde_json::json!({
+                "id": "vid-1",
+                "kind": "video",
+                "taskId": draft.task_id,
+                "unitIndex": 1,
+                "prompt": "镜头推近",
+                "model": "sora",
+                "provider": "openai",
+                "status": "queued",
+                "jobId": "job-123"
+            }),
+        )
+        .unwrap();
+
+        let all = list_media_generations(&conn, None, Some(&draft.task_id));
+        assert_eq!(all.len(), 2);
+        assert_eq!(list_media_generations(&conn, Some("image"), None).len(), 1);
+        assert_eq!(list_media_generations(&conn, Some("video"), None).len(), 1);
+
+        update_media_generation_status(
+            &conn,
+            "job-123",
+            &serde_json::json!({
+                "status": "completed",
+                "videoUrl": "https://example.com/v.mp4",
+                "filePath": "/tmp/job-123.mp4",
+                "mimeType": "video/mp4"
+            }),
+        )
+        .unwrap();
+
+        let videos = list_media_generations(&conn, Some("video"), Some(&draft.task_id));
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0]["status"], "completed");
+        assert_eq!(videos[0]["videoUrl"], "https://example.com/v.mp4");
+        assert_eq!(videos[0]["filePath"], "/tmp/job-123.mp4");
+        assert!(videos[0]["errorMessage"].is_null());
+
+        // Failed update records errorMessage
+        update_media_generation_status(
+            &conn,
+            "job-123",
+            &serde_json::json!({
+                "status": "failed",
+                "error": "upstream timeout"
+            }),
+        )
+        .unwrap();
+        let videos_failed = list_media_generations(&conn, Some("video"), None);
+        assert_eq!(videos_failed[0]["status"], "failed");
+        assert_eq!(videos_failed[0]["errorMessage"], "upstream timeout");
+
+        // Delete one record
+        delete_media_generation(&conn, "img-1").unwrap();
+        assert_eq!(list_media_generations(&conn, None, None).len(), 1);
+        assert!(delete_media_generation(&conn, "   ").is_err());
+        assert!(update_media_generation_status(&conn, " ", &serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn project_archive_export_import_roundtrip_with_fresh_ids() {
+        let conn = setup_memory_db();
+        let gen = save_script_generation(
+            &conn,
+            &ScriptGenerationInput {
+                mode: "plot".into(),
+                duration: Some("2分钟".into()),
+                input_summary: "末班地铁的失物招领".into(),
+                style_preset: None,
+                genres: None,
+                audience: None,
+                tone: None,
+                ending: None,
+                output_mode: None,
+                episodes: None,
+                custom_style: None,
+                existing_project_id: None,
+                existing_task_id: None,
+            },
+            vec![ScriptSection {
+                title: "第一幕".into(),
+                content: "站台灯光闪烁，林晚拾起一只停摆的怀表。".into(),
+            }],
+            vec![serde_json::json!({ "name": "林晚", "role": "主角" })],
+            None,
+        );
+
+        update_assets(
+            &conn,
+            &gen.task_id,
+            r#"[{"name":"林晚","role":"主角"}]"#,
+            r#"[{"name":"末班地铁站台"}]"#,
+            r#"[{"name":"怀表"}]"#,
+        );
+
+        let t = now();
+        conn.execute(
+            "INSERT INTO seedance_analysis (task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at)
+             VALUES (?1, '[]', 'linear', '[]', '[]', 15, 1, ?2, ?2)",
+            params![gen.task_id, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO seedance_units (id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, created_at, updated_at)
+             VALUES (?1, ?2, 0, 15, 'dialogue', 2, '分镜内容', '{}', 'done', 0, ?3, ?3)",
+            params![uuid(), gen.task_id, t],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prompt_output_records (id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at)
+             VALUES (?1, ?2, '[{\"title\":\"G1\",\"prompt\":\"雨夜站台\"}]', '[]', 'gpt-4.1', ?3)",
+            params![uuid(), gen.task_id, t],
+        )
+        .unwrap();
+        save_media_generation(
+            &conn,
+            &serde_json::json!({
+                "id": "orig-media-1",
+                "kind": "image",
+                "taskId": gen.task_id,
+                "unitIndex": 0,
+                "prompt": "雨夜站台",
+                "status": "completed",
+                "dataUrl": "data:image/png;base64,BBB",
+                "mimeType": "image/png"
+            }),
+        )
+        .unwrap();
+
+        let archive = export_project_archive(&conn, Some(&gen.project_id), None).unwrap();
+        assert_eq!(archive["version"], "3.1.0");
+        assert!(archive["exportedAt"].is_string());
+        assert_eq!(archive["project"]["id"], gen.project_id);
+        assert_eq!(archive["scriptTask"]["id"], gen.task_id);
+        assert_eq!(archive["scriptOutputs"].as_array().unwrap().len(), 1);
+        assert_eq!(archive["assets"].as_array().unwrap().len(), 3);
+        assert_eq!(archive["seedanceAnalysis"]["structureType"], "linear");
+        assert_eq!(archive["seedanceUnits"].as_array().unwrap().len(), 1);
+        assert_eq!(archive["promptOutput"]["generationModel"], "gpt-4.1");
+        assert_eq!(archive["mediaGenerations"].as_array().unwrap().len(), 1);
+
+        let archive_str = serde_json::to_string(&archive).unwrap();
+        let imported = import_project_archive(&conn, &archive_str).unwrap();
+        let new_pid = imported["projectId"].as_str().unwrap().to_string();
+        let new_tid = imported["taskId"].as_str().unwrap().to_string();
+
+        // Must allocate fresh non-colliding IDs
+        assert_ne!(new_pid, gen.project_id);
+        assert_ne!(new_tid, gen.task_id);
+        assert_eq!(imported["projectName"], archive["project"]["name"]);
+
+        let loaded = load_script_task(&conn, &new_tid).unwrap();
+        assert_eq!(loaded["projectId"], new_pid);
+        assert_eq!(loaded["assets"].as_array().unwrap().len(), 3);
+        assert_eq!(loaded["sections"][0]["title"], "第一幕");
+
+        let new_units = seedance_list_units(&conn, &new_tid);
+        assert_eq!(new_units.len(), 1);
+        assert_eq!(new_units[0]["copyArea"], "分镜内容");
+
+        let new_media = list_media_generations(&conn, None, Some(&new_tid));
+        assert_eq!(new_media.len(), 1);
+        assert_ne!(new_media[0]["id"], "orig-media-1");
+        assert_eq!(new_media[0]["prompt"], "雨夜站台");
+
+        // Original project remains untouched
+        assert_eq!(get_projects(&conn).len(), 2);
+
+        // Validation rejects empty / invalid JSON
+        assert!(import_project_archive(&conn, "").is_err());
+        assert!(import_project_archive(&conn, "{bad").is_err());
+        assert!(import_project_archive(&conn, "[]").is_err());
+        assert!(import_project_archive(&conn, "{}").is_err());
+        assert!(export_project_archive(&conn, None, None).is_err());
     }
 }

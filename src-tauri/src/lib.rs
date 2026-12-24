@@ -1640,6 +1640,335 @@ mod cmd {
         import_legacy_settings_impl(state.inner(), pi_state.inner(), false).await
     }
 
+    // ── Media Generation & Agent Pipeline ──
+
+    const MEDIA_GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+    const VIDEO_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    #[tauri::command]
+    pub async fn pi_media_get_config(
+        pi_state: State<'_, PiState>,
+    ) -> Result<serde_json::Value, String> {
+        pi_state.get_json("/api/media/config").await
+    }
+
+    #[tauri::command]
+    pub async fn pi_media_save_config(
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        pi_state.post_json("/api/media/config", &payload).await
+    }
+
+    fn merge_media_record(
+        kind: &str,
+        default_status: &str,
+        payload: &serde_json::Value,
+        response: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut rec = response.clone();
+        if let Some(map) = rec.as_object_mut() {
+            map.entry("kind".to_string())
+                .or_insert_with(|| serde_json::Value::String(kind.to_string()));
+            map.entry("status".to_string())
+                .or_insert_with(|| serde_json::Value::String(default_status.to_string()));
+            for key in ["taskId", "unitIndex", "prompt", "model", "provider"] {
+                let missing = matches!(map.get(key), None | Some(serde_json::Value::Null));
+                if missing {
+                    if let Some(v) = payload.get(key) {
+                        if !v.is_null() {
+                            map.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        rec
+    }
+
+    #[tauri::command]
+    pub async fn pi_generate_image(
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let response = pi_state
+            .post_json_with_timeout("/api/media/generate-image", &payload, MEDIA_GENERATION_TIMEOUT)
+            .await?;
+        let record = merge_media_record("image", "completed", &payload, &response);
+        with_db(&state, |conn| crud::save_media_generation(conn, &record))??;
+        Ok(record)
+    }
+
+    #[tauri::command]
+    pub async fn pi_generate_video(
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let response = pi_state
+            .post_json_with_timeout("/api/media/generate-video", &payload, MEDIA_GENERATION_TIMEOUT)
+            .await?;
+        let record = merge_media_record("video", "queued", &payload, &response);
+        with_db(&state, |conn| crud::save_media_generation(conn, &record))??;
+        Ok(record)
+    }
+
+    #[tauri::command]
+    pub async fn pi_video_status(
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+        job_id: String,
+    ) -> Result<serde_json::Value, String> {
+        let trimmed = job_id.trim();
+        let encoded = pi_sidecar::url_encode_component(trimmed);
+        let status_json = pi_state
+            .get_json_with_timeout(
+                &format!("/api/media/video-status/{}", encoded),
+                VIDEO_STATUS_TIMEOUT,
+            )
+            .await?;
+        with_db(&state, |conn| {
+            crud::update_media_generation_status(conn, trimmed, &status_json)
+        })??;
+        Ok(status_json)
+    }
+
+    #[tauri::command]
+    pub fn list_media_generations(
+        state: State<'_, DbState>,
+        kind: Option<String>,
+        task_id: Option<String>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        with_db(&state, |c| {
+            crud::list_media_generations(c, kind.as_deref(), task_id.as_deref())
+        })
+    }
+
+    #[tauri::command]
+    pub fn delete_media_generation(
+        state: State<'_, DbState>,
+        id: String,
+    ) -> Result<serde_json::Value, String> {
+        with_db(&state, |c| crud::delete_media_generation(c, &id))??;
+        Ok(serde_json::json!({ "ok": true, "id": id }))
+    }
+
+    #[tauri::command]
+    pub async fn pi_agent_run(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let provider = payload
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let model_id = payload
+            .get("modelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let session_key = payload
+            .get("sessionKey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let mut terminal_event: Option<serde_json::Value> = None;
+        let app_for_emit = app.clone();
+
+        pi_state
+            .stream_sse("/api/agent/run", &payload, |event| {
+                if let Some(ev_type) = event.get("type").and_then(|v| v.as_str()) {
+                    if matches!(ev_type, "run_done" | "run_aborted" | "run_error") {
+                        terminal_event = Some(event.clone());
+                    }
+                }
+                app_for_emit.emit("pi:agent-event", &event).ok();
+            })
+            .await?;
+
+        let Some(final_event) = terminal_event else {
+            return Err("Pi agent stream ended without terminal event".to_string());
+        };
+
+        let ev_type = final_event
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        match ev_type {
+            "run_done" => {
+                let run_id = final_event
+                    .get("runId")
+                    .and_then(|v| v.as_str())
+                    .map(|id| format!("agent:{}", id));
+                let eff_session = session_key.or(run_id);
+                let eff_provider = final_event
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&provider)
+                    .to_string();
+                let eff_model = final_event
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&model_id)
+                    .to_string();
+                let total_usage = final_event
+                    .get("totalUsage")
+                    .or_else(|| final_event.get("usage"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+
+                if let Err(e) = with_db(&state, |conn| {
+                    if let Err(err) = crud::record_pi_usage(
+                        conn,
+                        eff_session.as_deref(),
+                        &eff_provider,
+                        &eff_model,
+                        &total_usage,
+                        Some("stop"),
+                    ) {
+                        log::warn!("Failed to persist Pi agent usage log: {}", err);
+                    }
+                }) {
+                    log::warn!("Failed to lock DB for Pi agent usage log: {}", e);
+                }
+                Ok(final_event)
+            }
+            "run_aborted" => Ok(final_event),
+            "run_error" => {
+                let msg = final_event
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Pi agent pipeline error");
+                Err(msg.to_string())
+            }
+            _ => Ok(final_event),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn pi_agent_approve(
+        pi_state: State<'_, PiState>,
+        run_id: String,
+        approved: bool,
+        feedback: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let encoded = pi_sidecar::url_encode_component(run_id.trim());
+        let mut body = serde_json::json!({ "approved": approved });
+        if let Some(fb) = feedback {
+            body["feedback"] = serde_json::Value::String(fb);
+        }
+        pi_state
+            .post_json(&format!("/api/agent/approve/{}", encoded), &body)
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn pi_agent_abort(
+        pi_state: State<'_, PiState>,
+        run_id: String,
+    ) -> Result<serde_json::Value, String> {
+        let encoded = pi_sidecar::url_encode_component(run_id.trim());
+        pi_state
+            .post_json(
+                &format!("/api/agent/abort/{}", encoded),
+                &serde_json::json!({}),
+            )
+            .await
+    }
+
+    // ── Project Archive & Native Export ──
+
+    #[tauri::command]
+    pub async fn save_export_file(
+        app: AppHandle,
+        default_name: String,
+        filter_name: String,
+        extensions: Vec<String>,
+        content: String,
+    ) -> Result<serde_json::Value, String> {
+        let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+            let ext_refs: Vec<&str> = extensions
+                .iter()
+                .map(|s| s.trim().trim_start_matches('.'))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut dialog = app.dialog().file().set_file_name(&default_name);
+            if !filter_name.trim().is_empty() && !ext_refs.is_empty() {
+                dialog = dialog.add_filter(&filter_name, &ext_refs);
+            }
+            let Some(picked) = dialog.blocking_save_file() else {
+                return Ok(serde_json::json!({ "cancelled": true }));
+            };
+            let path = picked
+                .into_path()
+                .map_err(|e| format!("无法解析导出路径：{}", e))?;
+            let parent = path.parent().ok_or_else(|| "导出目录无效".to_string())?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建导出目录失败：{}", e))?;
+            }
+            let tmp_name = format!(
+                ".{}.{}.tmp",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("export"),
+                uuid::Uuid::new_v4()
+            );
+            let tmp_path = parent.join(tmp_name);
+            let write_res = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp_path)?;
+                f.write_all(content.as_bytes())?;
+                f.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("写入导出文件失败：{}", e));
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("保存导出文件失败：{}", e));
+            }
+            Ok(serde_json::json!({
+                "cancelled": false,
+                "filePath": path.to_string_lossy().to_string(),
+            }))
+        })
+        .await
+        .map_err(|e| format!("导出任务异常：{}", e))??;
+
+        Ok(result)
+    }
+
+    #[tauri::command]
+    pub fn export_project_archive(
+        state: State<'_, DbState>,
+        project_id: Option<String>,
+        task_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        with_db(&state, |c| {
+            crud::export_project_archive(c, project_id.as_deref(), task_id.as_deref())
+        })?
+    }
+
+    #[tauri::command]
+    pub fn import_project_archive(
+        state: State<'_, DbState>,
+        archive_json: String,
+    ) -> Result<serde_json::Value, String> {
+        with_db(&state, |c| crud::import_project_archive(c, &archive_json))?
+    }
+
     // ── File dialogs ──
 
     #[tauri::command]
@@ -1939,6 +2268,19 @@ pub fn run() {
             cmd::pi_get_context,
             cmd::pi_save_context,
             cmd::pi_import_legacy_settings,
+            cmd::pi_media_get_config,
+            cmd::pi_media_save_config,
+            cmd::pi_generate_image,
+            cmd::pi_generate_video,
+            cmd::pi_video_status,
+            cmd::list_media_generations,
+            cmd::delete_media_generation,
+            cmd::pi_agent_run,
+            cmd::pi_agent_approve,
+            cmd::pi_agent_abort,
+            cmd::save_export_file,
+            cmd::export_project_archive,
+            cmd::import_project_archive,
             cmd::select_text_file,
             cmd::select_image_file,
         ])

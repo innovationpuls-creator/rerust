@@ -315,6 +315,24 @@ impl PiSidecar {
         parse_json_response(path, resp).await
     }
 
+    pub async fn get_json_with_timeout(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (port, token) = self.ensure_started()?;
+        let url = format!("http://127.0.0.1:{}{}", port, path);
+        let resp = self
+            .stream_client
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| format!("Pi sidecar GET {} failed: {}", path, e))?;
+        parse_json_response(path, resp).await
+    }
+
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
         let (port, token) = self.ensure_started()?;
         let url = format!("http://127.0.0.1:{}{}", port, path);
@@ -322,6 +340,26 @@ impl PiSidecar {
             .json_client
             .post(&url)
             .bearer_auth(&token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("Pi sidecar POST {} failed: {}", path, e))?;
+        parse_json_response(path, resp).await
+    }
+
+    pub async fn post_json_with_timeout(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (port, token) = self.ensure_started()?;
+        let url = format!("http://127.0.0.1:{}{}", port, path);
+        let resp = self
+            .stream_client
+            .post(&url)
+            .bearer_auth(&token)
+            .timeout(timeout)
             .json(body)
             .send()
             .await

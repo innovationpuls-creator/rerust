@@ -221,6 +221,25 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS media_generations (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          task_id TEXT,
+          unit_index INTEGER,
+          prompt TEXT NOT NULL,
+          model TEXT,
+          provider TEXT,
+          status TEXT NOT NULL,
+          job_id TEXT,
+          file_path TEXT,
+          data_url TEXT,
+          video_url TEXT,
+          mime_type TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
         -- Foreign key, timestamp, and auth lookup indexes
         CREATE INDEX IF NOT EXISTS idx_projects_updated_at
           ON projects(updated_at DESC);
@@ -275,6 +294,15 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           ON pi_usage_logs(session_key);
         CREATE INDEX IF NOT EXISTS idx_pi_contexts_updated_at
           ON pi_contexts(updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_media_generations_kind_created_at
+          ON media_generations(kind, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_media_generations_task_id
+          ON media_generations(task_id);
+        CREATE INDEX IF NOT EXISTS idx_media_generations_job_id
+          ON media_generations(job_id);
+        CREATE INDEX IF NOT EXISTS idx_media_generations_created_at
+          ON media_generations(created_at DESC);
         ",
     )?;
 
