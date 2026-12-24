@@ -1631,7 +1631,7 @@ pub fn save_video_review_result(
 
 // ── Authentication ──
 
-const AUTH_HASH_ROUNDS: u32 = 100_000;
+const AUTH_HASH_ROUNDS: u32 = 60_000;
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
@@ -1708,9 +1708,12 @@ fn auth_timestamps() -> (String, String, String) {
     (updated_at, token_expires_at, refresh_expires_at)
 }
 
-fn is_timestamp_expired(expires_at: Option<&str>) -> bool {
+/// Legacy rows migrated from older schemas may have NULL/empty expiry timestamps;
+/// accept those for one-time validation/rotation while rejecting any non-empty
+/// expired or malformed timestamp.
+fn is_timestamp_expired_allow_legacy(expires_at: Option<&str>) -> bool {
     let Some(raw) = expires_at.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
+        return false;
     };
     match chrono::DateTime::parse_from_rfc3339(raw) {
         Ok(dt) => dt.with_timezone(&chrono::Utc) <= chrono::Utc::now(),
@@ -1721,8 +1724,11 @@ fn is_timestamp_expired(expires_at: Option<&str>) -> bool {
 fn validate_username(username: &str) -> Result<&str, &'static str> {
     let trimmed = username.trim();
     let len = trimmed.chars().count();
-    if !(2..=64).contains(&len) {
-        return Err("用户名长度需为 2-64 个字符");
+    if !(1..=64).contains(&len) {
+        return Err("用户名长度需为 1-64 个字符");
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("用户名不能包含控制字符");
     }
     Ok(trimmed)
 }
@@ -1734,28 +1740,85 @@ fn validate_password(password: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn is_valid_email_format(email: &str) -> bool {
+    if email.len() > 254 {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((host, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !host.is_empty() && !host.starts_with('.') && !host.ends_with('.') && tld.len() >= 2
+}
+
+fn validate_optional_email(email: &str) -> Result<&str, &'static str> {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return Ok("");
+    }
+    if !is_valid_email_format(trimmed) {
+        return Err("邮箱格式不正确");
+    }
+    Ok(trimmed)
+}
+
+fn mask_email(email: &str) -> String {
+    let trimmed = email.trim();
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return String::new();
+    };
+    let chars: Vec<char> = local.chars().collect();
+    let visible = match chars.len() {
+        0 => return String::new(),
+        1 | 2 => 1,
+        _ => 2,
+    };
+    let prefix: String = chars.into_iter().take(visible).collect();
+    format!("{}***@{}", prefix, domain)
+}
+
+fn auth_user_json(id: i64, username: &str, email: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "username": username,
+        "email": email,
+    })
+}
+
 pub fn auth_login(
     conn: &rusqlite::Connection,
-    username: &str,
+    identifier: &str,
     password: &str,
 ) -> serde_json::Value {
-    let username = match validate_username(username) {
-        Ok(u) => u,
-        Err(msg) => return serde_json::json!({ "error": msg }),
-    };
-    if let Err(msg) = validate_password(password) {
-        return serde_json::json!({ "error": msg });
+    let identifier = identifier.trim();
+    if identifier.is_empty() || identifier.chars().any(char::is_control) {
+        return serde_json::json!({ "error": "请输入用户名或邮箱" });
+    }
+    if password.is_empty() {
+        return serde_json::json!({ "error": "请输入密码" });
     }
 
-    let row: Option<(i64, String, String)> = conn
+    let row: Option<(i64, String, String, String, String)> = conn
         .query_row(
-            "SELECT id, password_hash, salt FROM users WHERE username = ?1",
-            params![username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            "SELECT id, username, email, password_hash, salt
+             FROM users
+             WHERE username = ?1 OR (email != '' AND LOWER(email) = LOWER(?1))
+             ORDER BY CASE WHEN username = ?1 THEN 0 ELSE 1 END
+             LIMIT 1",
+            params![identifier],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok();
 
-    let Some((user_id, stored_hash, salt)) = row else {
+    let Some((user_id, username, email, stored_hash, salt)) = row else {
         return serde_json::json!({ "error": "用户名或密码错误" });
     };
 
@@ -1807,7 +1870,11 @@ pub fn auth_login(
         return serde_json::json!({ "error": "登录失败，请稍后重试" });
     }
 
-    serde_json::json!({ "token": token, "refreshToken": refresh_token })
+    serde_json::json!({
+        "token": token,
+        "refreshToken": refresh_token,
+        "user": auth_user_json(user_id, &username, &email),
+    })
 }
 
 pub fn auth_register(
@@ -1823,17 +1890,33 @@ pub fn auth_register(
     if let Err(msg) = validate_password(password) {
         return serde_json::json!({ "error": msg });
     }
-    let email = email.trim();
+    let email = match validate_optional_email(email) {
+        Ok(e) => e,
+        Err(msg) => return serde_json::json!({ "error": msg }),
+    };
 
-    let exists: i64 = conn
+    let username_exists: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM users WHERE username = ?1",
             params![username],
             |r| r.get(0),
         )
         .unwrap_or(0);
-    if exists > 0 {
+    if username_exists > 0 {
         return serde_json::json!({ "error": "用户名已被注册" });
+    }
+
+    if !email.is_empty() {
+        let email_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE email != '' AND LOWER(email) = LOWER(?1)",
+                params![email],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if email_exists > 0 {
+            return serde_json::json!({ "error": "该邮箱已被注册" });
+        }
     }
 
     let salt = generate_auth_token();
@@ -1859,7 +1942,14 @@ pub fn auth_register(
     );
 
     match res {
-        Ok(_) => serde_json::json!({ "token": token, "refreshToken": refresh_token }),
+        Ok(_) => {
+            let user_id = conn.last_insert_rowid();
+            serde_json::json!({
+                "token": token,
+                "refreshToken": refresh_token,
+                "user": auth_user_json(user_id, username, email),
+            })
+        }
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
@@ -1878,19 +1968,19 @@ pub fn auth_refresh(conn: &rusqlite::Connection, refresh_token: &str) -> serde_j
         return serde_json::json!({ "error": "refresh token 不能为空" });
     }
 
-    let row: Option<(i64, Option<String>)> = conn
+    let row: Option<(i64, String, String, Option<String>)> = conn
         .query_row(
-            "SELECT id, refresh_expires_at FROM users WHERE refresh_token = ?1",
+            "SELECT id, username, email, refresh_expires_at FROM users WHERE refresh_token = ?1",
             params![refresh_token],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
 
-    let Some((user_id, refresh_expires_at)) = row else {
+    let Some((user_id, username, email, refresh_expires_at)) = row else {
         return serde_json::json!({ "error": "refresh token 无效" });
     };
 
-    if is_timestamp_expired(refresh_expires_at.as_deref()) {
+    if is_timestamp_expired_allow_legacy(refresh_expires_at.as_deref()) {
         return serde_json::json!({ "error": "refresh token 已过期，请重新登录" });
     }
 
@@ -1913,13 +2003,297 @@ pub fn auth_refresh(conn: &rusqlite::Connection, refresh_token: &str) -> serde_j
             refresh_token,
         ],
     ) {
-        Ok(1) => serde_json::json!({ "token": new_token, "refreshToken": new_refresh_token }),
+        Ok(1) => serde_json::json!({
+            "token": new_token,
+            "refreshToken": new_refresh_token,
+            "user": auth_user_json(user_id, &username, &email),
+        }),
         Ok(_) => serde_json::json!({ "error": "refresh token 无效" }),
         Err(e) => {
             log::error!("auth_refresh failed for user {}: {}", user_id, e);
             serde_json::json!({ "error": "刷新令牌失败，请重新登录" })
         }
     }
+}
+
+pub fn auth_get_current_user(conn: &rusqlite::Connection, token: &str) -> serde_json::Value {
+    let token = token.trim();
+    if token.is_empty() {
+        return serde_json::json!({ "error": "未登录或令牌为空" });
+    }
+
+    let row: Option<(i64, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, username, email, created_at, token_expires_at
+             FROM users
+             WHERE token = ?1",
+            params![token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .ok();
+
+    let Some((user_id, username, email, created_at, token_expires_at)) = row else {
+        return serde_json::json!({ "error": "登录状态无效，请重新登录" });
+    };
+
+    if is_timestamp_expired_allow_legacy(token_expires_at.as_deref()) {
+        return serde_json::json!({ "error": "登录已过期，请重新登录" });
+    }
+
+    serde_json::json!({
+        "user": {
+            "id": user_id,
+            "username": username,
+            "email": email,
+            "createdAt": created_at,
+        }
+    })
+}
+
+pub fn auth_logout(
+    conn: &rusqlite::Connection,
+    token: &str,
+    refresh_token: &str,
+) -> serde_json::Value {
+    let token = token.trim();
+    let refresh_token = refresh_token.trim();
+
+    if !token.is_empty() || !refresh_token.is_empty() {
+        let updated_at = now();
+        let res = match (!token.is_empty(), !refresh_token.is_empty()) {
+            (true, true) => conn.execute(
+                "UPDATE users
+                 SET token = NULL, refresh_token = NULL,
+                     token_expires_at = NULL, refresh_expires_at = NULL,
+                     updated_at = ?1
+                 WHERE token = ?2 OR refresh_token = ?3",
+                params![updated_at, token, refresh_token],
+            ),
+            (true, false) => conn.execute(
+                "UPDATE users
+                 SET token = NULL, refresh_token = NULL,
+                     token_expires_at = NULL, refresh_expires_at = NULL,
+                     updated_at = ?1
+                 WHERE token = ?2",
+                params![updated_at, token],
+            ),
+            (false, true) => conn.execute(
+                "UPDATE users
+                 SET token = NULL, refresh_token = NULL,
+                     token_expires_at = NULL, refresh_expires_at = NULL,
+                     updated_at = ?1
+                 WHERE refresh_token = ?2",
+                params![updated_at, refresh_token],
+            ),
+            (false, false) => Ok(0),
+        };
+        if let Err(e) = res {
+            log::error!("auth_logout failed: {}", e);
+        }
+    }
+
+    serde_json::json!({ "success": true })
+}
+
+pub fn auth_change_password(
+    conn: &rusqlite::Connection,
+    token: &str,
+    current_password: &str,
+    new_password: &str,
+) -> serde_json::Value {
+    let token = token.trim();
+    if token.is_empty() {
+        return serde_json::json!({ "error": "未登录或令牌为空" });
+    }
+
+    let row: Option<(i64, String, String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, username, email, password_hash, salt, token_expires_at
+             FROM users
+             WHERE token = ?1",
+            params![token],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .ok();
+
+    let Some((user_id, username, email, stored_hash, salt, token_expires_at)) = row else {
+        return serde_json::json!({ "error": "登录状态无效，请重新登录" });
+    };
+
+    if is_timestamp_expired_allow_legacy(token_expires_at.as_deref()) {
+        return serde_json::json!({ "error": "登录已过期，请重新登录" });
+    }
+
+    let (ok, _) = verify_password(current_password, &salt, &stored_hash);
+    if !ok {
+        return serde_json::json!({ "error": "当前密码错误" });
+    }
+
+    if let Err(msg) = validate_password(new_password) {
+        return serde_json::json!({ "error": msg });
+    }
+
+    let new_salt = generate_auth_token();
+    let new_hash = hash_password_v2(new_password, &new_salt);
+    let new_token = generate_auth_token();
+    let new_refresh_token = generate_auth_token();
+    let (updated_at, token_expires_at, refresh_expires_at) = auth_timestamps();
+
+    match conn.execute(
+        "UPDATE users
+         SET password_hash = ?1, salt = ?2, token = ?3, refresh_token = ?4,
+             token_expires_at = ?5, refresh_expires_at = ?6, updated_at = ?7
+         WHERE id = ?8 AND token = ?9",
+        params![
+            new_hash,
+            new_salt,
+            new_token,
+            new_refresh_token,
+            token_expires_at,
+            refresh_expires_at,
+            updated_at,
+            user_id,
+            token,
+        ],
+    ) {
+        Ok(1) => serde_json::json!({
+            "success": true,
+            "token": new_token,
+            "refreshToken": new_refresh_token,
+            "user": auth_user_json(user_id, &username, &email),
+        }),
+        Ok(_) => serde_json::json!({ "error": "登录状态无效，请重新登录" }),
+        Err(e) => {
+            log::error!("auth_change_password failed for user {}: {}", user_id, e);
+            serde_json::json!({ "error": "修改密码失败，请稍后重试" })
+        }
+    }
+}
+
+pub fn auth_reset_password(
+    conn: &rusqlite::Connection,
+    username: &str,
+    email: &str,
+    new_password: &str,
+) -> serde_json::Value {
+    let input_user = username.trim();
+    let input_email = email.trim();
+
+    if input_user.is_empty() && input_email.is_empty() {
+        return serde_json::json!({ "error": "请输入用户名或注册邮箱" });
+    }
+    if let Err(msg) = validate_password(new_password) {
+        return serde_json::json!({ "error": msg });
+    }
+
+    let mut row: Option<(i64, String, String)> = if !input_user.is_empty() {
+        conn.query_row(
+            "SELECT id, username, email FROM users WHERE username = ?1",
+            params![input_user],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    if row.is_none() && input_user.contains('@') {
+        row = conn
+            .query_row(
+                "SELECT id, username, email FROM users WHERE email != '' AND LOWER(email) = LOWER(?1)",
+                params![input_user],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+    }
+
+    if row.is_none() && input_user.is_empty() && !input_email.is_empty() {
+        row = conn
+            .query_row(
+                "SELECT id, username, email FROM users WHERE email != '' AND LOWER(email) = LOWER(?1)",
+                params![input_email],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+    }
+
+    let Some((user_id, stored_username, stored_email)) = row else {
+        return serde_json::json!({ "error": "未找到匹配的本地账号" });
+    };
+
+    let expected_email = stored_email.trim();
+    if !expected_email.is_empty()
+        && (input_email.is_empty() || !expected_email.eq_ignore_ascii_case(input_email))
+    {
+        return serde_json::json!({ "error": "注册邮箱不匹配，无法重置密码" });
+    }
+
+    let new_salt = generate_auth_token();
+    let new_hash = hash_password_v2(new_password, &new_salt);
+    let new_token = generate_auth_token();
+    let new_refresh_token = generate_auth_token();
+    let (updated_at, token_expires_at, refresh_expires_at) = auth_timestamps();
+
+    match conn.execute(
+        "UPDATE users
+         SET password_hash = ?1, salt = ?2, token = ?3, refresh_token = ?4,
+             token_expires_at = ?5, refresh_expires_at = ?6, updated_at = ?7
+         WHERE id = ?8",
+        params![
+            new_hash,
+            new_salt,
+            new_token,
+            new_refresh_token,
+            token_expires_at,
+            refresh_expires_at,
+            updated_at,
+            user_id,
+        ],
+    ) {
+        Ok(1) => serde_json::json!({
+            "success": true,
+            "token": new_token,
+            "refreshToken": new_refresh_token,
+            "user": auth_user_json(user_id, &stored_username, &stored_email),
+        }),
+        Ok(_) => serde_json::json!({ "error": "未找到匹配的本地账号" }),
+        Err(e) => {
+            log::error!("auth_reset_password failed for user {}: {}", user_id, e);
+            serde_json::json!({ "error": "重置密码失败，请稍后重试" })
+        }
+    }
+}
+
+pub fn auth_list_local_accounts(conn: &rusqlite::Connection) -> Vec<serde_json::Value> {
+    let mut stmt = match conn.prepare(
+        "SELECT username, email FROM users ORDER BY updated_at DESC, id DESC",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("auth_list_local_accounts prepare failed: {}", e);
+            return Vec::new();
+        }
+    };
+    let rows = match stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!("auth_list_local_accounts query failed: {}", e);
+            return Vec::new();
+        }
+    };
+    rows.filter_map(|r| r.ok())
+        .map(|(username, email)| {
+            let trimmed_email = email.trim();
+            let has_email = !trimmed_email.is_empty();
+            serde_json::json!({
+                "username": username,
+                "maskedEmail": if has_email { mask_email(trimmed_email) } else { String::new() },
+                "hasEmail": has_email,
+            })
+        })
+        .collect()
 }
 
 // ── Generation & Review (legacy delegating wrappers) ──
@@ -2254,6 +2628,7 @@ mod tests {
             "idx_prompt_output_records_task_id_created_at",
             "idx_users_refresh_token",
             "idx_users_token",
+            "idx_users_email",
         ];
         let mut stmt = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -2806,31 +3181,54 @@ mod tests {
             );
         }
 
-        let (username, email): (String, String) = conn
+        let (username, email, token_exp, refresh_exp, updated_at): (String, String, String, String, String) = conn
             .query_row(
-                "SELECT username, email FROM users WHERE username = 'legacy_user'",
+                "SELECT username, email, token_expires_at, refresh_expires_at, updated_at FROM users WHERE username = 'legacy_user'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
         assert_eq!(username, "legacy_user");
         assert_eq!(email, "legacy@example.com");
+        assert!(chrono::DateTime::parse_from_rfc3339(&token_exp).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&refresh_exp).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&updated_at).is_ok());
+
+        // Backfilled legacy refresh token must be immediately refreshable & rotated
+        let refreshed = auth_refresh(&conn, "oldref");
+        assert!(refreshed["error"].is_null());
+        assert!(refreshed["token"].is_string());
+        assert!(refreshed["refreshToken"].is_string());
+        assert_eq!(refreshed["user"]["username"], "legacy_user");
+        assert_eq!(refreshed["user"]["email"], "legacy@example.com");
     }
 
     #[test]
     fn auth_register_validation_and_success() {
         let conn = setup_memory_db();
 
-        assert!(auth_register(&conn, "a", "secret123", "a@example.com")["error"].is_string());
+        assert!(auth_register(&conn, "", "secret123", "a@example.com")["error"].is_string());
         assert!(auth_register(&conn, "  ", "secret123", "a@example.com")["error"].is_string());
+        assert!(auth_register(&conn, "bad\nname", "secret123", "a@example.com")["error"].is_string());
         let too_long = "u".repeat(65);
         assert!(auth_register(&conn, &too_long, "secret123", "a@example.com")["error"].is_string());
         assert!(auth_register(&conn, "validuser", "12345", "a@example.com")["error"].is_string());
+        assert!(auth_register(&conn, "validuser", "secret123", "not-an-email")["error"].is_string());
 
-        let reg = auth_register(&conn, " validuser ", "secret123", " v@example.com ");
+        // 1-char username is allowed
+        let one_char = auth_register(&conn, "a", "secret123", "");
+        assert!(one_char["error"].is_null());
+        assert_eq!(one_char["user"]["username"], "a");
+        assert_eq!(one_char["user"]["email"], "");
+        assert!(auth_login(&conn, "a", "secret123")["error"].is_null());
+
+        let reg = auth_register(&conn, " validuser ", "secret123", " V@Example.com ");
         assert!(reg["error"].is_null());
         assert!(!reg["token"].as_str().unwrap().is_empty());
         assert!(!reg["refreshToken"].as_str().unwrap().is_empty());
+        assert_eq!(reg["user"]["username"], "validuser");
+        assert_eq!(reg["user"]["email"], "V@Example.com");
+        assert!(reg["user"]["id"].as_i64().unwrap() > 0);
 
         let (stored_hash, token_exp, refresh_exp, updated_at): (String, String, String, String) = conn
             .query_row(
@@ -2839,14 +3237,24 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert!(stored_hash.starts_with("v2:100000:"));
+        assert!(stored_hash.starts_with("v2:60000:"));
         assert!(chrono::DateTime::parse_from_rfc3339(&token_exp).is_ok());
         assert!(chrono::DateTime::parse_from_rfc3339(&refresh_exp).is_ok());
         assert!(chrono::DateTime::parse_from_rfc3339(&updated_at).is_ok());
 
         // Duplicate username rejected
         let dup = auth_register(&conn, "validuser", "otherpass", "x@example.com");
-        assert!(dup["error"].is_string());
+        assert_eq!(dup["error"], "用户名已被注册");
+
+        // Duplicate non-empty email rejected case-insensitively
+        let dup_email = auth_register(&conn, "otheruser", "otherpass", "v@example.com");
+        assert_eq!(dup_email["error"], "该邮箱已被注册");
+
+        // Case-insensitive email login succeeds
+        let email_login = auth_login(&conn, " v@EXAMPLE.COM ", "secret123");
+        assert!(email_login["error"].is_null());
+        assert_eq!(email_login["user"]["username"], "validuser");
+        assert_eq!(email_login["user"]["email"], "V@Example.com");
     }
 
     #[test]
@@ -2862,8 +3270,30 @@ mod tests {
         assert!(ok_v2["error"].is_null());
         assert!(!ok_v2["token"].as_str().unwrap().is_empty());
         assert!(!ok_v2["refreshToken"].as_str().unwrap().is_empty());
+        assert_eq!(ok_v2["user"]["username"], "bob");
+        assert_eq!(ok_v2["user"]["email"], "bob@example.com");
 
-        // Legacy single-round SHA-256 user auto-upgrades to v2:100000: on login
+        // Backwards compatibility with existing v2:100000: rows (must not fail or downgrade)
+        let salt_100k = "salt-100k-compat";
+        let hash_100k = hash_password_v2_rounds("compatpass", salt_100k, 100_000);
+        assert!(hash_100k.starts_with("v2:100000:"));
+        conn.execute(
+            "INSERT INTO users (username, email, password_hash, salt) VALUES ('u100k', 'u100k@example.com', ?1, ?2)",
+            params![hash_100k, salt_100k],
+        )
+        .unwrap();
+        let compat_ok = auth_login(&conn, "u100k", "compatpass");
+        assert!(compat_ok["error"].is_null());
+        let stored_after: String = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE username = 'u100k'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_after, hash_100k);
+
+        // Legacy single-round SHA-256 user auto-upgrades to v2:60000: on login
         let legacy_salt = "legacy-salt-value";
         let legacy_hash = legacy_hash_password("oldpass123", legacy_salt);
         assert!(!legacy_hash.starts_with("v2:"));
@@ -2887,7 +3317,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(new_stored.starts_with("v2:100000:"));
+        assert!(new_stored.starts_with("v2:60000:"));
 
         // Subsequent login still succeeds against upgraded v2 hash
         let second = auth_login(&conn, "carol", "oldpass123");
@@ -2913,9 +3343,36 @@ mod tests {
         let new_refresh = rotated["refreshToken"].as_str().unwrap().to_string();
         assert_ne!(new_token, old_token);
         assert_ne!(new_refresh, old_refresh);
+        assert_eq!(rotated["user"]["username"], "dave");
 
         // Old refresh token is invalidated
         assert!(auth_refresh(&conn, &old_refresh)["error"].is_string());
+
+        // Legacy NULL refresh_expires_at is accepted once and rotated to fresh expiry
+        conn.execute(
+            "UPDATE users SET refresh_expires_at = NULL WHERE username = 'dave'",
+            [],
+        )
+        .unwrap();
+        let migrated = auth_refresh(&conn, &new_refresh);
+        assert!(migrated["error"].is_null());
+        let migrated_refresh = migrated["refreshToken"].as_str().unwrap().to_string();
+        let migrated_exp: String = conn
+            .query_row(
+                "SELECT refresh_expires_at FROM users WHERE username = 'dave'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&migrated_exp).is_ok());
+
+        // Malformed timestamp is rejected
+        conn.execute(
+            "UPDATE users SET refresh_expires_at = 'not-a-timestamp' WHERE username = 'dave'",
+            [],
+        )
+        .unwrap();
+        assert!(auth_refresh(&conn, &migrated_refresh)["error"].is_string());
 
         // Expired refresh token is rejected
         let past = (chrono::Utc::now() - chrono::Duration::days(1))
@@ -2926,7 +3383,115 @@ mod tests {
             params![past],
         )
         .unwrap();
-        assert!(auth_refresh(&conn, &new_refresh)["error"].is_string());
+        assert!(auth_refresh(&conn, &migrated_refresh)["error"].is_string());
+    }
+
+    #[test]
+    fn auth_current_user_logout_and_password_flows() {
+        let conn = setup_memory_db();
+
+        // Register user with email and user without email
+        let reg = auth_register(&conn, "eve", "pass1111", "53123456@qq.com");
+        let token = reg["token"].as_str().unwrap().to_string();
+        let refresh = reg["refreshToken"].as_str().unwrap().to_string();
+
+        // auth_get_current_user
+        assert!(auth_get_current_user(&conn, "")["error"].is_string());
+        assert!(auth_get_current_user(&conn, "badtok")["error"].is_string());
+        let me = auth_get_current_user(&conn, &token);
+        assert!(me["error"].is_null());
+        assert_eq!(me["user"]["username"], "eve");
+        assert_eq!(me["user"]["email"], "53123456@qq.com");
+        assert!(me["user"]["createdAt"].is_string());
+
+        // Legacy NULL token_expires_at accepted
+        conn.execute(
+            "UPDATE users SET token_expires_at = NULL WHERE username = 'eve'",
+            [],
+        )
+        .unwrap();
+        assert!(auth_get_current_user(&conn, &token)["error"].is_null());
+
+        // Expired token rejected
+        let past = (chrono::Utc::now() - chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        conn.execute(
+            "UPDATE users SET token_expires_at = ?1 WHERE username = 'eve'",
+            params![past],
+        )
+        .unwrap();
+        assert!(auth_get_current_user(&conn, &token)["error"].is_string());
+
+        // Restore fresh token via refresh
+        let ref_res = auth_refresh(&conn, &refresh);
+        let tok2 = ref_res["token"].as_str().unwrap().to_string();
+        let ref2 = ref_res["refreshToken"].as_str().unwrap().to_string();
+
+        // auth_change_password: wrong current password, too-short new password, then valid change
+        assert!(auth_change_password(&conn, &tok2, "wrong", "newpass22")["error"].is_string());
+        assert!(auth_change_password(&conn, &tok2, "pass1111", "12345")["error"].is_string());
+        let changed = auth_change_password(&conn, &tok2, "pass1111", "newpass22");
+        assert_eq!(changed["success"], true);
+        let tok3 = changed["token"].as_str().unwrap().to_string();
+        let ref3 = changed["refreshToken"].as_str().unwrap().to_string();
+        assert_ne!(tok3, tok2);
+        assert_ne!(ref3, ref2);
+        assert!(auth_get_current_user(&conn, &tok2)["error"].is_string());
+        assert!(auth_login(&conn, "eve", "pass1111")["error"].is_string());
+        assert!(auth_login(&conn, "eve", "newpass22")["error"].is_null());
+
+        // auth_logout invalidates both token and refresh_token
+        let login_res = auth_login(&conn, "eve", "newpass22");
+        let tok4 = login_res["token"].as_str().unwrap().to_string();
+        let ref4 = login_res["refreshToken"].as_str().unwrap().to_string();
+        let logout_res = auth_logout(&conn, &tok4, &ref4);
+        assert_eq!(logout_res["success"], true);
+        assert!(auth_get_current_user(&conn, &tok4)["error"].is_string());
+        assert!(auth_refresh(&conn, &ref4)["error"].is_string());
+
+        // auth_reset_password: wrong email rejected, valid case-insensitive email succeeds
+        assert!(auth_reset_password(&conn, "eve", "wrong@qq.com", "resetpass33")["error"].is_string());
+        assert!(auth_reset_password(&conn, "eve", "", "resetpass33")["error"].is_string());
+        assert!(auth_reset_password(&conn, "eve", "53123456@QQ.COM", "123")["error"].is_string());
+        let reset_ok = auth_reset_password(&conn, "eve", "53123456@QQ.COM", "resetpass33");
+        assert_eq!(reset_ok["success"], true);
+        assert_eq!(reset_ok["user"]["username"], "eve");
+        assert!(reset_ok["token"].is_string());
+        assert!(reset_ok["refreshToken"].is_string());
+        assert!(auth_login(&conn, "eve", "resetpass33")["error"].is_null());
+
+        // auth_reset_password via email in username field
+        let reset_by_email = auth_reset_password(&conn, "53123456@qq.com", "53123456@qq.com", "resetpass44");
+        assert_eq!(reset_by_email["success"], true);
+        assert!(auth_login(&conn, "eve", "resetpass44")["error"].is_null());
+
+        // auth_reset_password for empty-email account works by username only
+        let no_email = auth_register(&conn, "frank", "frankpass", "");
+        assert!(no_email["error"].is_null());
+        let reset_no_email = auth_reset_password(&conn, "frank", "", "franknew99");
+        assert_eq!(reset_no_email["success"], true);
+        assert_eq!(reset_no_email["user"]["username"], "frank");
+        assert!(auth_login(&conn, "frank", "franknew99")["error"].is_null());
+
+        // auth_list_local_accounts exposes only non-sensitive fields and masks emails
+        let accounts = auth_list_local_accounts(&conn);
+        assert_eq!(accounts.len(), 2);
+        for acc in &accounts {
+            assert!(acc.get("password_hash").is_none());
+            assert!(acc.get("passwordHash").is_none());
+            assert!(acc.get("salt").is_none());
+            assert!(acc.get("token").is_none());
+            assert!(acc.get("refreshToken").is_none());
+            assert!(acc.get("refresh_token").is_none());
+            assert!(acc.get("email").is_none());
+        }
+        let eve_entry = accounts.iter().find(|a| a["username"] == "eve").unwrap();
+        assert_eq!(eve_entry["hasEmail"], true);
+        assert_eq!(eve_entry["maskedEmail"], "53***@qq.com");
+        let frank_entry = accounts.iter().find(|a| a["username"] == "frank").unwrap();
+        assert_eq!(frank_entry["hasEmail"], false);
+        assert_eq!(frank_entry["maskedEmail"], "");
     }
 
     #[test]

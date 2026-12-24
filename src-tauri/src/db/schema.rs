@@ -241,6 +241,8 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           ON users(refresh_token);
         CREATE INDEX IF NOT EXISTS idx_users_token
           ON users(token);
+        CREATE INDEX IF NOT EXISTS idx_users_email
+          ON users(email);
         ",
     )?;
 
@@ -275,7 +277,21 @@ fn migrate_users_table(conn: &Connection) -> Result<(), Box<dyn std::error::Erro
     }
 
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_users_token_expires_at
+        "UPDATE users
+         SET refresh_expires_at = strftime('%Y-%m-%dT%H:%M:%S.000Z', 'now', '+30 days'),
+             token_expires_at = COALESCE(
+               NULLIF(token_expires_at, ''),
+               strftime('%Y-%m-%dT%H:%M:%S.000Z', 'now', '+24 hours')
+             ),
+             updated_at = COALESCE(
+               NULLIF(updated_at, ''),
+               strftime('%Y-%m-%dT%H:%M:%S.000Z', 'now')
+             )
+         WHERE refresh_token IS NOT NULL
+           AND refresh_token != ''
+           AND (refresh_expires_at IS NULL OR refresh_expires_at = '');
+
+         CREATE INDEX IF NOT EXISTS idx_users_token_expires_at
            ON users(token_expires_at);
          CREATE INDEX IF NOT EXISTS idx_users_refresh_expires_at
            ON users(refresh_expires_at);",
