@@ -1,6 +1,6 @@
 [package]
 name = "cineforge"
-version = "2.0.5"
+version = "2.1.0"
 edition = "2021"
 description = "创剧 CineForge — 实现从剧本到电影流线化产出"
 

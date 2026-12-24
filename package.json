@@ -1,5 +1,6 @@
 {
   "name": "cineforge-desktop",
+  "version": "2.1.0",
   "private": true,
   "scripts": {
     "dev": "tauri dev",

@@ -3,19 +3,24 @@ pub mod llm;
 pub mod services;
 pub mod utils;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 mod cmd {
     use crate::db::crud;
-    use crate::services::screenplay;
-    use crate::services::screenplay_store;
+    use crate::services::{self, screenplay, screenplay_store};
+    use futures::StreamExt;
     use rusqlite::Connection;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tauri::{AppHandle, Emitter, State};
-    use sha2::{Digest, Sha256};
+    use tauri_plugin_dialog::DialogExt;
 
-    fn with_db<F, R>(state: &State<'_, Mutex<Connection>>, f: F) -> Result<R, String>
+    type DbState = Arc<Mutex<Connection>>;
+
+    const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+    const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
+    fn with_db<F, R>(state: &DbState, f: F) -> Result<R, String>
     where
         F: FnOnce(&Connection) -> R,
     {
@@ -23,13 +28,56 @@ mod cmd {
         Ok(f(&c))
     }
 
-    #[tauri::command]
-    pub fn get_version() -> String {
-        "2.0.5".to_string()
+    pub(crate) fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mime_type_for_extension(ext: &str) -> &'static str {
+        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "application/octet-stream",
+        }
+    }
+
+    fn parse_unit_index(payload: &serde_json::Value) -> Result<usize, String> {
+        let raw = payload["unitIndex"].as_i64().unwrap_or(0);
+        if raw < 0 {
+            return Err("unitIndex 不能为负数".to_string());
+        }
+        Ok(raw as usize)
     }
 
     #[tauri::command]
-    pub fn get_database_meta(state: State<'_, Mutex<Connection>>) -> serde_json::Value {
+    pub fn get_version() -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    #[tauri::command]
+    pub fn get_database_meta(state: State<'_, DbState>) -> serde_json::Value {
         with_db(&state, |c| {
             let path: String = c
                 .query_row("PRAGMA database_list", [], |row| row.get::<_, String>(2))
@@ -45,13 +93,13 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn get_app_settings(state: State<'_, Mutex<Connection>>) -> Result<crud::AppSettings, String> {
+    pub fn get_app_settings(state: State<'_, DbState>) -> Result<crud::AppSettings, String> {
         with_db(&state, crud::get_app_settings)
     }
 
     #[tauri::command]
     pub fn save_app_settings(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: crud::AppSettings,
     ) -> Result<crud::AppSettings, String> {
         with_db(&state, |c| crud::save_app_settings(c, &payload))
@@ -137,28 +185,28 @@ mod cmd {
 
     #[tauri::command]
     pub fn get_recent_script_tasks(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
     ) -> Result<Vec<crud::ScriptTaskSummary>, String> {
         with_db(&state, |c| crud::get_recent_script_tasks(c, 8))
     }
 
     #[tauri::command]
     pub fn get_recent_image_tasks(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
     ) -> Result<Vec<serde_json::Value>, String> {
         with_db(&state, |c| crud::get_recent_image_tasks(c, 8))
     }
 
     #[tauri::command]
     pub fn get_recent_video_tasks(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
     ) -> Result<Vec<serde_json::Value>, String> {
         with_db(&state, |c| crud::get_recent_video_tasks(c, 8))
     }
 
     #[tauri::command]
     pub fn load_script_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<Option<serde_json::Value>, String> {
         with_db(&state, |c| crud::load_script_task(c, &task_id))
@@ -166,7 +214,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn delete_script_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| crud::delete_script_task(c, &task_id))?;
@@ -175,7 +223,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn delete_image_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| crud::delete_image_task(c, &task_id))?;
@@ -184,7 +232,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn delete_video_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| crud::delete_video_task(c, &task_id))?;
@@ -193,7 +241,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn save_script_draft(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: crud::ScriptDraftInput,
     ) -> Result<crud::ScriptDraftResult, String> {
         with_db(&state, |c| crud::save_script_draft(c, &payload))
@@ -201,7 +249,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn save_image_prompt_draft(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| {
@@ -222,7 +270,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn save_video_prompt_draft(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| {
@@ -242,97 +290,177 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn save_script_generation(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn save_script_generation(
+        app: AppHandle,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        with_db(&state, |c| {
-            let input = crud::ScriptGenerationInput {
-                mode: payload["mode"].as_str().unwrap_or("plot").to_string(),
-                duration: payload["duration"].as_str().map(String::from),
-                input_summary: payload["inputSummary"].as_str().unwrap_or("").to_string(),
-                style_preset: payload["stylePreset"].as_str().map(String::from),
-                genres: payload["genres"].as_str().map(String::from),
-                audience: payload["audience"].as_str().map(String::from),
-                tone: payload["tone"].as_str().map(String::from),
-                ending: payload["ending"].as_str().map(String::from),
-                output_mode: payload["outputMode"].as_str().map(String::from),
-                episodes: payload["episodes"].as_str().map(String::from),
-                custom_style: payload["customStyle"].as_str().map(String::from),
-                existing_project_id: payload["existingProjectId"].as_str().map(String::from),
-                existing_task_id: payload["existingTaskId"].as_str().map(String::from),
-            };
-            let sections = crud::fallback_sections(&input.mode);
-            let result = crud::save_script_generation(c, &input, sections, vec![], None);
-            serde_json::to_value(&result).unwrap_or_default()
-        })
+        let input = crud::ScriptGenerationInput {
+            mode: payload["mode"].as_str().unwrap_or("plot").to_string(),
+            duration: payload["duration"].as_str().map(String::from),
+            input_summary: payload["inputSummary"].as_str().unwrap_or("").to_string(),
+            style_preset: payload["stylePreset"].as_str().map(String::from),
+            genres: payload["genres"].as_str().map(String::from),
+            audience: payload["audience"].as_str().map(String::from),
+            tone: payload["tone"].as_str().map(String::from),
+            ending: payload["ending"].as_str().map(String::from),
+            output_mode: payload["outputMode"].as_str().map(String::from),
+            episodes: payload["episodes"].as_str().map(String::from),
+            custom_style: payload["customStyle"].as_str().map(String::from),
+            existing_project_id: payload["existingProjectId"].as_str().map(String::from),
+            existing_task_id: payload["existingTaskId"].as_str().map(String::from),
+        };
+        let runtime_config = with_db(&state, services::runtime_config_from_conn)?;
+        let app_for_emit = app.clone();
+        let on_chunk = move |chunk: &str| {
+            // Frontend concatenates raw string chunk directly: C(Cn => Cn + fe)
+            app_for_emit.emit("script:stream-chunk", chunk).ok();
+        };
+        let (sections, characters, raw_response) =
+            services::script_generation::generate_script_content(
+                &runtime_config,
+                &input,
+                Some(&on_chunk),
+            )
+            .await?;
+        let result = with_db(&state, |c| {
+            crud::save_script_generation(c, &input, sections, characters, raw_response)
+        })?;
+        serde_json::to_value(&result).map_err(|e| e.to_string())
     }
 
     #[tauri::command]
-    pub fn update_script_body(state: State<'_, Mutex<Connection>>, task_id: String, new_body: String) {
+    pub fn update_script_body(state: State<'_, DbState>, task_id: String, new_body: String) {
         with_db(&state, |c| crud::update_script_body(c, &task_id, &new_body)).ok();
     }
 
     #[tauri::command]
     pub fn import_existing_script(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: crud::ImportScriptInput,
     ) -> Result<crud::ScriptGenerationResult, String> {
         with_db(&state, |c| crud::import_existing_script(c, &payload))
     }
 
     #[tauri::command]
-    pub fn run_script_review(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn run_script_review(
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        with_db(&state, |c| crud::run_script_review(c, &payload))?
+        let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
+        let (runtime_config, script_body) = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            services::script_review::prepare_script_review(&conn, &task_id)?
+        };
+        let review = tokio::task::spawn_blocking(move || {
+            services::script_review::execute_script_review(&runtime_config, &script_body)
+        })
+        .await
+        .map_err(|e| format!("剧本审核任务执行失败：{}", e))?;
+        with_db(&state, |c| {
+            services::script_review::save_script_review_result(c, &task_id, &review)
+        })?
     }
 
     #[tauri::command]
-    pub fn run_image_generation(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn run_image_generation(
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        with_db(&state, |c| crud::run_image_generation(c, &payload))
+        let runtime_config = with_db(&state, services::runtime_config_from_conn)?;
+        let output =
+            services::media_prompts::generate_image_prompts(&runtime_config, &payload).await?;
+        let sections: Vec<serde_json::Value> = output
+            .sections
+            .iter()
+            .map(|s| serde_json::to_value(s).unwrap_or_default())
+            .collect();
+        with_db(&state, |c| {
+            crud::save_image_generation_result(c, &payload, &sections, &output.raw_response)
+        })?
     }
 
     #[tauri::command]
-    pub fn run_video_generation(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn run_video_generation(
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        with_db(&state, |c| crud::run_video_generation(c, &payload))
+        let runtime_config = with_db(&state, services::runtime_config_from_conn)?;
+        let output =
+            services::media_prompts::generate_video_prompts(&runtime_config, &payload).await?;
+        let sections: Vec<serde_json::Value> = output
+            .sections
+            .iter()
+            .map(|s| serde_json::to_value(s).unwrap_or_default())
+            .collect();
+        with_db(&state, |c| {
+            crud::save_video_generation_result(c, &payload, &sections, &output.raw_response)
+        })?
     }
 
     #[tauri::command]
-    pub fn run_image_review(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn run_image_review(
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        with_db(&state, |c| crud::run_image_review(c, &payload))
+        let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
+        let mode = payload["mode"].as_str().unwrap_or("single").to_string();
+        let (runtime_config, content) = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            let cfg = services::runtime_config_from_conn(&conn);
+            let content = crud::load_image_task_content(&conn, &task_id)?;
+            (cfg, content)
+        };
+        let review =
+            services::media_prompts::review_image_prompts(&runtime_config, &content, &mode).await?;
+        with_db(&state, |c| {
+            crud::save_image_review_result(c, &task_id, &review)
+        })?
     }
 
     #[tauri::command]
-    pub fn run_video_review(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn run_video_review(
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        with_db(&state, |c| crud::run_video_review(c, &payload))
+        let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
+        let mode = payload["mode"].as_str().unwrap_or("beat").to_string();
+        let (runtime_config, content) = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            let cfg = services::runtime_config_from_conn(&conn);
+            let content = crud::load_video_task_content(&conn, &task_id)?;
+            (cfg, content)
+        };
+        let review =
+            services::media_prompts::review_video_prompts(&runtime_config, &content, &mode).await?;
+        with_db(&state, |c| {
+            crud::save_video_review_result(c, &task_id, &review)
+        })?
     }
 
     #[tauri::command]
-    pub fn run_asset_extraction(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn run_asset_extraction(
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let conn = state.lock().map_err(|e| e.to_string())?;
-        crud::run_asset_extraction(&conn, &payload)
+        let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
+        let (runtime_config, script_body) = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            services::asset_extraction::prepare_asset_extraction(&conn, &task_id)?
+        };
+        let extracted = tokio::task::spawn_blocking(move || {
+            services::asset_extraction::execute_asset_extraction(&runtime_config, &script_body)
+        })
+        .await
+        .map_err(|e| format!("资产提取任务执行失败：{}", e))?;
+        with_db(&state, |c| {
+            services::asset_extraction::save_asset_extraction_result(c, &task_id, &extracted)
+        })?
     }
 
     #[tauri::command]
     pub fn get_assets_by_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<Vec<serde_json::Value>, String> {
         with_db(&state, |c| crud::get_assets_by_task(c, &task_id))
@@ -340,7 +468,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn update_assets(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
         characters: String,
         scenes: String,
@@ -351,7 +479,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn run_prompt_generation(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let conn = state.lock().map_err(|e| e.to_string())?;
@@ -360,7 +488,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn run_prompt_group_generation(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let conn = state.lock().map_err(|e| e.to_string())?;
@@ -368,13 +496,17 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn update_prompt_output(state: State<'_, Mutex<Connection>>, task_id: String, seedance_groups: String) {
+    pub fn update_prompt_output(
+        state: State<'_, DbState>,
+        task_id: String,
+        seedance_groups: String,
+    ) {
         with_db(&state, |c| crud::update_prompt_output(c, &task_id, &seedance_groups)).ok();
     }
 
     #[tauri::command]
     pub fn get_prompt_output_by_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<Option<serde_json::Value>, String> {
         with_db(&state, |c| crud::get_prompt_output_by_task(c, &task_id))
@@ -382,7 +514,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn get_scene_count(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<Option<i64>, String> {
         with_db(&state, |c| crud::get_scene_count(c, &task_id))
@@ -390,7 +522,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn get_segment_titles(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<Vec<String>, String> {
         with_db(&state, |c| crud::get_segment_titles(c, &task_id))
@@ -398,7 +530,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn run_prompt_quality_check(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| crud::run_quality_check(c, &task_id))
@@ -406,7 +538,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn generate_outline(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let conn = state.lock().map_err(|e| e.to_string())?;
@@ -414,13 +546,13 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn confirm_outline(state: State<'_, Mutex<Connection>>, payload: serde_json::Value) {
+    pub fn confirm_outline(state: State<'_, DbState>, payload: serde_json::Value) {
         with_db(&state, |c| crud::confirm_outline(c, &payload)).ok();
     }
 
     #[tauri::command]
     pub fn get_outline(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         task_id: String,
     ) -> Result<Option<serde_json::Value>, String> {
         with_db(&state, |c| crud::get_outline(c, &task_id))
@@ -429,15 +561,13 @@ mod cmd {
     // ── Projects ──
 
     #[tauri::command]
-    pub fn get_projects(
-        state: State<'_, Mutex<Connection>>,
-    ) -> Result<Vec<serde_json::Value>, String> {
+    pub fn get_projects(state: State<'_, DbState>) -> Result<Vec<serde_json::Value>, String> {
         with_db(&state, crud::get_projects)
     }
 
     #[tauri::command]
     pub fn rename_project(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         project_id: String,
         new_name: String,
     ) -> Result<serde_json::Value, String> {
@@ -447,7 +577,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn delete_project(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         project_id: String,
     ) -> Result<serde_json::Value, String> {
         with_db(&state, |c| crud::delete_project(c, &project_id))??;
@@ -457,18 +587,34 @@ mod cmd {
     // ── Seedance ──
 
     #[tauri::command]
-    pub fn seedance_run_phase_ad(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn seedance_run_phase_ad(
+        app: AppHandle,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
-        let conn = state.lock().map_err(|e| e.to_string())?;
-        crud::seedance_phase_ad(&conn, &task_id)
+        let prepared = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            services::seedance_service::prepare_phase_ad(&conn, &task_id)?
+        };
+        let tid_emit = task_id.clone();
+        let analysis = services::seedance_service::execute_phase_ad_stream(&prepared, |chunk| {
+            app.emit(
+                "seedance:analysis-chunk",
+                serde_json::json!({ "taskId": tid_emit, "chunk": chunk }),
+            )
+            .ok();
+        })
+        .await?;
+        with_db(&state, |c| {
+            services::seedance_service::commit_phase_ad(c, &task_id, &analysis);
+        })?;
+        serde_json::to_value(&analysis).map_err(|e| e.to_string())
     }
 
     #[tauri::command]
     pub fn seedance_get_analysis(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("");
@@ -476,53 +622,247 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn seedance_run_unit(
-        state: State<'_, Mutex<Connection>>,
+    pub async fn seedance_run_unit(
+        app: AppHandle,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
-        let unit_index = payload["unitIndex"].as_i64().unwrap_or(0) as i32;
-        let conn = state.lock().map_err(|e| e.to_string())?;
-        crud::seedance_run_unit(&conn, &task_id, unit_index)
+        let unit_index = parse_unit_index(&payload)?;
+        let prepared = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            services::seedance_service::prepare_unit_generation(&conn, &task_id, unit_index)?
+        };
+        app.emit(
+            "seedance:progress",
+            serde_json::json!({ "taskId": task_id, "unitIndex": unit_index, "status": "generating" }),
+        )
+        .ok();
+
+        let tid_emit = task_id.clone();
+        let outcome = services::seedance_service::execute_unit_stream(&prepared, |chunk| {
+            app.emit(
+                "seedance:unit-chunk",
+                serde_json::json!({ "taskId": tid_emit, "unitIndex": unit_index, "chunk": chunk }),
+            )
+            .ok();
+        })
+        .await;
+
+        match outcome {
+            Ok((copy_area, note_area)) => {
+                let saved = {
+                    let conn = state.lock().map_err(|e| e.to_string())?;
+                    services::seedance_service::commit_unit_success(
+                        &conn,
+                        &task_id,
+                        &prepared,
+                        &copy_area,
+                        &note_area,
+                    )
+                };
+                match saved {
+                    Ok(val) => {
+                        app.emit(
+                            "seedance:progress",
+                            serde_json::json!({ "taskId": task_id, "unitIndex": unit_index, "status": "done" }),
+                        )
+                        .ok();
+                        Ok(val)
+                    }
+                    Err(db_err) => {
+                        app.emit(
+                            "seedance:progress",
+                            serde_json::json!({ "taskId": task_id, "unitIndex": unit_index, "status": "failed", "error": db_err }),
+                        )
+                        .ok();
+                        Err(db_err)
+                    }
+                }
+            }
+            Err(err) => {
+                if let Ok(conn) = state.lock() {
+                    services::seedance_service::commit_unit_failure(&conn, &task_id, &prepared, &err);
+                }
+                app.emit(
+                    "seedance:progress",
+                    serde_json::json!({ "taskId": task_id, "unitIndex": unit_index, "status": "failed", "error": err }),
+                )
+                .ok();
+                Err(err)
+            }
+        }
     }
 
     #[tauri::command]
-    pub fn seedance_run_all(
+    pub async fn seedance_run_all(
         app: AppHandle,
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
-        let concurrency = payload["concurrency"].as_u64().map(|n| n as usize);
-        let conn = state.lock().map_err(|e| e.to_string())?;
-        let results = match tokio::runtime::Handle::try_current() {
-            Ok(h) => tokio::task::block_in_place(|| {
-                h.block_on(crate::services::seedance_service::run_generate_all(
-                    &conn,
-                    &task_id,
-                    concurrency,
-                ))
-            }),
-            Err(_) => tauri::async_runtime::block_on(
-                crate::services::seedance_service::run_generate_all(
-                    &conn,
-                    &task_id,
-                    concurrency,
-                ),
-            ),
-        }?;
-        app.emit("seedance:progress", serde_json::json!({ "taskId": task_id, "progress": 1.0 }))
-            .ok();
+        let concurrency = payload["concurrency"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or(3)
+            .clamp(1, 6);
+        let force_all = payload["force"].as_bool().unwrap_or(false)
+            || payload["regenerateAll"].as_bool().unwrap_or(false);
+
+        let (prepared_units, mut results) = {
+            let conn = state.lock().map_err(|e| e.to_string())?;
+            let analysis = services::seedance_service::get_analysis(&conn, &task_id)
+                .ok_or_else(|| "请先生成 Phase A-D 分析.".to_string())?;
+            let existing = services::seedance_service::list_all_units(&conn, &task_id);
+            let mut done_indices = std::collections::HashSet::new();
+            let mut kept_results = Vec::new();
+            if !force_all {
+                for u in existing {
+                    if u["status"].as_str() == Some("done") {
+                        if let Some(idx) = u["unitIndex"].as_i64() {
+                            if idx >= 0 {
+                                done_indices.insert(idx as usize);
+                            }
+                        }
+                        kept_results.push(u);
+                    }
+                }
+            }
+            let mut to_run = Vec::new();
+            for unit in &analysis.units {
+                if !force_all && done_indices.contains(&unit.index) {
+                    continue;
+                }
+                let prep =
+                    services::seedance_service::prepare_unit_generation(&conn, &task_id, unit.index)?;
+                to_run.push((unit.index, prep));
+            }
+            (to_run, kept_results)
+        };
+
+        let db = state.inner().clone();
+        let outcomes = futures::stream::iter(prepared_units)
+            .map(|(unit_idx, prep)| {
+                let app_c = app.clone();
+                let db_c = db.clone();
+                let tid_c = task_id.clone();
+                async move {
+                    app_c
+                        .emit(
+                            "seedance:progress",
+                            serde_json::json!({ "taskId": tid_c, "unitIndex": unit_idx, "status": "generating" }),
+                        )
+                        .ok();
+                    let tid_emit = tid_c.clone();
+                    let app_emit = app_c.clone();
+                    let outcome =
+                        services::seedance_service::execute_unit_stream(&prep, |chunk| {
+                            app_emit
+                                .emit(
+                                    "seedance:unit-chunk",
+                                    serde_json::json!({ "taskId": tid_emit, "unitIndex": unit_idx, "chunk": chunk }),
+                                )
+                                .ok();
+                        })
+                        .await;
+
+                    match outcome {
+                        Ok((copy_area, note_area)) => {
+                            let saved = match db_c.lock() {
+                                Ok(conn) => services::seedance_service::commit_unit_success(
+                                    &conn,
+                                    &tid_c,
+                                    &prep,
+                                    &copy_area,
+                                    &note_area,
+                                ),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            match saved {
+                                Ok(val) => {
+                                    app_c
+                                        .emit(
+                                            "seedance:progress",
+                                            serde_json::json!({ "taskId": tid_c, "unitIndex": unit_idx, "status": "done" }),
+                                        )
+                                        .ok();
+                                    (unit_idx, Ok(val))
+                                }
+                                Err(db_err) => {
+                                    log::error!(
+                                        "seedance_run_all unit {} commit failed for {}: {}",
+                                        unit_idx,
+                                        tid_c,
+                                        db_err
+                                    );
+                                    app_c
+                                        .emit(
+                                            "seedance:progress",
+                                            serde_json::json!({ "taskId": tid_c, "unitIndex": unit_idx, "status": "failed", "error": db_err }),
+                                        )
+                                        .ok();
+                                    (unit_idx, Err(db_err))
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "seedance_run_all unit {} failed for {}: {}",
+                                unit_idx,
+                                tid_c,
+                                err
+                            );
+                            if let Ok(conn) = db_c.lock() {
+                                services::seedance_service::commit_unit_failure(
+                                    &conn,
+                                    &tid_c,
+                                    &prep,
+                                    &err,
+                                );
+                            }
+                            app_c
+                                .emit(
+                                    "seedance:progress",
+                                    serde_json::json!({ "taskId": tid_c, "unitIndex": unit_idx, "status": "failed", "error": err }),
+                                )
+                                .ok();
+                            (unit_idx, Err(err))
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut failed_count: usize = 0;
+        for (unit_idx, res) in outcomes {
+            match res {
+                Ok(val) => results.push(val),
+                Err(err) => {
+                    failed_count += 1;
+                    results.push(serde_json::json!({
+                        "taskId": task_id,
+                        "unitIndex": unit_idx,
+                        "status": "failed",
+                        "errorMessage": err,
+                    }));
+                }
+            }
+        }
+        results.sort_by_key(|r| r["unitIndex"].as_i64().unwrap_or(0));
+
         Ok(serde_json::json!({
             "taskId": task_id,
-            "completed": true,
+            "completed": failed_count == 0,
+            "failedCount": failed_count,
             "results": results,
         }))
     }
 
     #[tauri::command]
     pub fn seedance_list_units(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("");
@@ -531,7 +871,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn seedance_get_unit(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("");
@@ -552,121 +892,34 @@ mod cmd {
         Ok(())
     }
 
-    fn hash_password(password: &str, salt: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(salt.as_bytes());
-        hasher.update(password.as_bytes());
-        hex::encode(hasher.finalize())
-    }
-
     #[tauri::command]
     pub fn auth_login(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         username: String,
         password: String,
     ) -> serde_json::Value {
-        let result = with_db(&state, |c| {
-            let mut stmt = c
-                .prepare("SELECT password_hash, salt, email FROM users WHERE username = ?1")
-                .ok()?;
-            let row = stmt.query_row([&username], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .ok()?;
-            Some(row)
-        });
-
-        match result {
-            Ok(Some((hash, salt, _email))) => {
-                if hash_password(&password, &salt) != hash {
-                    return serde_json::json!({ "error": "用户名或密码错误" });
-                }
-                let token = uuid::Uuid::new_v4().to_string();
-                let refresh_token = uuid::Uuid::new_v4().to_string();
-                let _ = with_db(&state, |c| {
-                    c.execute(
-                        "UPDATE users SET token = ?1, refresh_token = ?2 WHERE username = ?3",
-                        rusqlite::params![token, refresh_token, username],
-                    )
-                });
-                serde_json::json!({ "token": token, "refreshToken": refresh_token })
-            }
-            _ => serde_json::json!({ "error": "用户名或密码错误" }),
-        }
+        with_db(&state, |c| crud::auth_login(c, &username, &password))
+            .unwrap_or_else(|e| serde_json::json!({ "error": format!("登录失败：{}", e) }))
     }
 
     #[tauri::command]
     pub fn auth_register(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         username: String,
         password: String,
         email: String,
     ) -> serde_json::Value {
-        // Check if user exists
-        let exists = with_db(&state, |c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM users WHERE username = ?1",
-                [&username],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-        })
-        .unwrap_or(0);
-
-        if exists > 0 {
-            return serde_json::json!({ "error": "用户名已被注册" });
-        }
-
-        let salt = uuid::Uuid::new_v4().to_string();
-        let hash = hash_password(&password, &salt);
-        let token = uuid::Uuid::new_v4().to_string();
-        let refresh_token = uuid::Uuid::new_v4().to_string();
-
-        let ok = with_db(&state, |c| {
-            c.execute(
-                "INSERT INTO users (username, email, password_hash, salt, token, refresh_token) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![username, email, hash, salt, token, refresh_token],
-            )
-        });
-
-        match ok {
-            Ok(_) => serde_json::json!({ "token": token, "refreshToken": refresh_token }),
-            Err(e) => serde_json::json!({ "error": format!("注册失败: {}", e) }),
-        }
+        with_db(&state, |c| crud::auth_register(c, &username, &password, &email))
+            .unwrap_or_else(|e| serde_json::json!({ "error": format!("注册失败：{}", e) }))
     }
 
     #[tauri::command]
     pub fn auth_refresh(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         refresh_token: String,
     ) -> serde_json::Value {
-        let result = with_db(&state, |c| {
-            let mut stmt = c
-                .prepare("SELECT username FROM users WHERE refresh_token = ?1")
-                .ok()?;
-            let username = stmt
-                .query_row([&refresh_token], |r| r.get::<_, String>(0))
-                .ok()?;
-            Some(username)
-        });
-
-        match result {
-            Ok(Some(username)) => {
-                let new_token = uuid::Uuid::new_v4().to_string();
-                let _ = with_db(&state, |c| {
-                    c.execute(
-                        "UPDATE users SET token = ?1 WHERE username = ?2",
-                        rusqlite::params![new_token, username],
-                    )
-                });
-                serde_json::json!({ "token": new_token })
-            }
-            _ => serde_json::json!({ "error": "refresh token 无效" }),
-        }
+        with_db(&state, |c| crud::auth_refresh(c, &refresh_token))
+            .unwrap_or_else(|e| serde_json::json!({ "error": format!("刷新令牌失败：{}", e) }))
     }
 
     // ── Screenplay ──
@@ -709,9 +962,7 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn screenplay_list_recent_projects(
-        limit: Option<usize>,
-    ) -> Vec<serde_json::Value> {
+    pub fn screenplay_list_recent_projects(limit: Option<usize>) -> Vec<serde_json::Value> {
         screenplay::list_recent_projects(limit.unwrap_or(20))
     }
 
@@ -722,9 +973,7 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn screenplay_update_step_structured(
-        payload: serde_json::Value,
-    ) -> serde_json::Value {
+    pub fn screenplay_update_step_structured(payload: serde_json::Value) -> serde_json::Value {
         let pid = payload["projectId"].as_str().unwrap_or("");
         let step = payload["stepNumber"].as_i64().unwrap_or(1) as u8;
         let structured = payload["structured"].clone();
@@ -742,7 +991,7 @@ mod cmd {
 
     #[tauri::command]
     pub fn screenplay_finalize_to_script_task(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let pid = payload["projectId"].as_str().unwrap_or("");
@@ -753,7 +1002,7 @@ mod cmd {
     #[tauri::command]
     pub async fn screenplay_generate_step(
         app: AppHandle,
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let pid = payload["projectId"].as_str().unwrap_or("").to_string();
@@ -766,23 +1015,20 @@ mod cmd {
         };
         let settings_json = serde_json::to_value(&settings).unwrap_or_default();
 
-        screenplay::generate_step_async(
-            settings_json, &pid, step, feedback,
-            |chunk| {
-                app.emit(
-                    "screenplay:stream-chunk",
-                    serde_json::json!({ "projectId": pid, "stepNumber": step, "chunk": chunk }),
-                )
-                .ok();
-            },
-        )
+        screenplay::generate_step_async(settings_json, &pid, step, feedback, |chunk| {
+            app.emit(
+                "screenplay:stream-chunk",
+                serde_json::json!({ "projectId": pid, "stepNumber": step, "chunk": chunk }),
+            )
+            .ok();
+        })
         .await
     }
 
     #[tauri::command]
     pub async fn screenplay_selfcheck_step(
         app: AppHandle,
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let pid = payload["projectId"].as_str().unwrap_or("").to_string();
@@ -794,21 +1040,20 @@ mod cmd {
         };
         let settings_json = serde_json::to_value(&settings).unwrap_or_default();
 
-        screenplay::selfcheck_step_async(
-            settings_json, &pid, step,
-            |chunk| {
-                app.emit(
-                    "screenplay:stream-chunk",
-                    serde_json::json!({ "projectId": pid, "stepNumber": step, "chunk": chunk }),
-                )
-                .ok();
-            },
-        )
+        screenplay::selfcheck_step_async(settings_json, &pid, step, |chunk| {
+            app.emit(
+                "screenplay:stream-chunk",
+                serde_json::json!({ "projectId": pid, "stepNumber": step, "chunk": chunk }),
+            )
+            .ok();
+        })
         .await
     }
 
     #[tauri::command]
-    pub fn screenplay_get_cached_selfcheck(payload: serde_json::Value) -> Option<serde_json::Value> {
+    pub fn screenplay_get_cached_selfcheck(
+        payload: serde_json::Value,
+    ) -> Option<serde_json::Value> {
         let pid = payload["projectId"].as_str().unwrap_or("");
         let step = payload["stepNumber"].as_i64().unwrap_or(1) as u8;
         screenplay::get_cached_selfcheck(pid, step)
@@ -866,7 +1111,7 @@ mod cmd {
 
     #[tauri::command]
     pub async fn screenplay_regenerate_checkpoint(
-        state: State<'_, Mutex<Connection>>,
+        state: State<'_, DbState>,
         payload: serde_json::Value,
     ) -> Result<String, String> {
         let pid = payload["projectId"].as_str().unwrap_or("").to_string();
@@ -884,43 +1129,175 @@ mod cmd {
     // ── File dialogs ──
 
     #[tauri::command]
-    pub fn select_text_file() -> serde_json::Value {
-        serde_json::json!({ "cancelled": true, "content": "" })
+    pub async fn select_text_file(app: AppHandle) -> serde_json::Value {
+        let result = tokio::task::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .add_filter("Text files", &["txt", "md", "fountain", "fdx", "csv", "json"])
+                .blocking_pick_file();
+            let Some(file_path) = picked else {
+                return serde_json::json!({ "cancelled": true, "content": "" });
+            };
+            let path = match file_path.into_path() {
+                Ok(p) => p,
+                Err(e) => {
+                    return serde_json::json!({
+                        "cancelled": true,
+                        "content": "",
+                        "error": format!("无法解析文件路径：{}", e),
+                    });
+                }
+            };
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    return serde_json::json!({
+                        "cancelled": true,
+                        "content": "",
+                        "error": format!("读取文件信息失败：{}", e),
+                    });
+                }
+            };
+            if meta.len() > MAX_TEXT_FILE_BYTES {
+                return serde_json::json!({
+                    "cancelled": true,
+                    "content": "",
+                    "error": "文件超过 10 MB 大小限制",
+                });
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(content) => serde_json::json!({
+                    "cancelled": false,
+                    "filePath": path.to_string_lossy().to_string(),
+                    "content": content,
+                }),
+                Err(e) => serde_json::json!({
+                    "cancelled": true,
+                    "content": "",
+                    "error": format!("读取文本文件失败：{}", e),
+                }),
+            }
+        })
+        .await;
+
+        result.unwrap_or_else(|e| {
+            serde_json::json!({
+                "cancelled": true,
+                "content": "",
+                "error": format!("文件选择任务异常：{}", e),
+            })
+        })
     }
 
     #[tauri::command]
-    pub fn select_image_file() -> serde_json::Value {
-        serde_json::json!({ "cancelled": true, "base64": "", "mimeType": "" })
+    pub async fn select_image_file(app: AppHandle) -> serde_json::Value {
+        let result = tokio::task::spawn_blocking(move || {
+            let picked = app
+                .dialog()
+                .file()
+                .add_filter("Image files", &["png", "jpg", "jpeg", "webp", "gif"])
+                .blocking_pick_file();
+            let Some(file_path) = picked else {
+                return serde_json::json!({ "cancelled": true, "base64": "", "mimeType": "" });
+            };
+            let path = match file_path.into_path() {
+                Ok(p) => p,
+                Err(e) => {
+                    return serde_json::json!({
+                        "cancelled": true,
+                        "base64": "",
+                        "mimeType": "",
+                        "error": format!("无法解析文件路径：{}", e),
+                    });
+                }
+            };
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    return serde_json::json!({
+                        "cancelled": true,
+                        "base64": "",
+                        "mimeType": "",
+                        "error": format!("读取图片信息失败：{}", e),
+                    });
+                }
+            };
+            if meta.len() > MAX_IMAGE_FILE_BYTES {
+                return serde_json::json!({
+                    "cancelled": true,
+                    "base64": "",
+                    "mimeType": "",
+                    "error": "图片超过 20 MB 大小限制",
+                });
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    return serde_json::json!({
+                        "cancelled": true,
+                        "base64": "",
+                        "mimeType": "",
+                        "error": format!("读取图片文件失败：{}", e),
+                    });
+                }
+            };
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let mime_type = mime_type_for_extension(ext);
+            let base64 = encode_base64(&bytes);
+            serde_json::json!({
+                "cancelled": false,
+                "filePath": path.to_string_lossy().to_string(),
+                "base64": base64,
+                "mimeType": mime_type,
+            })
+        })
+        .await;
+
+        result.unwrap_or_else(|e| {
+            serde_json::json!({
+                "cancelled": true,
+                "base64": "",
+                "mimeType": "",
+                "error": format!("图片选择任务异常：{}", e),
+            })
+        })
     }
 }
 
 pub fn run() {
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    std::panic::set_hook(Box::new(|panic_info| {
+        log::error!("CineForge unhandled panic: {}", panic_info);
+    }));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
-            let db_path = app
-                .path()
-                .app_data_dir()
-                .expect("failed to resolve app data dir")
-                .join("cineforge.db");
+            let app_data = app.path().app_data_dir()?;
+            let db_path = app_data.join("cineforge.db");
 
             if let Some(parent) = db_path.parent() {
-                std::fs::create_dir_all(parent).ok();
+                std::fs::create_dir_all(parent)?;
             }
 
-            let conn = db::init_database(&db_path).expect("failed to initialize database");
-            app.manage(Mutex::new(conn));
+            let conn = db::init_database(&db_path)?;
+            app.manage(Arc::new(Mutex::new(conn)));
             app.manage(Mutex::<Option<String>>::new(None));
 
             // Initialize screenplay projects directory
-            let app_data = app.path().app_data_dir().expect("failed to resolve app data dir");
             services::screenplay_store::init_projects_dir(&app_data);
 
-            log::info!("CineForge started, database at: {:?}", db_path);
+            log::info!(
+                "CineForge v{} started, database at: {:?}",
+                env!("CARGO_PKG_VERSION"),
+                db_path
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -996,4 +1373,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running CineForge");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd::{encode_base64, mime_type_for_extension};
+
+    #[test]
+    fn base64_rfc4648_vectors_and_binary() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[0xff, 0x00, 0xab]), "/wCr");
+    }
+
+    #[test]
+    fn mime_type_detection() {
+        assert_eq!(mime_type_for_extension("png"), "image/png");
+        assert_eq!(mime_type_for_extension("PNG"), "image/png");
+        assert_eq!(mime_type_for_extension(".jpg"), "image/jpeg");
+        assert_eq!(mime_type_for_extension("JPEG"), "image/jpeg");
+        assert_eq!(mime_type_for_extension("webp"), "image/webp");
+        assert_eq!(mime_type_for_extension("gif"), "image/gif");
+        assert_eq!(mime_type_for_extension("bmp"), "application/octet-stream");
+    }
 }
