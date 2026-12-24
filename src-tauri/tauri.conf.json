@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicedoc/tauri/HEAD/tooling/cli/config.schema.json",
   "productName": "CineForge",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "identifier": "com.cineforge.desktop",
   "build": {
     "frontendDist": "../dist",

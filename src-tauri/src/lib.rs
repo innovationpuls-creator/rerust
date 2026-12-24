@@ -881,6 +881,46 @@ mod cmd {
 
     // ── Auth / Token ──
 
+    fn sync_auth_token_from_response(
+        auth_state: &State<'_, Mutex<Option<String>>>,
+        res: &serde_json::Value,
+    ) {
+        if let Some(token) = res
+            .get("token")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.trim().is_empty())
+        {
+            if let Ok(mut guard) = auth_state.lock() {
+                *guard = Some(token.to_string());
+            }
+        }
+    }
+
+    fn resolve_auth_token(
+        auth_state: &State<'_, Mutex<Option<String>>>,
+        token: Option<String>,
+    ) -> String {
+        if let Some(t) = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            return t;
+        }
+        auth_state
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    async fn run_auth_blocking<F>(db: DbState, err_prefix: &str, f: F) -> serde_json::Value
+    where
+        F: FnOnce(&Connection) -> serde_json::Value + Send + 'static,
+    {
+        match tokio::task::spawn_blocking(move || with_db(&db, f)).await {
+            Ok(Ok(val)) => val,
+            Ok(Err(e)) => serde_json::json!({ "error": format!("{}：{}", err_prefix, e) }),
+            Err(e) => serde_json::json!({ "error": format!("{}：{}", err_prefix, e) }),
+        }
+    }
+
     #[tauri::command]
     pub fn set_auth_token(
         auth_state: State<'_, Mutex<Option<String>>>,
@@ -893,33 +933,140 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn auth_login(
+    pub async fn auth_login(
         state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
         username: String,
         password: String,
-    ) -> serde_json::Value {
-        with_db(&state, |c| crud::auth_login(c, &username, &password))
-            .unwrap_or_else(|e| serde_json::json!({ "error": format!("登录失败：{}", e) }))
+    ) -> Result<serde_json::Value, String> {
+        let db = state.inner().clone();
+        let res = run_auth_blocking(db, "登录失败", move |c| {
+            crud::auth_login(c, &username, &password)
+        })
+        .await;
+        sync_auth_token_from_response(&auth_state, &res);
+        Ok(res)
     }
 
     #[tauri::command]
-    pub fn auth_register(
+    pub async fn auth_register(
         state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
         username: String,
         password: String,
         email: String,
-    ) -> serde_json::Value {
-        with_db(&state, |c| crud::auth_register(c, &username, &password, &email))
-            .unwrap_or_else(|e| serde_json::json!({ "error": format!("注册失败：{}", e) }))
+    ) -> Result<serde_json::Value, String> {
+        let db = state.inner().clone();
+        let res = run_auth_blocking(db, "注册失败", move |c| {
+            crud::auth_register(c, &username, &password, &email)
+        })
+        .await;
+        sync_auth_token_from_response(&auth_state, &res);
+        Ok(res)
     }
 
     #[tauri::command]
-    pub fn auth_refresh(
+    pub async fn auth_refresh(
         state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
         refresh_token: String,
-    ) -> serde_json::Value {
-        with_db(&state, |c| crud::auth_refresh(c, &refresh_token))
-            .unwrap_or_else(|e| serde_json::json!({ "error": format!("刷新令牌失败：{}", e) }))
+    ) -> Result<serde_json::Value, String> {
+        let db = state.inner().clone();
+        let res = run_auth_blocking(db, "刷新令牌失败", move |c| {
+            crud::auth_refresh(c, &refresh_token)
+        })
+        .await;
+        sync_auth_token_from_response(&auth_state, &res);
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub async fn auth_get_current_user(
+        state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
+        token: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let resolved_token = resolve_auth_token(&auth_state, token);
+        let db = state.inner().clone();
+        Ok(run_auth_blocking(db, "获取当前用户失败", move |c| {
+            crud::auth_get_current_user(c, &resolved_token)
+        })
+        .await)
+    }
+
+    #[tauri::command]
+    pub async fn auth_logout(
+        state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
+        token: Option<String>,
+        refresh_token: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let explicit_token = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let stored_token = auth_state
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .filter(|s| !s.trim().is_empty());
+        let refresh = refresh_token.unwrap_or_default();
+        let db = state.inner().clone();
+        Ok(run_auth_blocking(db, "退出登录失败", move |c| {
+            let primary = explicit_token
+                .as_deref()
+                .or(stored_token.as_deref())
+                .unwrap_or("");
+            let out = crud::auth_logout(c, primary, &refresh);
+            if let (Some(explicit), Some(stored)) =
+                (explicit_token.as_deref(), stored_token.as_deref())
+            {
+                if explicit != stored {
+                    let _ = crud::auth_logout(c, stored, "");
+                }
+            }
+            out
+        })
+        .await)
+    }
+
+    #[tauri::command]
+    pub async fn auth_change_password(
+        state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
+        token: Option<String>,
+        current_password: String,
+        new_password: String,
+    ) -> Result<serde_json::Value, String> {
+        let resolved_token = resolve_auth_token(&auth_state, token);
+        let db = state.inner().clone();
+        let res = run_auth_blocking(db, "修改密码失败", move |c| {
+            crud::auth_change_password(c, &resolved_token, &current_password, &new_password)
+        })
+        .await;
+        sync_auth_token_from_response(&auth_state, &res);
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub async fn auth_reset_password(
+        state: State<'_, DbState>,
+        auth_state: State<'_, Mutex<Option<String>>>,
+        username: String,
+        email: String,
+        new_password: String,
+    ) -> Result<serde_json::Value, String> {
+        let db = state.inner().clone();
+        let res = run_auth_blocking(db, "重置密码失败", move |c| {
+            crud::auth_reset_password(c, &username, &email, &new_password)
+        })
+        .await;
+        sync_auth_token_from_response(&auth_state, &res);
+        Ok(res)
+    }
+
+    #[tauri::command]
+    pub fn auth_list_local_accounts(state: State<'_, DbState>) -> Vec<serde_json::Value> {
+        with_db(&state, crud::auth_list_local_accounts).unwrap_or_default()
     }
 
     // ── Screenplay ──
@@ -1350,6 +1497,11 @@ pub fn run() {
             cmd::auth_login,
             cmd::auth_register,
             cmd::auth_refresh,
+            cmd::auth_get_current_user,
+            cmd::auth_logout,
+            cmd::auth_change_password,
+            cmd::auth_reset_password,
+            cmd::auth_list_local_accounts,
             cmd::screenplay_skill_status,
             cmd::screenplay_create_project,
             cmd::screenplay_get_project,
