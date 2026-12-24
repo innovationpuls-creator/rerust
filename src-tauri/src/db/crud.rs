@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use uuid::Uuid;
@@ -1184,66 +1185,785 @@ pub fn update_prompt_output(conn: &Connection, task_id: &str, seedance_groups: &
     }
 }
 
-// ── Generation & Review (mock wrappers) ──
+// ── Media Prompt Generation & Review ──
+
+fn non_empty_trimmed_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn input_str_or_empty(val: &serde_json::Value, keys: &[&str]) -> String {
+    for key in keys {
+        if let Some(s) = val.get(*key).and_then(|v| v.as_str()) {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+fn media_project_name(prefix: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return format!("{}项目", prefix);
+    }
+    let truncated: String = trimmed.chars().take(18).collect();
+    format!("{} - {}", prefix, truncated)
+}
+
+fn format_sections_json(sections_json: &str) -> String {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(sections_json)
+    else {
+        return String::new();
+    };
+
+    let mut formatted = Vec::new();
+    for item in items {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let content_text = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let lines_text = item
+            .get("lines")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+
+        let body = match (content_text.is_empty(), lines_text.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => content_text.to_string(),
+            (true, false) => lines_text,
+            (false, false) => {
+                if content_text.contains(&lines_text) {
+                    content_text.to_string()
+                } else {
+                    format!("{}\n{}", content_text, lines_text)
+                }
+            }
+        };
+
+        if title.is_empty() && body.is_empty() {
+            continue;
+        }
+        if !title.is_empty() && !body.is_empty() {
+            formatted.push(format!("【{}】\n{}", title, body));
+        } else if !body.is_empty() {
+            formatted.push(body);
+        } else {
+            formatted.push(title.to_string());
+        }
+    }
+
+    formatted.join("\n\n")
+}
+
+struct MediaTaskSpec {
+    module_type: &'static str,
+    task_table: &'static str,
+    output_table: &'static str,
+    col_primary: &'static str,
+    col_style: &'static str,
+    col_focus: &'static str,
+    project_prefix: &'static str,
+    primary_keys: &'static [&'static str],
+    style_keys: &'static [&'static str],
+    focus_keys: &'static [&'static str],
+}
+
+const IMAGE_TASK_SPEC: MediaTaskSpec = MediaTaskSpec {
+    module_type: "image",
+    task_table: "image_tasks",
+    output_table: "image_outputs",
+    col_primary: "source_script",
+    col_style: "visual_style",
+    col_focus: "image_goal",
+    project_prefix: "图片提示词",
+    primary_keys: &["sourceScript", "source_script"],
+    style_keys: &["visualStyle", "visual_style"],
+    focus_keys: &["imageGoal", "image_goal"],
+};
+
+const VIDEO_TASK_SPEC: MediaTaskSpec = MediaTaskSpec {
+    module_type: "video",
+    task_table: "video_tasks",
+    output_table: "video_outputs",
+    col_primary: "script_beats",
+    col_style: "video_style",
+    col_focus: "motion_focus",
+    project_prefix: "视频提示词",
+    primary_keys: &["scriptBeats", "script_beats"],
+    style_keys: &["videoStyle", "video_style"],
+    focus_keys: &["motionFocus", "motion_focus"],
+};
+
+fn save_media_generation_result(
+    conn: &Connection,
+    spec: &MediaTaskSpec,
+    input: &serde_json::Value,
+    sections: &[serde_json::Value],
+    raw_response: &str,
+) -> Result<serde_json::Value, String> {
+    let t = now();
+    let existing_task_id = non_empty_trimmed_str(input, "existingTaskId")
+        .or_else(|| non_empty_trimmed_str(input, "existing_task_id"))
+        .or_else(|| non_empty_trimmed_str(input, "taskId"));
+    let existing_project_id = non_empty_trimmed_str(input, "existingProjectId")
+        .or_else(|| non_empty_trimmed_str(input, "existing_project_id"))
+        .or_else(|| non_empty_trimmed_str(input, "projectId"));
+
+    let provided_mode = non_empty_trimmed_str(input, "mode").unwrap_or("");
+    let primary_val = input_str_or_empty(input, spec.primary_keys);
+    let style_val = input_str_or_empty(input, spec.style_keys);
+    let focus_val = input_str_or_empty(input, spec.focus_keys);
+    let sections_json = serde_json::to_string(sections).map_err(|e| e.to_string())?;
+    let project_name = media_project_name(spec.project_prefix, &primary_val);
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+
+    let task_id = existing_task_id.map(String::from).unwrap_or_else(uuid);
+    let project_id = if let Some(pid) = existing_project_id {
+        pid.to_string()
+    } else if let Some(tid) = existing_task_id {
+        tx.query_row(
+            &format!("SELECT project_id FROM {} WHERE id = ?1", spec.task_table),
+            params![tid],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .unwrap_or_else(uuid)
+    } else {
+        uuid()
+    };
+
+    tx.execute(
+        "INSERT INTO projects (id, name, module_type, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET status = 'active', updated_at = excluded.updated_at",
+        params![project_id, project_name, spec.module_type, t, t],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.execute(
+        &format!(
+            "INSERT INTO {tbl} (id, project_id, mode, {c1}, {c2}, {c3}, stage, created_at, updated_at)
+             VALUES (?1, ?2, CASE WHEN ?3 != '' THEN ?3 ELSE 'default' END, ?4, ?5, ?6, 'ready', ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               mode = CASE WHEN ?3 != '' THEN ?3 ELSE {tbl}.mode END,
+               {c1} = CASE WHEN excluded.{c1} != '' THEN excluded.{c1} ELSE {tbl}.{c1} END,
+               {c2} = CASE WHEN excluded.{c2} != '' THEN excluded.{c2} ELSE {tbl}.{c2} END,
+               {c3} = CASE WHEN excluded.{c3} != '' THEN excluded.{c3} ELSE {tbl}.{c3} END,
+               stage = 'ready',
+               updated_at = excluded.updated_at",
+            tbl = spec.task_table,
+            c1 = spec.col_primary,
+            c2 = spec.col_style,
+            c3 = spec.col_focus,
+        ),
+        params![
+            task_id,
+            project_id,
+            provided_mode,
+            primary_val,
+            style_val,
+            focus_val,
+            t,
+            t
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.execute(
+        &format!(
+            "INSERT INTO {} (id, task_id, sections_json, raw_response, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            spec.output_table
+        ),
+        params![uuid(), task_id, sections_json, raw_response, t],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(serde_json::json!({
+        "projectId": project_id,
+        "taskId": task_id,
+        "sections": sections,
+        "generatedAt": t,
+    }))
+}
+
+pub fn save_image_generation_result(
+    conn: &rusqlite::Connection,
+    input: &serde_json::Value,
+    sections: &[serde_json::Value],
+    raw_response: &str,
+) -> Result<serde_json::Value, String> {
+    save_media_generation_result(conn, &IMAGE_TASK_SPEC, input, sections, raw_response)
+}
+
+pub fn save_video_generation_result(
+    conn: &rusqlite::Connection,
+    input: &serde_json::Value,
+    sections: &[serde_json::Value],
+    raw_response: &str,
+) -> Result<serde_json::Value, String> {
+    save_media_generation_result(conn, &VIDEO_TASK_SPEC, input, sections, raw_response)
+}
+
+fn load_media_task_content(
+    conn: &Connection,
+    task_id: &str,
+    output_table: &'static str,
+    task_table: &'static str,
+    fallback_col: &'static str,
+    label: &'static str,
+) -> Result<String, String> {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return Err(format!("{}任务 ID 不能为空", label));
+    }
+
+    let latest_sections_json: Option<String> = conn
+        .query_row(
+            &format!(
+                "SELECT sections_json FROM {} WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                output_table
+            ),
+            params![tid],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+
+    if let Some(ref raw_sections) = latest_sections_json {
+        let formatted = format_sections_json(raw_sections);
+        if !formatted.trim().is_empty() {
+            return Ok(formatted);
+        }
+    }
+
+    let fallback: Option<String> = conn
+        .query_row(
+            &format!("SELECT {} FROM {} WHERE id = ?1", fallback_col, task_table),
+            params![tid],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+
+    if let Some(text) = fallback.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok(text);
+    }
+
+    Err(format!("未找到{}任务 {} 的可审核内容", label, tid))
+}
+
+pub fn load_image_task_content(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<String, String> {
+    load_media_task_content(
+        conn,
+        task_id,
+        "image_outputs",
+        "image_tasks",
+        "source_script",
+        "图片",
+    )
+}
+
+pub fn load_video_task_content(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<String, String> {
+    load_media_task_content(
+        conn,
+        task_id,
+        "video_outputs",
+        "video_tasks",
+        "script_beats",
+        "视频",
+    )
+}
+
+fn save_media_review_result(
+    conn: &Connection,
+    review_table: &'static str,
+    label: &'static str,
+    task_id: &str,
+    review: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let tid = task_id.trim();
+    if tid.is_empty() {
+        return Err(format!("{}任务 ID 不能为空", label));
+    }
+
+    let score: i64 = review
+        .get("score")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f.round() as i64)
+                })
+                .or_else(|| {
+                    v.as_str().and_then(|s| {
+                        s.trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite())
+                            .map(|f| f.round() as i64)
+                    })
+                })
+        })
+        .unwrap_or(0)
+        .clamp(0, 100);
+
+    let status = match review
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    {
+        Some("passed") => "passed",
+        Some("failed") => "failed",
+        Some(other) if other.eq_ignore_ascii_case("pass") => "passed",
+        Some(other) if other.eq_ignore_ascii_case("fail") => "failed",
+        _ => {
+            if score >= 80 {
+                "passed"
+            } else {
+                "failed"
+            }
+        }
+    };
+
+    let default_summary = if status == "passed" {
+        "审核通过"
+    } else {
+        "审核未通过"
+    };
+    let summary = review
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_summary);
+
+    let empty_arr = serde_json::Value::Array(Vec::new());
+    let issues_json = serde_json::to_string(review.get("issues").unwrap_or(&empty_arr))
+        .unwrap_or_else(|_| "[]".to_string());
+    let suggestions_json = serde_json::to_string(review.get("suggestions").unwrap_or(&empty_arr))
+        .unwrap_or_else(|_| "[]".to_string());
+    let review_model = review
+        .get("reviewModel")
+        .or_else(|| review.get("model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let created_at = non_empty_trimmed_str(review, "createdAt")
+        .map(String::from)
+        .unwrap_or_else(now);
+
+    conn.execute(
+        &format!(
+            "INSERT INTO {} (id, task_id, score, status, summary, issues_json, suggestions_json, review_model, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            review_table
+        ),
+        params![
+            uuid(),
+            tid,
+            score,
+            status,
+            summary,
+            issues_json,
+            suggestions_json,
+            review_model,
+            created_at,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut out = if review.is_object() {
+        review.clone()
+    } else {
+        serde_json::json!({})
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("score".to_string(), serde_json::json!(score));
+        obj.insert("status".to_string(), serde_json::json!(status));
+        obj.insert("summary".to_string(), serde_json::json!(summary));
+        obj.insert("createdAt".to_string(), serde_json::json!(created_at));
+    }
+
+    Ok(out)
+}
+
+pub fn save_image_review_result(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    review: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    save_media_review_result(conn, "image_review_records", "图片", task_id, review)
+}
+
+pub fn save_video_review_result(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    review: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    save_media_review_result(conn, "video_review_records", "视频", task_id, review)
+}
+
+// ── Authentication ──
+
+const AUTH_HASH_ROUNDS: u32 = 100_000;
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn legacy_hash_password(password: &str, salt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(password.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn hash_password_v2_rounds(password: &str, salt: &str, rounds: u32) -> String {
+    let rounds = rounds.max(1);
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(password.as_bytes());
+    let mut digest = hasher.finalize();
+    for _ in 1..rounds {
+        let mut next = Sha256::new();
+        next.update(digest);
+        next.update(salt.as_bytes());
+        digest = next.finalize();
+    }
+    format!("v2:{}:{}", rounds, hex::encode(digest))
+}
+
+fn hash_password_v2(password: &str, salt: &str) -> String {
+    hash_password_v2_rounds(password, salt, AUTH_HASH_ROUNDS)
+}
+
+/// Returns `(password_matches, needs_rehash_upgrade)`.
+fn verify_password(password: &str, salt: &str, stored_hash: &str) -> (bool, bool) {
+    if let Some(rest) = stored_hash.strip_prefix("v2:") {
+        let mut parts = rest.splitn(2, ':');
+        let rounds_str = parts.next().unwrap_or("");
+        let expected_hex = parts.next().unwrap_or("");
+        let Ok(rounds) = rounds_str.parse::<u32>() else {
+            return (false, false);
+        };
+        if rounds == 0 || expected_hex.is_empty() {
+            return (false, false);
+        }
+        let computed = hash_password_v2_rounds(password, salt, rounds);
+        let ok = ct_eq(computed.as_bytes(), stored_hash.as_bytes());
+        let needs_upgrade = ok && rounds < AUTH_HASH_ROUNDS;
+        (ok, needs_upgrade)
+    } else {
+        let computed = legacy_hash_password(password, salt);
+        let ok = ct_eq(computed.as_bytes(), stored_hash.as_bytes());
+        (ok, ok)
+    }
+}
+
+fn generate_auth_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    hex::encode(bytes)
+}
+
+fn auth_timestamps() -> (String, String, String) {
+    let current = chrono::Utc::now();
+    let updated_at = current.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let token_expires_at = (current + chrono::Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let refresh_expires_at = (current + chrono::Duration::days(30))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    (updated_at, token_expires_at, refresh_expires_at)
+}
+
+fn is_timestamp_expired(expires_at: Option<&str>) -> bool {
+    let Some(raw) = expires_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(dt) => dt.with_timezone(&chrono::Utc) <= chrono::Utc::now(),
+        Err(_) => true,
+    }
+}
+
+fn validate_username(username: &str) -> Result<&str, &'static str> {
+    let trimmed = username.trim();
+    let len = trimmed.chars().count();
+    if !(2..=64).contains(&len) {
+        return Err("用户名长度需为 2-64 个字符");
+    }
+    Ok(trimmed)
+}
+
+fn validate_password(password: &str) -> Result<(), &'static str> {
+    if password.chars().count() < 6 {
+        return Err("密码长度不能少于 6 位");
+    }
+    Ok(())
+}
+
+pub fn auth_login(
+    conn: &rusqlite::Connection,
+    username: &str,
+    password: &str,
+) -> serde_json::Value {
+    let username = match validate_username(username) {
+        Ok(u) => u,
+        Err(msg) => return serde_json::json!({ "error": msg }),
+    };
+    if let Err(msg) = validate_password(password) {
+        return serde_json::json!({ "error": msg });
+    }
+
+    let row: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT id, password_hash, salt FROM users WHERE username = ?1",
+            params![username],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+
+    let Some((user_id, stored_hash, salt)) = row else {
+        return serde_json::json!({ "error": "用户名或密码错误" });
+    };
+
+    let (ok, needs_upgrade) = verify_password(password, &salt, &stored_hash);
+    if !ok {
+        return serde_json::json!({ "error": "用户名或密码错误" });
+    }
+
+    let token = generate_auth_token();
+    let refresh_token = generate_auth_token();
+    let (updated_at, token_expires_at, refresh_expires_at) = auth_timestamps();
+
+    let update_res = if needs_upgrade {
+        let upgraded_hash = hash_password_v2(password, &salt);
+        conn.execute(
+            "UPDATE users
+             SET password_hash = ?1, token = ?2, refresh_token = ?3,
+                 token_expires_at = ?4, refresh_expires_at = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                upgraded_hash,
+                token,
+                refresh_token,
+                token_expires_at,
+                refresh_expires_at,
+                updated_at,
+                user_id,
+            ],
+        )
+    } else {
+        conn.execute(
+            "UPDATE users
+             SET token = ?1, refresh_token = ?2,
+                 token_expires_at = ?3, refresh_expires_at = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![
+                token,
+                refresh_token,
+                token_expires_at,
+                refresh_expires_at,
+                updated_at,
+                user_id,
+            ],
+        )
+    };
+
+    if let Err(e) = update_res {
+        log::error!("auth_login update failed for user {}: {}", user_id, e);
+        return serde_json::json!({ "error": "登录失败，请稍后重试" });
+    }
+
+    serde_json::json!({ "token": token, "refreshToken": refresh_token })
+}
+
+pub fn auth_register(
+    conn: &rusqlite::Connection,
+    username: &str,
+    password: &str,
+    email: &str,
+) -> serde_json::Value {
+    let username = match validate_username(username) {
+        Ok(u) => u,
+        Err(msg) => return serde_json::json!({ "error": msg }),
+    };
+    if let Err(msg) = validate_password(password) {
+        return serde_json::json!({ "error": msg });
+    }
+    let email = email.trim();
+
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM users WHERE username = ?1",
+            params![username],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if exists > 0 {
+        return serde_json::json!({ "error": "用户名已被注册" });
+    }
+
+    let salt = generate_auth_token();
+    let hash = hash_password_v2(password, &salt);
+    let token = generate_auth_token();
+    let refresh_token = generate_auth_token();
+    let (updated_at, token_expires_at, refresh_expires_at) = auth_timestamps();
+
+    let res = conn.execute(
+        "INSERT INTO users (username, email, password_hash, salt, token, refresh_token, token_expires_at, refresh_expires_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            username,
+            email,
+            hash,
+            salt,
+            token,
+            refresh_token,
+            token_expires_at,
+            refresh_expires_at,
+            updated_at,
+        ],
+    );
+
+    match res {
+        Ok(_) => serde_json::json!({ "token": token, "refreshToken": refresh_token }),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            serde_json::json!({ "error": "用户名已被注册" })
+        }
+        Err(e) => {
+            log::error!("auth_register failed: {}", e);
+            serde_json::json!({ "error": "注册失败，请稍后重试" })
+        }
+    }
+}
+
+pub fn auth_refresh(conn: &rusqlite::Connection, refresh_token: &str) -> serde_json::Value {
+    let refresh_token = refresh_token.trim();
+    if refresh_token.is_empty() {
+        return serde_json::json!({ "error": "refresh token 不能为空" });
+    }
+
+    let row: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, refresh_expires_at FROM users WHERE refresh_token = ?1",
+            params![refresh_token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+
+    let Some((user_id, refresh_expires_at)) = row else {
+        return serde_json::json!({ "error": "refresh token 无效" });
+    };
+
+    if is_timestamp_expired(refresh_expires_at.as_deref()) {
+        return serde_json::json!({ "error": "refresh token 已过期，请重新登录" });
+    }
+
+    let new_token = generate_auth_token();
+    let new_refresh_token = generate_auth_token();
+    let (updated_at, token_expires_at, new_refresh_expires_at) = auth_timestamps();
+
+    match conn.execute(
+        "UPDATE users
+         SET token = ?1, refresh_token = ?2,
+             token_expires_at = ?3, refresh_expires_at = ?4, updated_at = ?5
+         WHERE id = ?6 AND refresh_token = ?7",
+        params![
+            new_token,
+            new_refresh_token,
+            token_expires_at,
+            new_refresh_expires_at,
+            updated_at,
+            user_id,
+            refresh_token,
+        ],
+    ) {
+        Ok(1) => serde_json::json!({ "token": new_token, "refreshToken": new_refresh_token }),
+        Ok(_) => serde_json::json!({ "error": "refresh token 无效" }),
+        Err(e) => {
+            log::error!("auth_refresh failed for user {}: {}", user_id, e);
+            serde_json::json!({ "error": "刷新令牌失败，请重新登录" })
+        }
+    }
+}
+
+// ── Generation & Review (legacy delegating wrappers) ──
 
 pub fn run_image_generation(conn: &Connection, input: &serde_json::Value) -> serde_json::Value {
-    let task_id = input["taskId"].as_str().unwrap_or("");
-    let t = now();
-    let res = (|| -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute("UPDATE image_tasks SET stage = 'ready', updated_at = ?1 WHERE id = ?2", params![t, task_id])?;
-        tx.execute(
-            "INSERT INTO image_outputs (id, task_id, sections_json, raw_response, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![uuid(), task_id, "[]", "{}", t],
-        )?;
-        tx.commit()
-    })();
-    if let Err(e) = res {
-        log::error!("run_image_generation failed for {}: {}", task_id, e);
+    match save_image_generation_result(conn, input, &[], "{}") {
+        Ok(val) => val,
+        Err(e) => {
+            log::error!("run_image_generation failed: {}", e);
+            serde_json::json!({"sections": [], "taskId": input["taskId"].as_str().unwrap_or(""), "error": e})
+        }
     }
-    serde_json::json!({"sections": [], "taskId": task_id, "generatedAt": t})
 }
 
 pub fn run_video_generation(conn: &Connection, input: &serde_json::Value) -> serde_json::Value {
-    let task_id = input["taskId"].as_str().unwrap_or("");
-    let t = now();
-    let res = (|| -> rusqlite::Result<()> {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute("UPDATE video_tasks SET stage = 'ready', updated_at = ?1 WHERE id = ?2", params![t, task_id])?;
-        tx.execute(
-            "INSERT INTO video_outputs (id, task_id, sections_json, raw_response, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![uuid(), task_id, "[]", "{}", t],
-        )?;
-        tx.commit()
-    })();
-    if let Err(e) = res {
-        log::error!("run_video_generation failed for {}: {}", task_id, e);
+    match save_video_generation_result(conn, input, &[], "{}") {
+        Ok(val) => val,
+        Err(e) => {
+            log::error!("run_video_generation failed: {}", e);
+            serde_json::json!({"sections": [], "taskId": input["taskId"].as_str().unwrap_or(""), "error": e})
+        }
     }
-    serde_json::json!({"sections": [], "taskId": task_id, "generatedAt": t})
 }
 
 pub fn run_image_review(conn: &Connection, input: &serde_json::Value) -> serde_json::Value {
     let task_id = input["taskId"].as_str().unwrap_or("");
-    let t = now();
-    if let Err(e) = conn.execute(
-        "INSERT INTO image_review_records (id, task_id, score, status, summary, created_at) VALUES (?1, ?2, 85, 'passed', '自动审核通过', ?3)",
-        params![uuid(), task_id, t],
-    ) {
-        log::error!("run_image_review failed for {}: {}", task_id, e);
+    match save_image_review_result(conn, task_id, input) {
+        Ok(val) => val,
+        Err(e) => {
+            log::error!("run_image_review failed for {}: {}", task_id, e);
+            serde_json::json!({"score": 0, "status": "failed", "error": e})
+        }
     }
-    serde_json::json!({"score": 85, "status": "passed"})
 }
 
 pub fn run_video_review(conn: &Connection, input: &serde_json::Value) -> serde_json::Value {
     let task_id = input["taskId"].as_str().unwrap_or("");
-    let t = now();
-    if let Err(e) = conn.execute(
-        "INSERT INTO video_review_records (id, task_id, score, status, summary, created_at) VALUES (?1, ?2, 85, 'passed', '自动审核通过', ?3)",
-        params![uuid(), task_id, t],
-    ) {
-        log::error!("run_video_review failed for {}: {}", task_id, e);
+    match save_video_review_result(conn, task_id, input) {
+        Ok(val) => val,
+        Err(e) => {
+            log::error!("run_video_review failed for {}: {}", task_id, e);
+            serde_json::json!({"score": 0, "status": "failed", "error": e})
+        }
     }
-    serde_json::json!({"score": 85, "status": "passed"})
 }
 
 pub fn run_script_review(conn: &Connection, input: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -1462,8 +2182,17 @@ pub fn get_segment_titles(conn: &Connection, task_id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn run_quality_check(_conn: &Connection, _task_id: &str) -> serde_json::Value {
-    serde_json::json!({"passed": true, "issues": [], "score": 90})
+pub fn run_quality_check(conn: &Connection, task_id: &str) -> serde_json::Value {
+    let grid_groups: Option<String> = conn
+        .query_row(
+            "SELECT grid_groups_json FROM prompt_output_records WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![task_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    let units = seedance_list_units(conn, task_id);
+    crate::services::media_prompts::evaluate_prompt_quality(grid_groups.as_deref(), &units)
 }
 
 pub fn generate_outline(conn: &Connection, input: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -2033,5 +2762,345 @@ mod tests {
         );
         assert!(!linked.was_create);
         assert_eq!(linked.project_id, created.project_id);
+    }
+
+    #[test]
+    fn schema_migrates_legacy_users_table_without_data_loss() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              username TEXT NOT NULL UNIQUE,
+              email TEXT NOT NULL DEFAULT '',
+              password_hash TEXT NOT NULL,
+              salt TEXT NOT NULL,
+              token TEXT,
+              refresh_token TEXT,
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (username, email, password_hash, salt, token, refresh_token)
+             VALUES ('legacy_user', 'legacy@example.com', 'oldhash', 'oldsalt', 'oldtok', 'oldref')",
+            [],
+        )
+        .unwrap();
+
+        // Run full create_tables including idempotent migration twice
+        schema::create_tables(&conn).unwrap();
+        schema::create_tables(&conn).unwrap();
+
+        let mut stmt = conn.prepare("PRAGMA table_info(users)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        for expected in ["token_expires_at", "refresh_expires_at", "updated_at"] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "missing migrated column: {}",
+                expected
+            );
+        }
+
+        let (username, email): (String, String) = conn
+            .query_row(
+                "SELECT username, email FROM users WHERE username = 'legacy_user'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(username, "legacy_user");
+        assert_eq!(email, "legacy@example.com");
+    }
+
+    #[test]
+    fn auth_register_validation_and_success() {
+        let conn = setup_memory_db();
+
+        assert!(auth_register(&conn, "a", "secret123", "a@example.com")["error"].is_string());
+        assert!(auth_register(&conn, "  ", "secret123", "a@example.com")["error"].is_string());
+        let too_long = "u".repeat(65);
+        assert!(auth_register(&conn, &too_long, "secret123", "a@example.com")["error"].is_string());
+        assert!(auth_register(&conn, "validuser", "12345", "a@example.com")["error"].is_string());
+
+        let reg = auth_register(&conn, " validuser ", "secret123", " v@example.com ");
+        assert!(reg["error"].is_null());
+        assert!(!reg["token"].as_str().unwrap().is_empty());
+        assert!(!reg["refreshToken"].as_str().unwrap().is_empty());
+
+        let (stored_hash, token_exp, refresh_exp, updated_at): (String, String, String, String) = conn
+            .query_row(
+                "SELECT password_hash, token_expires_at, refresh_expires_at, updated_at FROM users WHERE username = 'validuser'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert!(stored_hash.starts_with("v2:100000:"));
+        assert!(chrono::DateTime::parse_from_rfc3339(&token_exp).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&refresh_exp).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&updated_at).is_ok());
+
+        // Duplicate username rejected
+        let dup = auth_register(&conn, "validuser", "otherpass", "x@example.com");
+        assert!(dup["error"].is_string());
+    }
+
+    #[test]
+    fn auth_login_v2_and_legacy_auto_upgrade() {
+        let conn = setup_memory_db();
+
+        // v2 user
+        let reg = auth_register(&conn, "bob", "password99", "bob@example.com");
+        assert!(reg["token"].is_string());
+        let wrong = auth_login(&conn, "bob", "wrongpass");
+        assert!(wrong["error"].is_string());
+        let ok_v2 = auth_login(&conn, "bob", "password99");
+        assert!(ok_v2["error"].is_null());
+        assert!(!ok_v2["token"].as_str().unwrap().is_empty());
+        assert!(!ok_v2["refreshToken"].as_str().unwrap().is_empty());
+
+        // Legacy single-round SHA-256 user auto-upgrades to v2:100000: on login
+        let legacy_salt = "legacy-salt-value";
+        let legacy_hash = legacy_hash_password("oldpass123", legacy_salt);
+        assert!(!legacy_hash.starts_with("v2:"));
+        conn.execute(
+            "INSERT INTO users (username, email, password_hash, salt) VALUES ('carol', 'c@example.com', ?1, ?2)",
+            params![legacy_hash, legacy_salt],
+        )
+        .unwrap();
+
+        let bad_legacy = auth_login(&conn, "carol", "nope1234");
+        assert!(bad_legacy["error"].is_string());
+
+        let upgraded = auth_login(&conn, "carol", "oldpass123");
+        assert!(upgraded["error"].is_null());
+        assert!(upgraded["token"].is_string());
+
+        let new_stored: String = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE username = 'carol'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(new_stored.starts_with("v2:100000:"));
+
+        // Subsequent login still succeeds against upgraded v2 hash
+        let second = auth_login(&conn, "carol", "oldpass123");
+        assert!(second["error"].is_null());
+    }
+
+    #[test]
+    fn auth_refresh_validation_expiry_and_rotation() {
+        let conn = setup_memory_db();
+
+        assert!(auth_refresh(&conn, "")["error"].is_string());
+        assert!(auth_refresh(&conn, "   ")["error"].is_string());
+        assert!(auth_refresh(&conn, "nonexistent")["error"].is_string());
+
+        let reg = auth_register(&conn, "dave", "pass123456", "d@example.com");
+        let old_token = reg["token"].as_str().unwrap().to_string();
+        let old_refresh = reg["refreshToken"].as_str().unwrap().to_string();
+
+        // Valid refresh rotates both token and refreshToken
+        let rotated = auth_refresh(&conn, &old_refresh);
+        assert!(rotated["error"].is_null());
+        let new_token = rotated["token"].as_str().unwrap().to_string();
+        let new_refresh = rotated["refreshToken"].as_str().unwrap().to_string();
+        assert_ne!(new_token, old_token);
+        assert_ne!(new_refresh, old_refresh);
+
+        // Old refresh token is invalidated
+        assert!(auth_refresh(&conn, &old_refresh)["error"].is_string());
+
+        // Expired refresh token is rejected
+        let past = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        conn.execute(
+            "UPDATE users SET refresh_expires_at = ?1 WHERE username = 'dave'",
+            params![past],
+        )
+        .unwrap();
+        assert!(auth_refresh(&conn, &new_refresh)["error"].is_string());
+    }
+
+    #[test]
+    fn image_and_video_generation_load_and_review_roundtrip() {
+        let conn = setup_memory_db();
+
+        // Image: create via save_image_generation_result with structured sections
+        let img_sections = vec![
+            serde_json::json!({ "title": "镜头一", "lines": ["近景雨夜街头", "霓虹倒影"] }),
+            serde_json::json!({ "title": "镜头二", "content": "林晚回头凝视" }),
+        ];
+        let img_input = serde_json::json!({
+            "mode": "storyboard",
+            "sourceScript": "雨夜街头回退剧本",
+            "visualStyle": "赛博电影感",
+            "imageGoal": "情绪特写"
+        });
+        let img_res = save_image_generation_result(&conn, &img_input, &img_sections, "{\"ok\":true}").unwrap();
+        let img_pid = img_res["projectId"].as_str().unwrap().to_string();
+        let img_tid = img_res["taskId"].as_str().unwrap().to_string();
+        assert_eq!(img_res["sections"].as_array().unwrap().len(), 2);
+        assert!(img_res["generatedAt"].is_string());
+
+        let img_content = load_image_task_content(&conn, &img_tid).unwrap();
+        assert!(img_content.contains("【镜头一】"));
+        assert!(img_content.contains("近景雨夜街头\n霓虹倒影"));
+        assert!(img_content.contains("林晚回头凝视"));
+
+        // Regenerate on existingProjectId & existingTaskId
+        let img_regen = save_image_generation_result(
+            &conn,
+            &serde_json::json!({
+                "existingProjectId": img_pid,
+                "existingTaskId": img_tid,
+                "mode": "storyboard"
+            }),
+            &[],
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(img_regen["projectId"], img_pid);
+        assert_eq!(img_regen["taskId"], img_tid);
+
+        // With latest output empty, fallback to source_script
+        let img_fallback = load_image_task_content(&conn, &img_tid).unwrap();
+        assert_eq!(img_fallback, "雨夜街头回退剧本");
+
+        // Save image review with real float score rounded & clamped
+        let img_review = save_image_review_result(
+            &conn,
+            &img_tid,
+            &serde_json::json!({
+                "score": 92.6,
+                "status": "passed",
+                "summary": "构图光影到位",
+                "issues": [],
+                "suggestions": ["可增强景深"],
+                "model": "gpt-4o"
+            }),
+        )
+        .unwrap();
+        assert_eq!(img_review["score"], 93);
+        assert_eq!(img_review["status"], "passed");
+        assert_eq!(img_review["summary"], "构图光影到位");
+        assert!(img_review["createdAt"].is_string());
+
+        let persisted_score: i64 = conn
+            .query_row(
+                "SELECT score FROM image_review_records WHERE task_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                params![img_tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_score, 93);
+
+        // Video: create, load, fallback, review
+        let vid_sections = vec![serde_json::json!({ "title": "动态一", "content": "镜头缓慢推近" })];
+        let vid_res = save_video_generation_result(
+            &conn,
+            &serde_json::json!({
+                "mode": "motion",
+                "scriptBeats": "视频回退节拍",
+                "videoStyle": "纪实手持",
+                "motionFocus": "推进"
+            }),
+            &vid_sections,
+            "{\"v\":1}",
+        )
+        .unwrap();
+        let vid_tid = vid_res["taskId"].as_str().unwrap().to_string();
+        let vid_content = load_video_task_content(&conn, &vid_tid).unwrap();
+        assert!(vid_content.contains("镜头缓慢推近"));
+
+        let vid_review = save_video_review_result(
+            &conn,
+            &vid_tid,
+            &serde_json::json!({
+                "score": 68,
+                "status": "failed",
+                "summary": "运镜节奏偏慢"
+            }),
+        )
+        .unwrap();
+        assert_eq!(vid_review["score"], 68);
+        assert_eq!(vid_review["status"], "failed");
+
+        // Task with no content errors cleanly
+        let empty_vid = save_video_draft(
+            &conn,
+            &ImageVideoDraftInput {
+                mode: "single".into(),
+                source_script: None,
+                visual_style: None,
+                image_goal: None,
+                script_beats: None,
+                video_style: None,
+                motion_focus: None,
+                project_id: None,
+            },
+        );
+        assert!(load_video_task_content(&conn, &empty_vid.task_id).is_err());
+        assert!(load_image_task_content(&conn, "missing-task").is_err());
+    }
+
+    #[test]
+    fn run_quality_check_uses_real_evaluation() {
+        let conn = setup_memory_db();
+        let draft = save_script_draft(
+            &conn,
+            &ScriptDraftInput {
+                mode: "plot".into(),
+                input_summary: "质检测试".into(),
+                genre: None,
+                style: None,
+                duration: None,
+            },
+        );
+
+        // Empty task should not pass with a fake hardcoded score
+        let empty_qc = run_quality_check(&conn, &draft.task_id);
+        assert_eq!(empty_qc["passed"], false);
+        assert!(empty_qc["score"].as_i64().unwrap() < 80);
+
+        // Populate prompt output + failed seedance unit
+        let t = now();
+        conn.execute(
+            "INSERT INTO prompt_output_records (id, task_id, grid_groups_json, seedance_groups_json, created_at)
+             VALUES (?1, ?2, ?3, '[]', ?4)",
+            params![
+                uuid(),
+                draft.task_id,
+                r#"[{"title":"组1","prompt":"高质量电影感雨夜街头远景，冷暖光影对比强烈，缓慢推镜，35mm胶片质感，细雨反光"}]"#,
+                t
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO seedance_units (id, task_id, unit_index, status, copy_area, error_message, created_at, updated_at)
+             VALUES (?1, ?2, 0, 'failed', '', 'timeout', ?3, ?3)",
+            params![uuid(), draft.task_id, t],
+        )
+        .unwrap();
+
+        let failed_qc = run_quality_check(&conn, &draft.task_id);
+        assert_eq!(failed_qc["passed"], false);
+
+        // Fix unit to done with substantial copy_area
+        conn.execute(
+            "UPDATE seedance_units SET status = 'done', copy_area = '镜头从雨幕中缓缓推向主角林晚，她握紧怀表转身离去，霓虹灯光映出地面水洼波纹。', error_message = NULL WHERE task_id = ?1",
+            params![draft.task_id],
+        )
+        .unwrap();
+
+        let done_qc = run_quality_check(&conn, &draft.task_id);
+        assert!(done_qc["score"].as_i64().unwrap() > failed_qc["score"].as_i64().unwrap());
     }
 }

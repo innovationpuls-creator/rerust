@@ -192,6 +192,9 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           salt TEXT NOT NULL,
           token TEXT,
           refresh_token TEXT,
+          token_expires_at TEXT,
+          refresh_expires_at TEXT,
+          updated_at TEXT,
           created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
@@ -239,6 +242,43 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
         CREATE INDEX IF NOT EXISTS idx_users_token
           ON users(token);
         ",
+    )?;
+
+    migrate_users_table(conn)?;
+
+    Ok(())
+}
+
+fn migrate_users_table(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    let mut existing_columns = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in cols {
+            existing_columns.insert(col?);
+        }
+    }
+
+    let required_columns = [
+        ("token_expires_at", "TEXT"),
+        ("refresh_expires_at", "TEXT"),
+        ("updated_at", "TEXT"),
+    ];
+
+    for (name, col_type) in required_columns {
+        if !existing_columns.contains(name) {
+            conn.execute(
+                &format!("ALTER TABLE users ADD COLUMN {} {}", name, col_type),
+                [],
+            )?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_users_token_expires_at
+           ON users(token_expires_at);
+         CREATE INDEX IF NOT EXISTS idx_users_refresh_expires_at
+           ON users(refresh_expires_at);",
     )?;
 
     Ok(())
