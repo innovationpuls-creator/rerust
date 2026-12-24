@@ -194,6 +194,50 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           refresh_token TEXT,
           created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
+
+        -- Foreign key, timestamp, and auth lookup indexes
+        CREATE INDEX IF NOT EXISTS idx_projects_updated_at
+          ON projects(updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_script_tasks_project_id
+          ON script_tasks(project_id);
+        CREATE INDEX IF NOT EXISTS idx_script_tasks_updated_at
+          ON script_tasks(updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_script_outputs_task_id_created_at
+          ON script_outputs(task_id, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_image_tasks_project_id
+          ON image_tasks(project_id);
+        CREATE INDEX IF NOT EXISTS idx_image_tasks_updated_at
+          ON image_tasks(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_image_outputs_task_id
+          ON image_outputs(task_id);
+        CREATE INDEX IF NOT EXISTS idx_image_review_records_task_id
+          ON image_review_records(task_id);
+
+        CREATE INDEX IF NOT EXISTS idx_video_tasks_project_id
+          ON video_tasks(project_id);
+        CREATE INDEX IF NOT EXISTS idx_video_tasks_updated_at
+          ON video_tasks(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_video_outputs_task_id
+          ON video_outputs(task_id);
+        CREATE INDEX IF NOT EXISTS idx_video_review_records_task_id
+          ON video_review_records(task_id);
+
+        CREATE INDEX IF NOT EXISTS idx_review_records_task_id_created_at
+          ON review_records(task_id, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_asset_records_task_id_created_at
+          ON asset_records(task_id, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_prompt_output_records_task_id_created_at
+          ON prompt_output_records(task_id, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_users_refresh_token
+          ON users(refresh_token);
+        CREATE INDEX IF NOT EXISTS idx_users_token
+          ON users(token);
         ",
     )?;
 
