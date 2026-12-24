@@ -2,114 +2,18 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0"
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>创剧 CineForge</title>
-    <script>
-// Tauri v2 compatibility shim for Electron tudouApp bridge
-(function(){'use strict';var I=window.__TAURI_INTERNALS__;var PREVIEW_AUTH_ERROR='请在 CineForge 桌面客户端中登录或注册（当前为浏览器静态预览，无法访问本地数据库）';var _fetch=window.fetch;
-function syncAuthState(token,refreshToken,emit){var tok=token||'';var ref=refreshToken||'';window.__CINEFORGE_AUTH__={token:tok,refreshToken:ref};if(ref){try{localStorage.setItem('cineforge_refresh_token',ref)}catch(_){}}if(emit){try{window.dispatchEvent(new CustomEvent('cineforge:auth-changed',{detail:{token:tok,refreshToken:ref}}))}catch(_){}}}
-function authErrorResp(msg,isRefresh){return new Response(JSON.stringify({error:msg}),{status:isRefresh?401:400,headers:{'Content-Type':'application/json'}})}
-window.__CINEFORGE_AUTH__={token:'',refreshToken:''};
-window.fetch=function(u,i){var url=typeof u==='string'?u:(u&&u.url?u.url:String(u));if(url&&url.indexOf('150.158.54.16/api/auth')>=0){var opts=i||{};var body={};try{body=JSON.parse(opts.body||'{}')}catch(_){}var isRefresh=url.indexOf('/refresh')>=0;if(!I)return Promise.resolve(authErrorResp(PREVIEW_AUTH_ERROR,isRefresh));var p;if(url.indexOf('/login')>=0)p=invoke('auth_login',{username:body.username,password:body.password});else if(url.indexOf('/register')>=0)p=invoke('auth_register',{username:body.username,password:body.password,email:body.email||''});else if(isRefresh)p=invoke('auth_refresh',{refreshToken:body.refreshToken});else p=Promise.reject('Unknown auth endpoint');
-return p.then(function(d){var hasErr=Boolean(d&&d.error);if(!hasErr&&d&&d.token){syncAuthState(d.token,d.refreshToken,false)}var status=hasErr?(isRefresh?401:400):200;return new Response(JSON.stringify(d),{status:status,headers:{'Content-Type':'application/json'}})}).catch(function(e){return new Response(JSON.stringify({error:'网络错误: '+e}),{status:502,headers:{'Content-Type':'application/json'}})})}
-return _fetch.call(this,u,i)}
-if(!I){console.warn('Tauri IPC not available');window.tudouApp={setAuthToken:function(token,refreshToken){syncAuthState(token,refreshToken,true);return Promise.resolve()},getCurrentUser:function(){return Promise.resolve({error:PREVIEW_AUTH_ERROR})},logout:function(){syncAuthState('','',true);return Promise.resolve({ok:true})},changePassword:function(){return Promise.resolve({error:PREVIEW_AUTH_ERROR})},resetPassword:function(){return Promise.resolve({error:PREVIEW_AUTH_ERROR})},listLocalAccounts:function(){return Promise.resolve([])},screenplay:{},seedance:{},on:function(){return function(){}}};return}
-function invoke(c,a){return I.invoke(c,a||{})}
-function toJsonStr(v){return typeof v==='string'?v:JSON.stringify(v===void 0||v===null?[]:v)}
-function listen(e,h){var unlistenFn=null,disposed=false;var id=I.transformCallback(function(d){if(!disposed)h(d&&d.payload!==void 0?d.payload:d)});invoke('plugin:event|listen',{event:e,target:{kind:'Any'},handler:id}).then(function(eid){if(disposed){invoke('plugin:event|unlisten',{event:e,eventId:eid}).catch(function(){})}else{unlistenFn=function(){invoke('plugin:event|unlisten',{event:e,eventId:eid}).catch(function(){})}}}).catch(function(){});return function(){disposed=true;if(unlistenFn)unlistenFn()}}
-function onEvent(e,h){return listen(e,h)}
-var _open=window.open;window.open=function(u,t,f){var url=typeof u==='string'?u:(u?String(u):'');if(/^https?:\/\//i.test(url)){invoke('plugin:shell|open',{path:url}).catch(function(err){console.warn('plugin:shell|open failed:',err);if(_open){try{_open.call(window,url,t,f)}catch(_){}}});return null}return _open?_open.call(window,u,t,f):null};
-window.tudouApp={
-getAppVersion:function(){return invoke('get_version')},
-getAppSettings:function(){return invoke('get_app_settings')},
-saveAppSettings:function(p){return invoke('save_app_settings',{payload:p})},
-getDatabaseMeta:function(){return invoke('get_database_meta')},
-testConnection:function(p){return invoke('test_connection',{payload:p})},
-getRecentScriptTasks:function(){return invoke('get_recent_script_tasks')},
-getRecentImagePromptTasks:function(){return invoke('get_recent_image_tasks')},
-getRecentVideoPromptTasks:function(){return invoke('get_recent_video_tasks')},
-loadScriptTask:function(i){return invoke('load_script_task',{taskId:i})},
-deleteScriptTask:function(i){return invoke('delete_script_task',{taskId:i})},
-deleteImageTask:function(i){return invoke('delete_image_task',{taskId:i})},
-deleteVideoTask:function(i){return invoke('delete_video_task',{taskId:i})},
-saveScriptDraft:function(d){return invoke('save_script_draft',{payload:d})},
-saveImagePromptDraft:function(d){return invoke('save_image_prompt_draft',{payload:d})},
-saveVideoPromptDraft:function(d){return invoke('save_video_prompt_draft',{payload:d})},
-runScriptGeneration:function(p){return invoke('save_script_generation',{payload:p})},
-updateScriptBody:function(taskId,newBody){return invoke('update_script_body',{taskId:taskId,newBody:newBody})},
-importExistingScript:function(p){return invoke('import_existing_script',{payload:p})},
-runImagePromptGeneration:function(p){return invoke('run_image_generation',{payload:p})},
-runVideoPromptGeneration:function(p){return invoke('run_video_generation',{payload:p})},
-runScriptReview:function(p){return invoke('run_script_review',{payload:p})},
-runImagePromptReview:function(p){return invoke('run_image_review',{payload:p})},
-runVideoPromptReview:function(p){return invoke('run_video_review',{payload:p})},
-extractAssets:function(p){return invoke('run_asset_extraction',{payload:p})},
-getAssetsByTask:function(taskId){return invoke('get_assets_by_task',{taskId:taskId})},
-updateAssets:function(taskId,characters,scenes,props){return invoke('update_assets',{taskId:taskId,characters:toJsonStr(characters),scenes:toJsonStr(scenes),props:toJsonStr(props)})},
-runPromptGeneration:function(p){return invoke('run_prompt_generation',{payload:p})},
-runPromptGroupGeneration:function(p){return invoke('run_prompt_group_generation',{payload:p})},
-updatePromptOutput:function(taskId,seedanceGroups){return invoke('update_prompt_output',{taskId:taskId,seedanceGroups:toJsonStr(seedanceGroups)})},
-getPromptOutputByTask:function(taskId){return invoke('get_prompt_output_by_task',{taskId:taskId})},
-getSceneCount:function(taskId){return invoke('get_scene_count',{taskId:taskId})},
-getSegmentTitles:function(taskId){return invoke('get_segment_titles',{taskId:taskId})},
-runPromptQualityCheck:function(taskId){return invoke('run_prompt_quality_check',{taskId:taskId})},
-generateOutline:function(p){return invoke('generate_outline',{payload:p})},
-confirmOutline:function(p){return invoke('confirm_outline',{payload:p})},
-getOutline:function(taskId){return invoke('get_outline',{taskId:taskId})},
-getProjects:function(){return invoke('get_projects')},
-renameProject:function(projectId,newName){return invoke('rename_project',{projectId:projectId,newName:newName})},
-deleteProject:function(projectId){return invoke('delete_project',{projectId:projectId})},
-setAuthToken:function(token,refreshToken){var tok=token||'';var ref=refreshToken||'';syncAuthState(tok,ref,true);return invoke('set_auth_token',{token:tok,refreshToken:ref})},
-getCurrentUser:function(token){return invoke('auth_get_current_user',{token:token||null})},
-logout:function(token,refreshToken){return invoke('auth_logout',{token:token||null,refreshToken:refreshToken||null})},
-changePassword:function(currentPassword,newPassword,token){return invoke('auth_change_password',{token:token||null,currentPassword:currentPassword,newPassword:newPassword})},
-resetPassword:function(username,email,newPassword){return invoke('auth_reset_password',{username:username,email:email,newPassword:newPassword})},
-listLocalAccounts:function(){return invoke('auth_list_local_accounts')},
-onScriptGenerationChunk:function(fn){return onEvent('script:stream-chunk',fn)},
-onSessionExpired:function(fn){return onEvent('auth:session-expired',fn)},
-selectTextFile:function(){return invoke('select_text_file')},
-selectImageFile:function(){return invoke('select_image_file')},
-screenplay:{
-skillStatus:function(){return invoke('screenplay_skill_status')},
-createProject:function(i){return invoke('screenplay_create_project',{init:i})},
-getProject:function(i){return invoke('screenplay_get_project',{projectId:i})},
-listRecentProjects:function(limit){return invoke('screenplay_list_recent_projects',limit!==void 0?{limit:limit}:{})},
-deleteProject:function(i){return invoke('screenplay_delete_project',{projectId:i})},
-renameProject:function(p){return invoke('screenplay_rename_project',{payload:{projectId:p.projectId,newName:p.newName}})},
-updateStepStructured:function(p){return invoke('screenplay_update_step_structured',{payload:{projectId:p.projectId,stepNumber:p.stepNumber,structured:p.structured}})},
-finalizeToScriptTask:function(p){return invoke('screenplay_finalize_to_script_task',{payload:{projectId:p.projectId}})},
-generateStep:function(p){return invoke('screenplay_generate_step',{payload:{projectId:p.projectId,stepNumber:p.stepNumber,userFeedback:p.userFeedback}})},
-selfcheckStep:function(p){return invoke('screenplay_selfcheck_step',{payload:{projectId:p.projectId,stepNumber:p.stepNumber}})},
-getCachedSelfcheck:function(p){return invoke('screenplay_get_cached_selfcheck',{payload:{projectId:p.projectId,stepNumber:p.stepNumber}})},
-approveStep:function(p){return invoke('screenplay_approve_step',{payload:{projectId:p.projectId,stepNumber:p.stepNumber,nextStep:p.nextStep}})},
-rollbackTo:function(p){return invoke('screenplay_rollback_to',{payload:p})},
-listVersions:function(p){return invoke('screenplay_list_versions',{payload:{projectId:p.projectId,stepNumber:p.stepNumber}})},
-restoreVersion:function(p){return invoke('screenplay_restore_version',{payload:p})},
-setStepSelection:function(p){return invoke('screenplay_set_step_selection',{payload:{projectId:p.projectId,stepNumber:p.stepNumber,selectionId:p.selectionId!==void 0?String(p.selectionId):'latest'}})},
-getCheckpoint:function(p){return invoke('screenplay_get_checkpoint',{payload:p})},
-regenerateCheckpoint:function(p){return invoke('screenplay_regenerate_checkpoint',{payload:p})},
-onStreamChunk:function(fn){return onEvent('screenplay:stream-chunk',fn)}},
-seedance:{
-runPhaseAD:function(p){return invoke('seedance_run_phase_ad',{payload:p})},
-getAnalysis:function(p){return invoke('seedance_get_analysis',{payload:p})},
-listUnits:function(p){return invoke('seedance_list_units',{payload:p})},
-getUnit:function(p){return invoke('seedance_get_unit',{payload:p})},
-runUnit:function(p){return invoke('seedance_run_unit',{payload:p})},
-runAll:function(p){return invoke('seedance_run_all',{payload:p})},
-onProgress:function(fn){return onEvent('seedance:progress',fn)},
-onAnalysisChunk:function(fn){return onEvent('seedance:analysis-chunk',fn)},
-onUnitChunk:function(fn){return onEvent('seedance:unit-chunk',fn)}},
-on:function(e,cb){return onEvent(e,cb)}}})();
-</script>
-    <script type="module" crossorigin src="./assets/index-Cg69QKQS.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-BgRjVoSc.css">
-    <link rel="stylesheet" href="./cineforge-runtime.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="/assets/index-CDu-GBeT.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-i3P_F5Bp.css">
   </head>
-  <body>
+  <body class="bg-[#FAF8F5] text-[#1C1917] antialiased selection:bg-[#8C3B2B]/15 selection:text-[#1C1917]">
     <div id="root"></div>
-    <script defer src="./cineforge-runtime.js"></script>
   </body>
 </html>

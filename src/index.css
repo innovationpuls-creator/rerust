@@ -1,0 +1,176 @@
+@import "tailwindcss";
+
+@theme {
+  /* Stitch Option 3 — Quiet Daylight Editorial Studio */
+  --color-paper: #FAF8F5;
+  --color-paper-muted: #F2EFE9;
+  --color-surface: #FFFFFF;
+  --color-paper-border: #E5E0D8;
+  --color-border: #E5E0D8;
+  --color-ink: #1C1917;
+  --color-ink-muted: #57534E;
+  --color-accent: #8C3B2B;
+  --color-accent-hover: #733022;
+  --color-accent-soft: #F5EBE8;
+
+  /* Semantic Status Colors */
+  --color-ok: #15803D;
+  --color-ok-soft: #DCFCE7;
+  --color-warn: #B45309;
+  --color-warn-soft: #FEF3C7;
+  --color-info: #1D4ED8;
+  --color-info-soft: #DBEAFE;
+  --color-danger: #B91C1C;
+  --color-danger-soft: #FEE2E2;
+
+  /* Typography */
+  --font-display: 'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif;
+  --font-serif: 'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif;
+  --font-sans: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii & Shadows */
+  --radius-sheet: 6px;
+  --radius-card: 6px;
+  --radius-control: 4px;
+  --radius-pill: 9999px;
+}
+
+:root {
+  color-scheme: light;
+  --color-paper: #FAF8F5;
+  --color-paper-muted: #F2EFE9;
+  --color-surface: #FFFFFF;
+  --color-border: #E5E0D8;
+  --color-ink: #1C1917;
+  --color-ink-muted: #57534E;
+  --color-accent: #8C3B2B;
+  --color-ok: #15803D;
+  --color-ok-soft: #DCFCE7;
+  --color-warn: #B45309;
+  --color-warn-soft: #FEF3C7;
+  --color-info: #1D4ED8;
+  --color-info-soft: #DBEAFE;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-display,
+.font-editorial {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.script-body {
+  font-family: var(--font-display);
+  font-size: 15px;
+  line-height: 26px;
+  color: var(--color-ink);
+}
+
+.script-heading {
+  font-family: var(--font-display);
+  font-size: 28px;
+  line-height: 38px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--color-ink);
+}
+
+.editorial-sheet {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
+}
+
+.editorial-card {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
+}
+
+/* Status Pill Utilities */
+.status-ok {
+  background-color: var(--color-ok-soft);
+  color: var(--color-ok);
+}
+
+.status-warn {
+  background-color: var(--color-warn-soft);
+  color: var(--color-warn);
+}
+
+.status-info {
+  background-color: var(--color-info-soft);
+  color: var(--color-info);
+}
+
+.status-neutral {
+  background-color: var(--color-paper-muted);
+  color: var(--color-ink-muted);
+}
+
+/* Subtle editorial scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D6CFC3;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #BCB3A4;
+}
+
+@keyframes editorial-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  background-color: var(--color-accent);
+  animation: editorial-pulse 1s ease-in-out infinite;
+}
+
+/* Focus ring honoring warm paper aesthetic */
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  outline: 2px solid rgba(140, 59, 43, 0.4);
+  outline-offset: 2px;
+}

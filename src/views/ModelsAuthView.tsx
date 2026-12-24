@@ -1,0 +1,871 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  ArrowRightLeft,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  KeyRound,
+  LogOut,
+  ShieldCheck,
+  Unplug,
+} from 'lucide-react';
+import {
+  EditorialButton,
+  EditorialCard,
+  SectionLabel,
+  StatusPill,
+} from '../components/EditorialPrimitives';
+import { formatCost, formatTokens, providerBadgeLabel } from '../lib/pi';
+import {
+  openExternal,
+  piImportLegacySettings,
+  piOAuthStart,
+  piOAuthStatus,
+  piOAuthSubmit,
+  piRemoveAuth,
+  piSaveApiKey,
+  piTestProvider,
+} from '../lib/tauri';
+import type {
+  PiModelInfo,
+  PiOAuthSession,
+  PiProviderInfo,
+  PiSidecarStatus,
+  PiUsageSummary,
+  ThinkingLevel,
+} from '../types/cineforge';
+
+export interface ModelsAuthViewProps {
+  sidecarStatus: PiSidecarStatus | null;
+  providers: PiProviderInfo[];
+  models: PiModelInfo[];
+  activeProvider: string | null;
+  activeModel: string | null;
+  thinkingLevel: ThinkingLevel;
+  temperature: number;
+  usageSummary: PiUsageSummary | null;
+  onChangeDefaults: (next: {
+    activeProvider: string;
+    activeModel: string;
+    thinkingLevel: ThinkingLevel;
+    temperature: number;
+  }) => Promise<void>;
+  onRefreshAll: () => Promise<void>;
+  onToast: (message: string, tone?: 'ok' | 'warn' | 'error' | 'info') => void;
+}
+
+const OAUTH_META: Record<
+  string,
+  { label: string; subtitle: string }
+> = {
+  anthropic: {
+    label: 'Anthropic Claude',
+    subtitle: '使用 Claude Pro / Max 订阅账号直接登录',
+  },
+  'openai-codex': {
+    label: 'OpenAI Codex',
+    subtitle: '使用 ChatGPT Plus / Pro 订阅账号授权',
+  },
+  'github-copilot': {
+    label: 'GitHub Copilot',
+    subtitle: '通过 GitHub 设备授权接入 Copilot 模型',
+  },
+};
+
+const DEFAULT_OAUTH_ORDER = ['anthropic', 'openai-codex', 'github-copilot'];
+
+const THINKING_LEVELS: Array<{ value: ThinkingLevel; label: string }> = [
+  { value: 'off', label: 'Off' },
+  { value: 'minimal', label: 'Minimal' },
+  { value: 'low', label: 'Low' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'high', label: 'High' },
+];
+
+interface KeyFormState {
+  apiKey: string;
+  baseUrl: string;
+  defaultModel: string;
+}
+
+interface TestState {
+  loading: boolean;
+  ok?: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+function formatExpiry(expiresAt: number | string | null | undefined): string {
+  if (!expiresAt) return '';
+  const ts = typeof expiresAt === 'number' ? expiresAt : Date.parse(expiresAt);
+  if (!Number.isFinite(ts)) return '';
+  return new Date(ts).toLocaleDateString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+}
+
+export function ModelsAuthView({
+  sidecarStatus,
+  providers,
+  models,
+  activeProvider,
+  activeModel,
+  thinkingLevel,
+  temperature,
+  usageSummary,
+  onChangeDefaults,
+  onRefreshAll,
+  onToast,
+}: ModelsAuthViewProps) {
+  const [keyForms, setKeyForms] = useState<Record<string, KeyFormState>>({});
+  const [savingProvider, setSavingProvider] = useState<string | null>(null);
+  const [testStates, setTestStates] = useState<Record<string, TestState>>({});
+  const [importingLegacy, setImportingLegacy] = useState(false);
+
+  // OAuth interactive sessions
+  const [oauthSessions, setOauthSessions] = useState<Record<string, PiOAuthSession>>({});
+  const [oauthInputs, setOauthInputs] = useState<Record<string, string>>({});
+  const pollTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    const timers = pollTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((id) => window.clearInterval(id));
+    };
+  }, []);
+
+  const stopPolling = useCallback((providerId: string) => {
+    const timer = pollTimersRef.current[providerId];
+    if (timer) {
+      window.clearInterval(timer);
+      delete pollTimersRef.current[providerId];
+    }
+  }, []);
+
+  const startPolling = useCallback(
+    (providerId: string, sessionId: string) => {
+      stopPolling(providerId);
+      pollTimersRef.current[providerId] = window.setInterval(() => {
+        void piOAuthStatus(sessionId)
+          .then(async (snapshot) => {
+            setOauthSessions((prev) => ({ ...prev, [providerId]: snapshot }));
+            if (snapshot.status === 'completed') {
+              stopPolling(providerId);
+              await onRefreshAll();
+              onToast(`${providerId} 订阅登录成功`, 'ok');
+            } else if (snapshot.status === 'error') {
+              stopPolling(providerId);
+              onToast(snapshot.error || `${providerId} 授权失败`, 'error');
+            }
+          })
+          .catch(() => {
+            stopPolling(providerId);
+          });
+      }, 1200);
+    },
+    [onRefreshAll, onToast, stopPolling]
+  );
+
+  const handleStartOAuth = async (providerId: string) => {
+    try {
+      const session = await piOAuthStart(providerId);
+      setOauthSessions((prev) => ({ ...prev, [providerId]: session }));
+      if (session.authUrl) {
+        await openExternal(session.authUrl);
+      }
+      if (session.sessionId) {
+        startPolling(providerId, session.sessionId);
+      }
+    } catch (err) {
+      onToast(`启动 OAuth 失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const handleSubmitOAuth = async (providerId: string, sessionId: string) => {
+    const input = (oauthInputs[providerId] || '').trim();
+    if (!input) {
+      onToast('请输入授权码或设备验证信息', 'warn');
+      return;
+    }
+    try {
+      await piOAuthSubmit(sessionId, input);
+      setOauthInputs((prev) => ({ ...prev, [providerId]: '' }));
+      onToast('已提交授权码，正在完成验证…', 'info');
+    } catch (err) {
+      onToast(`提交授权码失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const handleDisconnect = async (providerId: string) => {
+    try {
+      await piRemoveAuth(providerId);
+      stopPolling(providerId);
+      setOauthSessions((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      await onRefreshAll();
+      onToast(`已断开 ${providerId} 连接`, 'info');
+    } catch (err) {
+      onToast(`断开连接失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const updateForm = (providerId: string, patch: Partial<KeyFormState>) => {
+    setKeyForms((prev) => ({
+      ...prev,
+      [providerId]: {
+        apiKey: prev[providerId]?.apiKey ?? '',
+        baseUrl: prev[providerId]?.baseUrl ?? '',
+        defaultModel: prev[providerId]?.defaultModel ?? '',
+        ...patch,
+      },
+    }));
+  };
+
+  const handleSaveKey = async (provider: PiProviderInfo) => {
+    const form = keyForms[provider.id];
+    const apiKey = (form?.apiKey || '').trim();
+    if (!apiKey && provider.id !== 'custom') {
+      onToast('请输入 API Key', 'warn');
+      return;
+    }
+    setSavingProvider(provider.id);
+    try {
+      await piSaveApiKey({
+        provider: provider.id,
+        apiKey: apiKey || 'local-no-key',
+        baseUrl: form?.baseUrl?.trim() || undefined,
+        defaultModel: form?.defaultModel?.trim() || undefined,
+      });
+      updateForm(provider.id, { apiKey: '' });
+      await onRefreshAll();
+      onToast(`已保存 ${provider.name} 配置`, 'ok');
+    } catch (err) {
+      onToast(`保存密钥失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setSavingProvider(null);
+    }
+  };
+
+  const handleTestKey = async (provider: PiProviderInfo) => {
+    const form = keyForms[provider.id];
+    setTestStates((prev) => ({ ...prev, [provider.id]: { loading: true } }));
+    try {
+      const res = await piTestProvider({
+        provider: provider.id,
+        modelId: form?.defaultModel?.trim() || provider.defaultModel || undefined,
+        apiKey: form?.apiKey?.trim() || undefined,
+        baseUrl: form?.baseUrl?.trim() || provider.baseUrl || undefined,
+      });
+      setTestStates((prev) => ({
+        ...prev,
+        [provider.id]: {
+          loading: false,
+          ok: res.ok,
+          latencyMs: res.latencyMs,
+          error: res.error || undefined,
+        },
+      }));
+      if (res.ok) {
+        onToast(`${provider.name} 连接正常（${res.latencyMs ?? 0}ms）`, 'ok');
+      } else {
+        onToast(`${provider.name} 连接失败：${res.error || '请检查密钥或地址'}`, 'error');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setTestStates((prev) => ({
+        ...prev,
+        [provider.id]: { loading: false, ok: false, error: msg },
+      }));
+      onToast(`测试失败：${msg}`, 'error');
+    }
+  };
+
+  const handleImportLegacy = async () => {
+    setImportingLegacy(true);
+    try {
+      const res = await piImportLegacySettings();
+      if (res.imported) {
+        await onRefreshAll();
+        onToast(`已导入旧版配置（${res.provider || ''} ${res.model || ''}）`, 'ok');
+      } else {
+        onToast(res.reason || res.error || '未检测到可导入的旧版密钥配置', 'info');
+      }
+    } catch (err) {
+      onToast(`导入失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setImportingLegacy(false);
+    }
+  };
+
+  const discoveredOAuth = providers.filter((p) => p.supportsOAuth);
+  const oauthCards =
+    discoveredOAuth.length > 0
+      ? discoveredOAuth.map((p) => {
+          const id = p.oauthProviderId || p.id;
+          const meta = OAUTH_META[id] ?? OAUTH_META[p.id];
+          return {
+            targetId: id,
+            label: meta?.label || p.name,
+            subtitle: meta?.subtitle || `通过 OAuth 授权连接 ${p.name}`,
+            info: p,
+          };
+        })
+      : DEFAULT_OAUTH_ORDER.map((id) => ({
+          targetId: id,
+          label: OAUTH_META[id]?.label || id,
+          subtitle: OAUTH_META[id]?.subtitle || `通过 OAuth 授权连接 ${id}`,
+          info: providers.find((p) => p.id === id || p.oauthProviderId === id),
+        }));
+
+  const apiProviders = providers.length > 0 ? providers : [];
+  const groupedModels = models.reduce<Record<string, PiModelInfo[]>>((acc, m) => {
+    const key = m.provider || activeProvider || 'default';
+    if (!acc[key]) acc[key] = [];
+    acc[key].push(m);
+    return acc;
+  }, {});
+
+  const selectedModelValue =
+    activeProvider && activeModel ? `${activeProvider}::${activeModel}` : '';
+
+  return (
+    <main className="flex-1 overflow-y-auto bg-[#FAF8F5] px-6 py-8 lg:px-10">
+      <div className="mx-auto max-w-[960px] space-y-8">
+        {/* Header */}
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E5E0D8] pb-5">
+          <div>
+            <span className="text-[12px] font-medium tracking-[0.06em] text-[#8C3B2B]">
+              MODELS &amp; AUTHENTICATION
+            </span>
+            <h1 className="script-heading mt-1">模型与鉴权</h1>
+            <p className="mt-1 text-[13px] text-[#57534E]">
+              使用现有 AI 订阅 OAuth 登录或自有 API Key 驱动创作引擎，所有凭据仅存储于本地。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <StatusPill tone={sidecarStatus?.running ? 'ok' : 'warn'} dot>
+              {sidecarStatus?.running
+                ? `Pi 引擎已就绪${sidecarStatus.port ? ` :${sidecarStatus.port}` : ''}`
+                : 'Pi 引擎未连接'}
+            </StatusPill>
+            <EditorialButton
+              variant="secondary"
+              size="sm"
+              loading={importingLegacy}
+              icon={<Download className="h-3.5 w-3.5" />}
+              onClick={() => void handleImportLegacy()}
+            >
+              导入旧版设置
+            </EditorialButton>
+          </div>
+        </header>
+
+        {/* Section 1: OAuth Subscriptions */}
+        <section className="space-y-3">
+          <SectionLabel>OAuth 订阅登录</SectionLabel>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+            {oauthCards.map((card) => {
+              const info = card.info;
+              const targetId = card.targetId;
+              const isConnected = info?.connected && info.authType === 'oauth';
+              const session = oauthSessions[targetId];
+              const expiry = formatExpiry(info?.expiresAt);
+
+              return (
+                <EditorialCard key={targetId} padding="md" className="space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck
+                          className={`h-4 w-4 ${
+                            isConnected ? 'text-[#15803D]' : 'text-[#57534E]'
+                          }`}
+                        />
+                        <h3 className="font-display text-[16px] font-semibold text-[#1C1917]">
+                          {card.label}
+                        </h3>
+                      </div>
+                      <p className="mt-1 text-[12px] text-[#57534E]">{card.subtitle}</p>
+                    </div>
+                    <StatusPill tone={isConnected ? 'ok' : 'neutral'} dot>
+                      {isConnected ? '已连接' : '未登录'}
+                    </StatusPill>
+                  </div>
+
+                  {isConnected && expiry ? (
+                    <div className="font-mono-tabular text-[11px] text-[#57534E]">
+                      凭据有效期至 {expiry}
+                    </div>
+                  ) : null}
+
+                  {/* Active OAuth session UI */}
+                  {session && session.status !== 'completed' ? (
+                    <div className="space-y-2.5 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] p-3 text-[12px]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-[#1C1917]">
+                          {session.status === 'error'
+                            ? '授权出错'
+                            : session.status === 'awaiting_code'
+                              ? '等待输入授权码'
+                              : '等待浏览器授权…'}
+                        </span>
+                        <span className="font-mono-tabular text-[11px] text-[#57534E]">
+                          {session.status}
+                        </span>
+                      </div>
+
+                      {session.instructions ? (
+                        <p className="text-[#57534E] whitespace-pre-wrap">
+                          {session.instructions}
+                        </p>
+                      ) : null}
+
+                      {session.progress ? (
+                        <p className="text-[#8C3B2B]">{session.progress}</p>
+                      ) : null}
+
+                      {session.authUrl ? (
+                        <button
+                          type="button"
+                          onClick={() => void openExternal(session.authUrl!)}
+                          className="inline-flex items-center gap-1.5 text-[#8C3B2B] hover:underline cursor-pointer"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          重新打开授权页面
+                        </button>
+                      ) : null}
+
+                      {(session.awaitingPrompt || session.status === 'awaiting_code') ? (
+                        <div className="space-y-1.5 pt-1">
+                          {session.promptMessage ? (
+                            <label className="block text-[11px] text-[#57534E]">
+                              {session.promptMessage}
+                            </label>
+                          ) : null}
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={oauthInputs[targetId] || ''}
+                              onChange={(e) =>
+                                setOauthInputs((prev) => ({
+                                  ...prev,
+                                  [targetId]: e.target.value,
+                                }))
+                              }
+                              placeholder="粘贴授权码或回调链接…"
+                              className="h-8 min-w-0 flex-1 rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] px-2.5 font-mono text-[12px] text-[#1C1917]"
+                            />
+                            <EditorialButton
+                              variant="primary"
+                              size="sm"
+                              onClick={() =>
+                                void handleSubmitOAuth(targetId, session.sessionId)
+                              }
+                            >
+                              提交
+                            </EditorialButton>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {session.error ? (
+                        <p className="text-[#B91C1C]">{session.error}</p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    {isConnected ? (
+                      <EditorialButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<LogOut className="h-3.5 w-3.5" />}
+                        onClick={() => void handleDisconnect(targetId)}
+                      >
+                        断开连接
+                      </EditorialButton>
+                    ) : (
+                      <EditorialButton
+                        variant="primary"
+                        size="sm"
+                        onClick={() => void handleStartOAuth(targetId)}
+                      >
+                        订阅登录
+                      </EditorialButton>
+                    )}
+                  </div>
+                </EditorialCard>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Section 2: Default Model & Thinking Depth */}
+        <section className="space-y-3">
+          <SectionLabel
+            action={
+              <span className="inline-flex items-center gap-1 text-[12px] text-[#57534E]">
+                <ArrowRightLeft className="h-3 w-3" />
+                支持跨服务商交接上下文
+              </span>
+            }
+          >
+            默认模型与思考深度
+          </SectionLabel>
+          <EditorialCard padding="md" className="grid grid-cols-1 gap-6 md:grid-cols-2">
+            <div className="space-y-4">
+              <div>
+                <label className="mb-1.5 block text-[12px] font-medium text-[#57534E]">
+                  默认服务商与模型
+                </label>
+                <select
+                  value={selectedModelValue}
+                  disabled={models.length === 0 && !activeModel}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    const sep = value.indexOf('::');
+                    if (sep > 0) {
+                      void onChangeDefaults({
+                        activeProvider: value.slice(0, sep),
+                        activeModel: value.slice(sep + 2),
+                        thinkingLevel,
+                        temperature,
+                      });
+                    }
+                  }}
+                  className="h-9 w-full rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                >
+                  {models.length === 0 ? (
+                    <option value={selectedModelValue}>
+                      {activeModel ? `${activeProvider ?? ''} · ${activeModel}` : '尚未加载可用模型'}
+                    </option>
+                  ) : (
+                    Object.entries(groupedModels).map(([providerId, group]) => {
+                      const pName =
+                        providers.find((p) => p.id === providerId)?.name || providerId;
+                      return (
+                        <optgroup key={providerId} label={pName}>
+                          {group.map((m) => (
+                            <option
+                              key={`${m.provider}::${m.id}`}
+                              value={`${m.provider}::${m.id}`}
+                            >
+                              {m.name || m.id}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-[12px]">
+                  <span className="font-medium text-[#57534E]">采样温度（Temperature）</span>
+                  <span className="font-mono-tabular text-[#1C1917]">
+                    {temperature.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={temperature}
+                  onChange={(e) => {
+                    if (!activeProvider || !activeModel) return;
+                    void onChangeDefaults({
+                      activeProvider,
+                      activeModel,
+                      thinkingLevel,
+                      temperature: Number(e.target.value),
+                    });
+                  }}
+                  className="w-full accent-[#8C3B2B]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <label className="block text-[12px] font-medium text-[#57534E]">
+                思考深度（Thinking Level）
+              </label>
+              <div
+                role="radiogroup"
+                aria-label="默认思考深度"
+                className="grid grid-cols-5 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] p-0.5"
+              >
+                {THINKING_LEVELS.map((opt) => {
+                  const active = thinkingLevel === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => {
+                        if (!activeProvider || !activeModel) return;
+                        void onChangeDefaults({
+                          activeProvider,
+                          activeModel,
+                          thinkingLevel: opt.value,
+                          temperature,
+                        });
+                      }}
+                      className={`h-8 rounded-[3px] text-[12px] font-medium cursor-pointer ${
+                        active
+                          ? 'border border-[#E5E0D8] bg-[#FFFFFF] text-[#8C3B2B] shadow-[0_1px_2px_rgba(28,25,23,0.06)]'
+                          : 'border border-transparent text-[#57534E] hover:text-[#1C1917]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[12px] leading-[19px] text-[#57534E]">
+                跨模型交接（Cross-Provider Handoff）：在「剧本工作坊」或右侧边注栏随时切换服务商时，CineForge 会将当前步骤的完整对话上下文存入本地 SQLite，新模型直接无缝接力，无需重新粘贴稿件。
+              </p>
+            </div>
+          </EditorialCard>
+        </section>
+
+        {/* Section 3: API Key Providers */}
+        <section className="space-y-3">
+          <SectionLabel>API Key 服务商</SectionLabel>
+          {apiProviders.length === 0 ? (
+            <EditorialCard padding="md">
+              <p className="text-[13px] text-[#57534E]">
+                暂未从 Pi 引擎检测到服务商列表，请确认本地 Pi sidecar 正常运行。
+              </p>
+            </EditorialCard>
+          ) : (
+            <div className="divide-y divide-[#E5E0D8] rounded-[6px] border border-[#E5E0D8] bg-[#FFFFFF]">
+              {apiProviders.map((provider) => {
+                const form = keyForms[provider.id] ?? {
+                  apiKey: '',
+                  baseUrl: provider.baseUrl || '',
+                  defaultModel: provider.defaultModel || '',
+                };
+                const testState = testStates[provider.id];
+                const isCustom = provider.id === 'custom';
+
+                return (
+                  <div key={provider.id} className="p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <KeyRound className="h-4 w-4 text-[#57534E]" />
+                        <span className="font-display text-[15px] font-semibold text-[#1C1917]">
+                          {provider.name}
+                        </span>
+                        <span className="font-mono-tabular text-[11px] text-[#57534E]">
+                          {provider.id}
+                        </span>
+                        {provider.modelCount ? (
+                          <span className="font-mono-tabular text-[11px] text-[#57534E]">
+                            · {provider.modelCount} 模型
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {testState?.ok === true ? (
+                          <span className="inline-flex items-center gap-1 font-mono-tabular text-[12px] text-[#15803D]">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {testState.latencyMs ?? 0}ms
+                          </span>
+                        ) : testState?.ok === false ? (
+                          <span
+                            className="max-w-[200px] truncate text-[12px] text-[#B91C1C]"
+                            title={testState.error}
+                          >
+                            {testState.error || '连接失败'}
+                          </span>
+                        ) : null}
+
+                        <StatusPill
+                          tone={
+                            !provider.connected
+                              ? 'neutral'
+                              : provider.authType === 'oauth'
+                                ? 'ok'
+                                : 'info'
+                          }
+                          dot
+                        >
+                          {providerBadgeLabel(provider)}
+                        </StatusPill>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                      <input
+                        type="password"
+                        value={form.apiKey}
+                        onChange={(e) => updateForm(provider.id, { apiKey: e.target.value })}
+                        placeholder={
+                          provider.connected
+                            ? '输入新密钥以替换现有凭据…'
+                            : isCustom
+                              ? 'API Key（本地 Ollama 可留空）'
+                              : `输入 ${provider.name} API Key…`
+                        }
+                        className="h-9 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 font-mono text-[12px] text-[#1C1917] sm:col-span-4 focus:border-[#8C3B2B]"
+                      />
+                      <input
+                        type="text"
+                        value={form.baseUrl}
+                        onChange={(e) => updateForm(provider.id, { baseUrl: e.target.value })}
+                        placeholder={
+                          isCustom
+                            ? 'Base URL（如 http://127.0.0.1:11434/v1）'
+                            : '自定义 Base URL（可选）'
+                        }
+                        className="h-9 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 font-mono text-[12px] text-[#1C1917] sm:col-span-3 focus:border-[#8C3B2B]"
+                      />
+                      <input
+                        type="text"
+                        value={form.defaultModel}
+                        onChange={(e) =>
+                          updateForm(provider.id, { defaultModel: e.target.value })
+                        }
+                        placeholder="默认模型 ID（可选）"
+                        className="h-9 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 font-mono text-[12px] text-[#1C1917] sm:col-span-2 focus:border-[#8C3B2B]"
+                      />
+                      <div className="flex items-center gap-1.5 sm:col-span-3 sm:justify-end">
+                        <EditorialButton
+                          variant="primary"
+                          size="sm"
+                          loading={savingProvider === provider.id}
+                          onClick={() => void handleSaveKey(provider)}
+                        >
+                          保存密钥
+                        </EditorialButton>
+                        <EditorialButton
+                          variant="secondary"
+                          size="sm"
+                          loading={testState?.loading}
+                          icon={<Activity className="h-3 w-3" />}
+                          onClick={() => void handleTestKey(provider)}
+                        >
+                          测试
+                        </EditorialButton>
+                        {provider.connected ? (
+                          <button
+                            type="button"
+                            title="移除凭据"
+                            onClick={() => void handleDisconnect(provider.id)}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-[4px] border border-[#E5E0D8] text-[#57534E] hover:bg-[#FEE2E2]/60 hover:text-[#B91C1C] cursor-pointer"
+                          >
+                            <Unplug className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Section 4: Token & Cost Ledger */}
+        <section className="space-y-3">
+          <SectionLabel>Token 与费用台账</SectionLabel>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <EditorialCard padding="sm">
+              <div className="text-[12px] text-[#57534E]">总 Token 用量</div>
+              <div className="mt-1 font-mono-tabular text-[22px] font-semibold text-[#1C1917]">
+                {formatTokens(usageSummary?.totalTokens ?? 0)}
+              </div>
+            </EditorialCard>
+            <EditorialCard padding="sm">
+              <div className="text-[12px] text-[#57534E]">累计费用（USD）</div>
+              <div className="mt-1 font-mono-tabular text-[22px] font-semibold text-[#1C1917]">
+                {formatCost(usageSummary?.totalCostUsd ?? 0)}
+              </div>
+            </EditorialCard>
+            <EditorialCard padding="sm">
+              <div className="text-[12px] text-[#57534E]">活跃服务商分布</div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {usageSummary?.byProvider?.length ? (
+                  usageSummary.byProvider.map((p) => (
+                    <span
+                      key={p.provider}
+                      className="rounded-full border border-[#E5E0D8] bg-[#FAF8F5] px-2 py-0.5 font-mono-tabular text-[11px] text-[#1C1917]"
+                    >
+                      {p.provider} · {formatCost(p.costUsd)}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-[12px] text-[#57534E]">尚无调用记录</span>
+                )}
+              </div>
+            </EditorialCard>
+          </div>
+
+          <EditorialCard padding="none" className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[12px]">
+                <thead className="border-b border-[#E5E0D8] bg-[#F2EFE9] text-[#57534E]">
+                  <tr>
+                    <th className="px-4 py-2.5 font-medium">时间</th>
+                    <th className="px-4 py-2.5 font-medium">服务商</th>
+                    <th className="px-4 py-2.5 font-medium">模型</th>
+                    <th className="px-4 py-2.5 font-medium text-right">输入</th>
+                    <th className="px-4 py-2.5 font-medium text-right">输出</th>
+                    <th className="px-4 py-2.5 font-medium text-right">总 Token</th>
+                    <th className="px-4 py-2.5 font-medium text-right">费用</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E5E0D8]">
+                  {usageSummary?.recentLogs?.length ? (
+                    usageSummary.recentLogs.map((log) => (
+                      <tr key={log.id} className="hover:bg-[#FAF8F5]">
+                        <td className="px-4 py-2 font-mono-tabular text-[#57534E]">
+                          {(log.createdAt || '').replace('T', ' ').slice(0, 16)}
+                        </td>
+                        <td className="px-4 py-2 text-[#1C1917]">{log.provider}</td>
+                        <td className="px-4 py-2 font-mono text-[#57534E]">
+                          {log.modelId}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono-tabular text-[#57534E]">
+                          {formatTokens(log.inputTokens)}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono-tabular text-[#57534E]">
+                          {formatTokens(log.outputTokens)}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono-tabular font-medium text-[#1C1917]">
+                          {formatTokens(log.totalTokens)}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono-tabular text-[#1C1917]">
+                          {formatCost(log.costUsd)}
+                        </td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        className="px-4 py-8 text-center text-[12px] text-[#57534E]"
+                      >
+                        尚未产生调用流水。开始在「剧本工作坊」或其它工坊生成内容后，这里将实时记录 Token 与费用明细。
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </EditorialCard>
+        </section>
+      </div>
+    </main>
+  );
+}
