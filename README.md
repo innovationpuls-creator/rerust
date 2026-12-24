@@ -1,167 +1,170 @@
-# CineForge 创剧
+# CineForge 创剧 v3.1.0
 
-从剧本到电影的流线化产出工具。CineForge 是 Tauri 2 桌面应用，集成 AI 大模型，覆盖剧本创作、视觉设计、视频生成全流程。
+从剧本到成片的桌面级 AI 创作工作室。基于 **Tauri 2 + SQLite (WAL) + 受控 Node ESM Pi AI SDK Sidecar + React 19** 构建，采用 **Stitch Option 3 — Quiet Daylight Editorial Studio** 双主题设计（暖纸日间模式 / 暗房剪辑室夜间模式）。
+
+## 架构总览
+
+```text
+┌─────────────────────────────────────────────────────────────────────┐
+│  Frontend — Vite + React 19 + TypeScript + Tailwind v4              │
+│  双主题编辑室 UI · 流式思考边栏 · 键盘快捷键 · 专业导出             │
+└───────────────────────────────┬─────────────────────────────────────┘
+                                │ Tauri IPC / Events
+┌───────────────────────────────▼─────────────────────────────────────┐
+│  Core — Tauri 2 (Rust 2021) + SQLite (WAL)                          │
+│  命令注册 · 本地持久化 · Seedance 并发调度 · 媒体生成与评审         │
+│  PiSidecar 生命周期管理（127.0.0.1 + Bearer Token 鉴权）            │
+└───────────────────────────────┬─────────────────────────────────────┘
+                                │ HTTP + SSE (127.0.0.1, Bearer Auth)
+┌───────────────────────────────▼─────────────────────────────────────┐
+│  Sidecar — Node ESM Pi Engine (pi-engine/)                          │
+│  @mariozechner/pi-ai + @mariozechner/pi-agent-core                  │
+│  31 个内置服务商 · 自定义 OpenAI 兼容 · 3 类 OAuth 订阅 · Agent 管线│
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+| 层面 | 技术栈 |
+|------|--------|
+| 桌面容器与核心 | Tauri 2 + Rust 2021 + tokio + reqwest (rustls-tls) |
+| 本地存储 | SQLite（`rusqlite` bundled，WAL 模式） |
+| 推理与 Agent 侧车 | Node.js ESM、`@mariozechner/pi-ai`、`@mariozechner/pi-agent-core` |
+| 前端界面 | Vite 6 + React 19 + TypeScript 5.8 + Tailwind CSS v4 |
+| 安全边界 | 仅绑定 `127.0.0.1`，每次启动生成 `PI_ENGINE_TOKEN`，恒定时间摘要校验 |
+
+## 核心功能
+
+- **免登录直达工作台**：打开即进入创作界面，所有项目与凭据仅存储在本地应用数据目录。
+- **Pi 统一模型与鉴权**：支持 **31 个内置服务商**（Anthropic、OpenAI、DeepSeek、Google Gemini、OpenRouter、Moonshot Kimi、MiniMax、Z.AI、xAI、Groq、Mistral 等）、**自定义 OpenAI 兼容端点**，以及 **3 类 OAuth 订阅登录**：
+  - Anthropic Claude
+  - OpenAI Codex（ChatGPT Plus / Pro）
+  - GitHub Copilot
+- **流式思考与成本账本**：实时渲染 `thinking_delta` 推理过程，支持随时中止（Abort）与续写（Continue）、跨服务商无缝交接上下文（Cross-provider Handoff），以及按任务/模型统计 Token 与费用（USD）账本。
+- **8 步结构化剧本工作坊**：核心概念 → 三幕结构 → 角色设定 → 场景大纲 → 剧本初稿 → 分镜规划 → 视觉风格 → 最终定稿，支持自检、版本历史与回滚。
+- **视觉资产工作台**：自动从剧本提取角色、场景、道具资产，统一风格与提示词管理。
+- **Seedance 分镜管线**：支持 Phase AD 分析设计与 Unit EFG 逐单元执行，内置有界并发控制与质量校验。
+- **真实图像/视频生成与结构化评审**：对接真实图/视生成服务，提供生成任务跟踪与结构化质量评审（密钥仅本地加密/脱敏存储，不回传明文）。
+- **Pi Agentic Director 导演管线**：基于 `@mariozechner/pi-agent-core` 编排多步骤创作闭环，支持自动返工与人工审批闸门（Human Approval Gates）。
+- **双主题编辑室界面**：支持暖纸日间模式（Warm Paper Light）与暗房剪辑室模式（Dark Editing Room）平滑切换。
+- **专业导出**：
+  - `.fountain` 标准剧本格式
+  - 可打印 PDF 排印导出
+  - UTF-8 BOM `.csv` 分镜/资产表格（Excel 中文无乱码）
+  - `.cineforge.json` 完整项目归档包
 
 ## 快速开始
 
 ### 环境要求
 
-- **Rust** 1.80+（[rustup](https://rustup.rs) 安装）
-- **Node.js** 20+（[nvm](https://github.com/nvm-sh/nvm) 或 [fnm](https://github.com/Schniz/fnm) 安装）
-- **macOS** 14+ / **Windows** 10+ / **Linux**（Wayland 或 X11）
+- **Node.js** 22+（CI 基线；本地需支持 ESM 与 `node --test`）
+- **Rust** 1.80+（含 `clippy`）
+- **macOS** 14+ / **Windows** 10+ / **Linux**（桌面端主要验证平台为 macOS）
 
-### 安装与运行
+### 安装、开发与构建
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/innovationpuls-creator/rerust.git
-cd rerust
-
-# 2. 安装前端依赖
+# 1. 安装前端依赖
 npm install
 
-# 3. 启动开发模式（前端 + Rust 后端联动）
-npm run tauri dev
+# 2. 安装 Pi Engine 侧车依赖
+cd pi-engine && npm install && cd ..
+
+# 3. 启动完整桌面开发模式（Vite + Rust + Pi Sidecar）
+npm run dev
+
+# 4. 仅构建前端静态产物（tsc --noEmit && vite build）
+npm run build:web
+
+# 5. 构建桌面生产安装包
+npm run build
+
+# 6. 运行 Pi Engine 单元测试
+cd pi-engine && node --test
+
+# 7. 运行 Rust 静态检查与单元测试
+cd src-tauri && cargo clippy --all-targets && cargo test
 ```
 
-首次启动会自动创建 SQLite 数据库（位于系统应用数据目录）。
+### macOS `.dmg` 打包说明
 
-### Rust 后端命令
+使用 `npm run build` 构建 `.app` 后，如需要手动封装或重新生成压缩镜像，可使用系统自带的 `hdiutil`：
 
 ```bash
-cd src-tauri
-
-cargo check           # 类型检查（快速）
-cargo clippy          # lint 检查
-cargo test            # 运行单元测试
-cargo build           # 完整构建
-cargo build --release # 生产构建
+hdiutil create -volname "CineForge" \
+  -srcfolder src-tauri/target/release/bundle/macos/CineForge.app \
+  -ov -format UDZO CineForge-3.1.0.dmg
 ```
 
-## 架构总览
+## 键盘快捷键
 
-```
-src-tauri/src/
-├── main.rs              # Tauri 入口
-├── lib.rs               # 命令注册（60+ Tauri commands）
-├── db/
-│   ├── mod.rs           # 数据库初始化（SQLite + WAL 模式）
-│   ├── schema.rs        # 表结构定义
-│   └── crud.rs          # 数据访问层
-├── llm/
-│   ├── mod.rs
-│   ├── config.rs        # LLM 配置（endpoint、key、model）
-│   ├── prompts.rs       # Prompt 模板加载
-│   ├── prompts/         # 各步骤的提示词模板（.txt）
-│   └── server_proxy.rs  # LLM API 代理（OpenAI 兼容协议）
-├── services/
-│   ├── screenplay.rs         # 剧本创作工作流（8 步法）
-│   ├── screenplay_store.rs   # 剧本项目持久化
-│   ├── script_generation.rs  # 剧本生成服务
-│   ├── script_review.rs      # 剧本评审
-│   ├── asset_extraction.rs   # 角色/场景/道具提取
-│   ├── prompt_generation.rs  # 分镜提示词生成
-│   ├── duration.rs           # 时长规格
-│   ├── seedance_service.rs   # Seedance 视频生成服务
-│   └── seedance_store.rs     # Seedance 数据持久化
-└── utils/
-    ├── mod.rs
-    ├── step_parser.rs    # 步骤输出解析
-    └── v5_parser.rs      # V5 格式 markdown 解析
-```
+| 快捷键 | 功能 |
+|--------|------|
+| `⌘1–6` | 快速切换顶栏工作区视图 |
+| `⌘Enter` | 触发当前视图主操作（生成 / 运行 / 提交） |
+| `⌘\` | 展开或收起右侧 Pi 思考边栏（Marginalia） |
+| `Esc` | 关闭弹窗或中止当前进行中的操作 |
 
-## 功能模块
+## 目录结构
 
-### 1. 剧本创作（Screenplay）
-
-8 步结构化创作流程，每步支持 AI 生成、自检、版本管理、回滚：
-
-| 步骤 | 名称 | 说明 |
-|------|------|------|
-| 1 | 核心概念 | 故事内核与高概念提炼 |
-| 2 | 三幕结构 | 经典三幕剧结构搭建 |
-| 3 | 角色设定 | 主要角色性格与弧光设计 |
-| 4 | 场景大纲 | 分场景叙事框架 |
-| 5 | 剧本初稿 | 场景级剧本正文 |
-| 6 | 分镜规划 | 镜头语言与视觉节奏 |
-| 7 | 视觉风格 | 画面风格与美学定位 |
-| 8 | 最终定稿 | 整合输出完整剧本包 |
-
-### 2. 剧本快速生成（Script Generation）
-
-基于情节摘要一键生成完整剧本，支持体裁、受众、语调、结局等参数配置。
-
-### 3. 图像生成（Image Generation）
-
-根据剧本内容或自定义描述生成视觉素材，支持风格化参数配置。
-
-### 4. 视频生成 / Seedance
-
-Seedance 视频生成管线：
-- **Phase AD** — 分析与设计阶段
-- **Unit EFG** — 逐单元执行与生成
-
-### 5. 资产提取（Asset Extraction）
-
-从剧本中自动提取角色、场景、道具等结构化数据。
-
-### 6. 提示词生成（Prompt Generation）
-
-为图像/视频生成模型自动构建高质量提示词，支持分镜级精确控制。
-
-### 7. 剧本评审（Script Review）
-
-AI 驱动的剧本质量评审，提供结构化反馈。
-
-### 8. 项目管理
-
-项目管理支持创建、重命名、删除项目，以及剧本任务、图像任务、视频任务的历史回顾。
-
-### 9. 用户认证
-
-本地用户注册/登录，SHA-256 密码哈希，基于 token 的会话管理。
-
-## LLM 配置
-
-CineForge 兼容 OpenAI API 协议的 LLM 服务。在应用内配置：
-
-- **Endpoint** — API 地址
-- **API Key** — 访问密钥
-- **Model** — 模型名称
-- **Mode** — openai / custom
-
-支持文本生成和图像生成接口的独立配置与连接测试。
-
-## 技术栈
-
-| 层面 | 技术 |
-|------|------|
-| 桌面框架 | Tauri 2 |
-| 后端语言 | Rust 2021 edition |
-| 数据库 | SQLite（rusqlite + bundled） |
-| HTTP 客户端 | reqwest（rustls-tls）+ 流式响应 |
-| 异步运行时 | tokio（full features） |
-| 序列化 | serde + serde_json |
-| 前端 | Tauri WebView（dist/ 静态资源） |
-
-## 项目结构（关键文件）
-
-```
-rerust/
-├── src-tauri/
-│   ├── Cargo.toml          # Rust 依赖与元数据
-│   ├── tauri.conf.json     # Tauri 窗口、打包、安全配置
-│   ├── capabilities/       # Tauri 权限声明
-│   ├── icons/              # 应用图标
-│   └── src/                # Rust 源码
-├── dist/                   # 前端构建产物（Tauri 直接加载）
-├── package.json            # Node 依赖（Tauri CLI）
-└── CLAUDE.md               # Claude Code 协作说明
+```text
+.
+├── .github/
+│   └── workflows/
+│       └── ci.yml                 # CI 工作流（pi-engine / frontend / rust-tauri）
+├── pi-engine/                     # Node ESM Pi AI SDK 侧车
+│   ├── server.mjs                 # 127.0.0.1 HTTP/SSE 服务（Bearer 鉴权）
+│   ├── providers.mjs              # 31 内置服务商、自定义端点与密钥脱敏
+│   ├── oauth.mjs                  # OAuth 登录会话管理（Claude / Codex / Copilot）
+│   ├── auth-store.mjs             # 本地凭据与默认配置存储
+│   ├── package.json
+│   └── test/
+│       └── server.test.mjs        # 侧车单元测试
+├── src/                           # React 19 + TypeScript + Tailwind v4 前端
+│   ├── App.tsx                    # 主工作台壳层、状态编排与快捷键
+│   ├── main.tsx                   # 前端入口
+│   ├── index.css                  # 双主题设计令牌与排版样式
+│   ├── components/
+│   │   ├── TopBar.tsx             # 顶栏导航、模型状态与主题切换
+│   │   ├── EditorialPrimitives.tsx# 编辑室基础 UI 原语
+│   │   └── PiMarginalia.tsx       # 右侧流式思考与费用边栏
+│   ├── lib/
+│   │   ├── pi.ts                  # Pi 模型/费用/思考等级工具
+│   │   └── tauri.ts               # Tauri IPC 封装
+│   ├── types/
+│   │   └── cineforge.ts           # 前端领域类型定义
+│   └── views/
+│       ├── ScreenplayWorkshop.tsx     # 8 步剧本工作坊
+│       ├── VisualAssetsView.tsx       # 视觉资产提取与管理
+│       ├── SeedanceStoryboardView.tsx # Seedance 分镜管线
+│       ├── MediaPromptsView.tsx       # 图/视提示词与生成评审
+│       └── ModelsAuthView.tsx         # 模型配置、OAuth 与费用账本
+├── src-tauri/                     # Tauri 2 Rust 后端
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   ├── tauri.conf.json
+│   ├── build.rs
+│   ├── capabilities/
+│   │   └── default.json
+│   ├── icons/
+│   └── src/
+│       ├── main.rs                # 桌面入口
+│       ├── lib.rs                 # 命令注册与生命周期
+│       ├── pi_sidecar.rs          # Pi Sidecar 进程管理与代理
+│       ├── db/                    # SQLite (WAL) 初始化、表结构与 CRUD
+│       ├── llm/                   # Prompt 模板与 OpenAI 兼容代理
+│       ├── services/              # 剧本、资产、Seedance、媒体与评审服务
+│       └── utils/                 # 步骤与 Markdown 解析工具
+├── index.html
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── CLAUDE.md                      # 工程协作指南
+└── README.md
 ```
 
-## 版本
+## 版本与 CI
 
-当前版本：**2.0.5**
+- 当前版本：**v3.1.0**（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 保持一致）。
+- GitHub Actions CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）在推送到 `master` 及 `pull_request` 时并行执行 `pi-engine` 测试、前端类型检查与构建、macOS Rust `clippy` 与单元测试。
 
 ## License
 
