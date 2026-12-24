@@ -4,16 +4,26 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>创剧 CineForge</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('cineforge_theme');
+          document.documentElement.dataset.theme = saved === 'dark' ? 'dark' : 'light';
+        } catch (e) {
+          document.documentElement.dataset.theme = 'light';
+        }
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="/assets/index-4On2cnwr.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-CVIMgc-d.css">
+    <script type="module" crossorigin src="/assets/index-Xpw5Xr3d.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CXLWMR1Q.css">
   </head>
-  <body class="bg-[#FAF8F5] text-[#1C1917] antialiased selection:bg-[#8C3B2B]/15 selection:text-[#1C1917]">
+  <body class="bg-paper text-ink antialiased selection:bg-accent/20 selection:text-ink">
     <div id="root"></div>
   </body>
 </html>

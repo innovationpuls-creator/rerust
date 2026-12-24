@@ -1,12 +1,13 @@
 @import "tailwindcss";
 
 @theme {
-  /* Stitch Option 3 — Quiet Daylight Editorial Studio */
+  /* Stitch Option 3 — Quiet Daylight Editorial Studio (Warm Paper Light default) */
   --color-paper: #FAF8F5;
   --color-paper-muted: #F2EFE9;
   --color-surface: #FFFFFF;
   --color-paper-border: #E5E0D8;
   --color-border: #E5E0D8;
+  --color-border-strong: #D6CFC3;
   --color-ink: #1C1917;
   --color-ink-muted: #57534E;
   --color-accent: #8C3B2B;
@@ -29,7 +30,7 @@
   --font-sans: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Radii & Shadows */
+  /* Radii */
   --radius-sheet: 6px;
   --radius-card: 6px;
   --radius-control: 4px;
@@ -41,16 +42,54 @@
   --color-paper: #FAF8F5;
   --color-paper-muted: #F2EFE9;
   --color-surface: #FFFFFF;
+  --color-paper-border: #E5E0D8;
   --color-border: #E5E0D8;
+  --color-border-strong: #D6CFC3;
   --color-ink: #1C1917;
   --color-ink-muted: #57534E;
   --color-accent: #8C3B2B;
+  --color-accent-hover: #733022;
+  --color-accent-soft: #F5EBE8;
   --color-ok: #15803D;
   --color-ok-soft: #DCFCE7;
   --color-warn: #B45309;
   --color-warn-soft: #FEF3C7;
   --color-info: #1D4ED8;
   --color-info-soft: #DBEAFE;
+  --color-danger: #B91C1C;
+  --color-danger-soft: #FEE2E2;
+  --color-scroll-thumb: #D6CFC3;
+  --color-scroll-thumb-hover: #BCB3A4;
+  --shadow-sheet: 0 1px 2px rgba(28, 25, 23, 0.04);
+  --shadow-card: 0 1px 2px rgba(28, 25, 23, 0.03);
+}
+
+/* Stitch DESIGN.md dark.* — Dark Editing Room */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --color-paper: #16181D;
+  --color-paper-muted: #1E2026;
+  --color-surface: #20232B;
+  --color-paper-border: #2A2E37;
+  --color-border: #2A2E37;
+  --color-border-strong: #3A3F4B;
+  --color-ink: #E5E7EB;
+  --color-ink-muted: #9CA3AF;
+  --color-accent: #C86A54;
+  --color-accent-hover: #D97A64;
+  --color-accent-soft: #2E1F1B;
+  --color-ok: #86EFAC;
+  --color-ok-soft: #143322;
+  --color-warn: #FCD34D;
+  --color-warn-soft: #382510;
+  --color-info: #93C5FD;
+  --color-info-soft: #172A46;
+  --color-danger: #FCA5A5;
+  --color-danger-soft: #3A1919;
+  --color-scroll-thumb: #3A3F4B;
+  --color-scroll-thumb-hover: #4B5261;
+  --shadow-sheet: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
 }
 
 html,
@@ -97,13 +136,13 @@ body,
 .editorial-sheet {
   background-color: var(--color-surface);
   border: 1px solid var(--color-border);
-  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
+  box-shadow: var(--shadow-sheet);
 }
 
 .editorial-card {
   background-color: var(--color-surface);
   border: 1px solid var(--color-border);
-  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.03);
+  box-shadow: var(--shadow-card);
 }
 
 /* Status Pill Utilities */
@@ -138,12 +177,12 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #D6CFC3;
+  background: var(--color-scroll-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #BCB3A4;
+  background: var(--color-scroll-thumb-hover);
 }
 
 @keyframes editorial-pulse {
@@ -165,12 +204,115 @@ body,
   animation: editorial-pulse 1s ease-in-out infinite;
 }
 
-/* Focus ring honoring warm paper aesthetic */
+/* Smooth keyboard focus outlines honoring active theme accent */
 button:focus-visible,
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
-a:focus-visible {
-  outline: 2px solid rgba(140, 59, 43, 0.4);
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--color-accent);
   outline-offset: 2px;
+}
+
+/* ── Cinema Screenplay Print / PDF Export ── */
+@media print {
+  @page {
+    size: A4;
+    margin: 18mm 20mm;
+  }
+
+  :root,
+  [data-theme="dark"] {
+    color-scheme: light !important;
+    --color-paper: #FFFFFF !important;
+    --color-paper-muted: #F7F7F7 !important;
+    --color-surface: #FFFFFF !important;
+    --color-paper-border: #D4D4D4 !important;
+    --color-border: #D4D4D4 !important;
+    --color-ink: #000000 !important;
+    --color-ink-muted: #444444 !important;
+    --color-accent: #000000 !important;
+  }
+
+  html,
+  body,
+  #root {
+    height: auto !important;
+    min-height: auto !important;
+    overflow: visible !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    font-family: var(--font-display) !important;
+    font-size: 12pt !important;
+    line-height: 1.7 !important;
+  }
+
+  .no-print,
+  [data-print-hide],
+  header,
+  nav,
+  aside,
+  footer,
+  button {
+    display: none !important;
+  }
+
+  main,
+  section,
+  article,
+  [data-print-content] {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    position: static !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .editorial-sheet,
+  .editorial-card {
+    border: none !important;
+    box-shadow: none !important;
+    background: #FFFFFF !important;
+    color: #000000 !important;
+    max-width: none !important;
+    width: 100% !important;
+    padding: 0 !important;
+  }
+
+  .script-heading {
+    font-size: 20pt !important;
+    line-height: 1.35 !important;
+    color: #000000 !important;
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+
+  .script-body {
+    font-size: 11pt !important;
+    line-height: 1.85 !important;
+    color: #000000 !important;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    color: #000000 !important;
+    page-break-after: avoid;
+    break-after: avoid;
+  }
+
+  blockquote,
+  pre,
+  .print-keep-together,
+  .dialogue-block {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
 }

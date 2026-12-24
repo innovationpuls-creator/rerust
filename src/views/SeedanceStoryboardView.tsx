@@ -3,6 +3,7 @@ import {
   Check,
   Clapperboard,
   Copy,
+  Download,
   Play,
   RefreshCw,
   ShieldCheck,
@@ -16,6 +17,7 @@ import {
   SectionLabel,
   StatusPill,
 } from '../components/EditorialPrimitives';
+import { buildStoryboardCsv, exportTextWithDialog } from '../lib/export';
 import { streamPiGeneration, type StreamPiHandle } from '../lib/pi';
 import {
   getRecentScriptTasks,
@@ -630,6 +632,40 @@ export function SeedanceStoryboardView({
     }
   };
 
+  const handleExportCsv = async () => {
+    if (units.length === 0) {
+      onToast('暂无可导出的分镜单元', 'warn');
+      return;
+    }
+    try {
+      const taskTitle =
+        tasks.find((t) => t.taskId === activeTaskId)?.projectName || 'seedance-storyboard';
+      const safeName = taskTitle.replace(/[\\/:*?"<>|]/g, '_');
+      const mapped: SeedanceUnit[] = units.map((u) => ({
+        unitIndex: u.unitIndex + 1,
+        durationSec: u.durationSec,
+        sceneType: u.sceneType || u.title,
+        subShotCount: u.subShotCount,
+        copyArea: u.copyArea,
+        noteAreaJson: u.noteArea,
+        status: u.status,
+        errorMessage: u.errorMessage,
+      }));
+      const csv = buildStoryboardCsv(mapped);
+      const res = await exportTextWithDialog({
+        defaultName: `${safeName}.csv`,
+        filterName: 'CSV 分镜表',
+        extensions: ['csv'],
+        content: csv,
+      });
+      if (!res.cancelled) {
+        onToast('分镜 CSV 已导出（UTF-8 BOM）', 'ok');
+      }
+    } catch (err) {
+      onToast(`导出 CSV 失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
   const handleCopyUnit = async (unit: UnitCardData) => {
     try {
       await navigator.clipboard.writeText(unit.copyArea);
@@ -645,16 +681,16 @@ export function SeedanceStoryboardView({
   };
 
   return (
-    <main className="flex-1 overflow-y-auto bg-[#FAF8F5] px-6 py-8 lg:px-10">
+    <main className="flex-1 overflow-y-auto bg-paper px-6 py-8 lg:px-10">
       <div className="mx-auto max-w-[960px] space-y-6">
         {/* Header */}
-        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E5E0D8] pb-5">
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-paper-border pb-5">
           <div>
-            <span className="text-[12px] font-medium tracking-[0.06em] text-[#8C3B2B]">
+            <span className="text-[12px] font-medium tracking-[0.06em] text-accent">
               SEEDANCE PIPELINE
             </span>
             <h1 className="script-heading mt-1">分镜与 Seedance 单元</h1>
-            <p className="mt-1 text-[13px] text-[#57534E]">
+            <p className="mt-1 text-[13px] text-ink-muted">
               执行 Phase A–D 结构拆解，按可调并发度流式生成可直接投喂的 COPY / NOTE 分镜单元。
             </p>
           </div>
@@ -668,7 +704,7 @@ export function SeedanceStoryboardView({
                   const found = tasks.find((t) => t.taskId === e.target.value);
                   onSelectTask(e.target.value || null, found?.projectName ?? null);
                 }}
-                className="h-9 max-w-[200px] rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] px-2.5 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                className="h-9 max-w-[200px] rounded-[4px] border border-paper-border bg-surface px-2.5 text-[13px] text-ink focus:border-accent"
               >
                 {tasks.map((t) => (
                   <option key={t.taskId} value={t.taskId}>
@@ -721,13 +757,13 @@ export function SeedanceStoryboardView({
             {/* Pipeline Control Bar */}
             <EditorialCard tone="muted" padding="sm">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3 text-[12px] text-[#57534E]">
+                <div className="flex flex-wrap items-center gap-3 text-[12px] text-ink-muted">
                   <span className="font-mono-tabular">
-                    单元 <strong className="text-[#1C1917]">{doneCount}/{units.length}</strong>
+                    单元 <strong className="text-ink">{doneCount}/{units.length}</strong>
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">
-                    总时长 <strong className="text-[#1C1917]">{totalSec}s</strong>
+                    总时长 <strong className="text-ink">{totalSec}s</strong>
                   </span>
                   {analysis?.structureType ? (
                     <>
@@ -738,12 +774,12 @@ export function SeedanceStoryboardView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-[12px] text-[#57534E]">
+                  <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-muted">
                     <span>并发</span>
                     <select
                       value={concurrency}
                       onChange={(e) => setConcurrency(Number(e.target.value))}
-                      className="h-8 rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] px-2 font-mono-tabular text-[12px] text-[#1C1917]"
+                      className="h-8 rounded-[4px] border border-paper-border bg-surface px-2 font-mono-tabular text-[12px] text-ink"
                     >
                       {[1, 2, 3, 4, 5, 6].map((n) => (
                         <option key={n} value={n}>
@@ -785,6 +821,16 @@ export function SeedanceStoryboardView({
                   >
                     提示词质检
                   </EditorialButton>
+
+                  <EditorialButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={units.length === 0}
+                    icon={<Download className="h-3.5 w-3.5" />}
+                    onClick={() => void handleExportCsv()}
+                  >
+                    导出分镜 CSV
+                  </EditorialButton>
                 </div>
               </div>
             </EditorialCard>
@@ -807,17 +853,17 @@ export function SeedanceStoryboardView({
                   </StatusPill>
                 </div>
                 {qualityReport.summary ? (
-                  <p className="text-[13px] text-[#57534E]">{qualityReport.summary}</p>
+                  <p className="text-[13px] text-ink-muted">{qualityReport.summary}</p>
                 ) : null}
                 {qualityReport.dimensions?.length ? (
                   <div className="flex flex-wrap gap-3">
                     {qualityReport.dimensions.map((d) => (
                       <div
                         key={d.name}
-                        className="rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 py-1.5 text-[12px]"
+                        className="rounded-[4px] border border-paper-border bg-paper px-3 py-1.5 text-[12px]"
                       >
-                        <span className="text-[#57534E]">{d.name}：</span>
-                        <span className="font-mono-tabular font-medium text-[#1C1917]">
+                        <span className="text-ink-muted">{d.name}：</span>
+                        <span className="font-mono-tabular font-medium text-ink">
                           {d.score}
                         </span>
                       </div>
@@ -825,14 +871,14 @@ export function SeedanceStoryboardView({
                   </div>
                 ) : null}
                 {qualityReport.issues?.length ? (
-                  <ul className="space-y-1.5 border-t border-[#E5E0D8] pt-3 text-[12px] text-[#57534E]">
+                  <ul className="space-y-1.5 border-t border-paper-border pt-3 text-[12px] text-ink-muted">
                     {qualityReport.issues.map((issue, idx) => {
                       const msg = typeof issue === 'string' ? issue : issue.message;
                       const sug = typeof issue === 'string' ? '' : issue.suggestion;
                       return (
                         <li key={idx}>
                           • {msg}
-                          {sug ? <span className="text-[#8C3B2B]">（{sug}）</span> : null}
+                          {sug ? <span className="text-accent">（{sug}）</span> : null}
                         </li>
                       );
                     })}
@@ -843,12 +889,12 @@ export function SeedanceStoryboardView({
 
             {/* Units Grid */}
             {loading ? (
-              <div className="py-12 text-center text-[13px] text-[#57534E]">
+              <div className="py-12 text-center text-[13px] text-ink-muted">
                 正在读取分镜单元…
               </div>
             ) : units.length === 0 ? (
               <EditorialCard tone="surface" padding="lg" className="text-center">
-                <p className="text-[13px] text-[#57534E]">
+                <p className="text-[13px] text-ink-muted">
                   尚未生成分镜单元。点击右上角「Phase A–D 结构分析」开始拆解剧本。
                 </p>
               </EditorialCard>
@@ -861,7 +907,7 @@ export function SeedanceStoryboardView({
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono-tabular text-[12px] font-medium text-[#8C3B2B]">
+                            <span className="font-mono-tabular text-[12px] font-medium text-accent">
                               UNIT {String(unit.unitIndex + 1).padStart(2, '0')}
                             </span>
                             <StatusPill
@@ -885,10 +931,10 @@ export function SeedanceStoryboardView({
                                     : '待生成'}
                             </StatusPill>
                           </div>
-                          <h3 className="mt-1 font-display text-[16px] font-semibold text-[#1C1917]">
+                          <h3 className="mt-1 font-display text-[16px] font-semibold text-ink">
                             {unit.title}
                           </h3>
-                          <div className="mt-1 flex items-center gap-2 font-mono-tabular text-[11px] text-[#57534E]">
+                          <div className="mt-1 flex items-center gap-2 font-mono-tabular text-[11px] text-ink-muted">
                             <span>{unit.durationSec}s</span>
                             <span>·</span>
                             <span>{unit.subShotCount} 镜</span>
@@ -922,14 +968,14 @@ export function SeedanceStoryboardView({
                       </div>
 
                       {unit.summary ? (
-                        <p className="text-[12px] leading-[18px] text-[#57534E]">
+                        <p className="text-[12px] leading-[18px] text-ink-muted">
                           {unit.summary}
                         </p>
                       ) : null}
 
                       {/* COPY / NOTE Switcher */}
-                      <div className="flex items-center justify-between border-t border-[#E5E0D8] pt-3">
-                        <div className="inline-flex rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] p-0.5">
+                      <div className="flex items-center justify-between border-t border-paper-border pt-3">
+                        <div className="inline-flex rounded-[4px] border border-paper-border bg-paper p-0.5">
                           <button
                             type="button"
                             onClick={() =>
@@ -937,8 +983,8 @@ export function SeedanceStoryboardView({
                             }
                             className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
                               tab === 'copy'
-                                ? 'bg-[#FFFFFF] text-[#1C1917] shadow-[0_1px_1px_rgba(28,25,23,0.05)]'
-                                : 'text-[#57534E]'
+                                ? 'bg-surface text-ink shadow-[0_1px_1px_rgba(0,0,0,0.08)]'
+                                : 'text-ink-muted'
                             }`}
                           >
                             COPY 区
@@ -950,8 +996,8 @@ export function SeedanceStoryboardView({
                             }
                             className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
                               tab === 'note'
-                                ? 'bg-[#FFFFFF] text-[#1C1917] shadow-[0_1px_1px_rgba(28,25,23,0.05)]'
-                                : 'text-[#57534E]'
+                                ? 'bg-surface text-ink shadow-[0_1px_1px_rgba(0,0,0,0.08)]'
+                                : 'text-ink-muted'
                             }`}
                           >
                             NOTE 区
@@ -962,10 +1008,10 @@ export function SeedanceStoryboardView({
                           <button
                             type="button"
                             onClick={() => void handleCopyUnit(unit)}
-                            className="inline-flex items-center gap-1 text-[12px] text-[#57534E] hover:text-[#1C1917] cursor-pointer"
+                            className="inline-flex items-center gap-1 text-[12px] text-ink-muted hover:text-ink cursor-pointer"
                           >
                             {copiedIdx === unit.unitIndex ? (
-                              <Check className="h-3.5 w-3.5 text-[#15803D]" />
+                              <Check className="h-3.5 w-3.5 text-ok" />
                             ) : (
                               <Copy className="h-3.5 w-3.5" />
                             )}
@@ -974,16 +1020,16 @@ export function SeedanceStoryboardView({
                         ) : null}
                       </div>
 
-                      <div className="min-h-[96px] rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] p-3 text-[12px] leading-[20px] text-[#1C1917] whitespace-pre-wrap break-words">
+                      <div className="min-h-[96px] whitespace-pre-wrap break-words rounded-[4px] border border-paper-border bg-paper p-3 text-[12px] leading-[20px] text-ink">
                         {unit.status === 'failed' && unit.errorMessage ? (
-                          <span className="text-[#B91C1C]">错误：{unit.errorMessage}</span>
+                          <span className="text-danger">错误：{unit.errorMessage}</span>
                         ) : tab === 'copy' ? (
                           unit.copyArea || (
-                            <span className="text-[#57534E]/70">尚未生成 COPY 提示词</span>
+                            <span className="text-ink-muted/70">尚未生成 COPY 提示词</span>
                           )
                         ) : (
                           unit.noteArea || (
-                            <span className="text-[#57534E]/70">暂无导演备注</span>
+                            <span className="text-ink-muted/70">暂无导演备注</span>
                           )
                         )}
                       </div>

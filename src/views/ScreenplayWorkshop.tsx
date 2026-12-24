@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ClipboardCheck,
+  Download,
+  FileArchive,
+  FileCode2,
   FileText,
   History,
+  Pencil,
   Plus,
+  Printer,
   RotateCcw,
   Send,
   Sparkles,
@@ -12,10 +20,6 @@ import {
   Trash2,
   Upload,
   X,
-  ArrowRight,
-  Pencil,
-  CheckCircle2,
-  ClipboardCheck,
 } from 'lucide-react';
 import {
   EditorialButton,
@@ -23,8 +27,16 @@ import {
   SectionLabel,
   StatusPill,
 } from '../components/EditorialPrimitives';
+import {
+  buildFountainScript,
+  buildPrintableScreenplayHtml,
+  exportTextWithDialog,
+  triggerScreenplayPrint,
+} from '../lib/export';
 import { formatTokens, streamPiGeneration, type StreamPiHandle } from '../lib/pi';
 import {
+  exportProjectArchive,
+  importProjectArchive,
   isTauri,
   piGetContext,
   piSaveContext,
@@ -90,56 +102,64 @@ const SCREENPLAY_STEPS: StepDef[] = [
     code: '01',
     label: '故事核与主题',
     subtitle: '提炼核心命题、戏剧钩子与情感落点',
-    promptHint: '请以编辑室审稿级中文，输出本项目的故事核（Logline）、一句话主题、核心冲突、情绪基调与受众共鸣点。使用清晰的 Markdown 小标题排版。',
+    promptHint:
+      '请以编辑室审稿级中文，输出本项目的故事核（Logline）、一句话主题、核心冲突、情绪基调与受众共鸣点。使用清晰的 Markdown 小标题排版。',
   },
   {
     number: 2,
     code: '02',
     label: '三幕结构与节拍',
     subtitle: '搭建起承转合、激励事件与高潮反转',
-    promptHint: '请基于故事核搭建完整三幕结构与关键节拍表（开场意象、激励事件、第一幕转折、中点反转、至暗时刻、高潮抉择、余韵结局），标注每段预计时长。',
+    promptHint:
+      '请基于故事核搭建完整三幕结构与关键节拍表（开场意象、激励事件、第一幕转折、中点反转、至暗时刻、高潮抉择、余韵结局），标注每段预计时长。',
   },
   {
     number: 3,
     code: '03',
     label: '角色小传与弧光',
     subtitle: '确立人物欲望、缺陷、秘密与关系张力',
-    promptHint: '请塑造核心角色群，每人包含：姓名与年龄气质、外在目标、内在渴望、致命盲点、关键秘密、人物弧光起点与终点，以及角色间张力矩阵。',
+    promptHint:
+      '请塑造核心角色群，每人包含：姓名与年龄气质、外在目标、内在渴望、致命盲点、关键秘密、人物弧光起点与终点，以及角色间张力矩阵。',
   },
   {
     number: 4,
     code: '04',
     label: '场景大纲拆解',
     subtitle: '编排分场次序、时空环境与信息推进',
-    promptHint: '请输出完整分场大纲。每场使用【场景一：地点】格式并标注（日/夜 · 内/外 · 约 X 秒），简述本场目标、阻力、情绪转折与画面锚点。',
+    promptHint:
+      '请输出完整分场大纲。每场使用【场景一：地点】格式并标注（日/夜 · 内/外 · 约 X 秒），简述本场目标、阻力、情绪转折与画面锚点。',
   },
   {
     number: 5,
     code: '05',
     label: '剧本初稿正文',
     subtitle: '撰写具象画面动作与克制真实的对白',
-    promptHint: '请撰写电影感剧本正文。每场以【场景一：地点】（日/夜 · 内/外 · 约 X 秒）开头，强调可见动作、空间声音与潜台词，避免空泛情绪形容词。',
+    promptHint:
+      '请撰写电影感剧本正文。每场以【场景一：地点】（日/夜 · 内/外 · 约 X 秒）开头，强调可见动作、空间声音与潜台词，避免空泛情绪形容词。',
   },
   {
     number: 6,
     code: '06',
     label: '分镜语言规划',
     subtitle: '推演景别节奏、运镜逻辑与剪辑呼吸',
-    promptHint: '请围绕核心场景撰写导演分镜语言方案，涵盖景别递进、摄影机运动动机、光影色温对比、声音桥设计与剪辑节奏节点。',
+    promptHint:
+      '请围绕核心场景撰写导演分镜语言方案，涵盖景别递进、摄影机运动动机、光影色温对比、声音桥设计与剪辑节奏节点。',
   },
   {
     number: 7,
     code: '07',
     label: '视觉风格基调',
     subtitle: '确立影调色彩、美术质感与参考气质',
-    promptHint: '请梳理本片视觉风格圣经（Visual Bible）：主色调与辅助色、自然/人工布光原则、服化道质感、镜头焦段偏好、画面颗粒与声音氛围。',
+    promptHint:
+      '请梳理本片视觉风格圣经（Visual Bible）：主色调与辅助色、自然/人工布光原则、服化道质感、镜头焦段偏好、画面颗粒与声音氛围。',
   },
   {
     number: 8,
     code: '08',
     label: '最终定稿包',
     subtitle: '整合全稿校对并输出可用于拍摄制作的定稿',
-    promptHint: '请整理一份可直接进入资产提取与分镜制作的最终剧本定稿包，包含片名与规格、最终梗概、核心角色与场景清单、以及润色后的完整定稿剧本。',
+    promptHint:
+      '请整理一份可直接进入资产提取与分镜制作的最终剧本定稿包，包含片名与规格、最终梗概、核心角色与场景清单、以及润色后的完整定稿剧本。',
   },
 ];
 
@@ -212,7 +232,9 @@ function parseQuickScenes(text: string): string[] {
 
 function parseQuickCharacters(text: string): string[] {
   const names = new Set<string>();
-  const matches = text.matchAll(/(?:^|\n)[-*•]?\s*\*{0,2}([\u4e00-\u9fa5]{2,4})\*{0,2}\s*[（(][^）)\n]{1,18}[）)]\s*[:：]/g);
+  const matches = text.matchAll(
+    /(?:^|\n)[-*•]?\s*\*{0,2}([\u4e00-\u9fa5]{2,4})\*{0,2}\s*[（(][^）)\n]{1,18}[）)]\s*[:：]/g
+  );
   for (const m of matches) {
     if (m[1]) names.add(m[1]);
   }
@@ -221,9 +243,24 @@ function parseQuickCharacters(text: string): string[] {
     const candidate = m[1];
     if (
       candidate &&
-      !['场景', '地点', '时间', '人物', '时长', '主题', '冲突', '备注', '标题', '梗概', '结构', '风格', '光线', '音效', '镜头', '画面'].includes(
-        candidate
-      )
+      ![
+        '场景',
+        '地点',
+        '时间',
+        '人物',
+        '时长',
+        '主题',
+        '冲突',
+        '备注',
+        '标题',
+        '梗概',
+        '结构',
+        '风格',
+        '光线',
+        '音效',
+        '镜头',
+        '画面',
+      ].includes(candidate)
     ) {
       names.add(candidate);
     }
@@ -263,7 +300,7 @@ export function ScreenplayWorkshop({
   const streamHandleRef = useRef<StreamPiHandle | null>(null);
   const streamStartTimeRef = useRef<number>(0);
 
-  // Create / rename / versions modals
+  // Create / rename / versions / export modals & menus
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newName, setNewName] = useState('');
   const [newConcept, setNewConcept] = useState('');
@@ -275,9 +312,11 @@ export function ScreenplayWorkshop({
   const [loadingVersions, setLoadingVersions] = useState(false);
   const [finalizing, setFinalizing] = useState(false);
   const [showProjectMenu, setShowProjectMenu] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
 
   const autosaveTimerRef = useRef<number | null>(null);
   const sheetEndRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   const currentStepDef = SCREENPLAY_STEPS[activeStep - 1] ?? SCREENPLAY_STEPS[0];
   const currentContent = drafts[activeStep] ?? '';
@@ -300,6 +339,31 @@ export function ScreenplayWorkshop({
     [drafts, allTextForOutline]
   );
 
+  // Listen to global Escape event to close modals/popovers cleanly
+  useEffect(() => {
+    const onEsc = () => {
+      setShowCreateModal(false);
+      setShowVersions(false);
+      setShowProjectMenu(false);
+      setShowExportMenu(false);
+      setRenaming(false);
+    };
+    window.addEventListener('cineforge:escape', onEsc);
+    return () => window.removeEventListener('cineforge:escape', onEsc);
+  }, []);
+
+  // Close export popover when clicking outside
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const onClick = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setShowExportMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onClick);
+    return () => document.removeEventListener('mousedown', onClick);
+  }, [showExportMenu]);
+
   const loadProjectById = useCallback(
     async (projectId: string | null) => {
       if (!projectId) {
@@ -316,7 +380,6 @@ export function ScreenplayWorkshop({
           for (let i = 1; i <= 8; i++) {
             nextDrafts[i] = extractStepText(rec, i);
           }
-          // Populate step 1 with concept if completely empty
           if (!nextDrafts[1] && rec.init?.importedScript && !nextDrafts[5]) {
             nextDrafts[5] = rec.init.importedScript;
           }
@@ -476,6 +539,100 @@ export function ScreenplayWorkshop({
     }
   };
 
+  // Export / Import helpers (v3.1.0)
+  const buildExportInput = () => {
+    const title = project?.init?.name || '未命名剧本';
+    const body = currentContent.trim() || drafts[8]?.trim() || drafts[5]?.trim() || '';
+    return {
+      title,
+      concept: project?.init?.concept || '',
+      duration: project?.init?.duration || '',
+      body,
+    };
+  };
+
+  const safeFileBase = (project?.init?.name || 'cineforge-script').replace(
+    /[\\/:*?"<>|]/g,
+    '_'
+  );
+
+  const handleExportFountain = async () => {
+    setShowExportMenu(false);
+    try {
+      const fountain = buildFountainScript(buildExportInput());
+      const res = await exportTextWithDialog({
+        defaultName: `${safeFileBase}.fountain`,
+        filterName: 'Fountain 剧本',
+        extensions: ['fountain'],
+        content: fountain,
+      });
+      if (!res.cancelled) onToast('已导出 Fountain 剧本 (.fountain)', 'ok');
+    } catch (err) {
+      onToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const handlePrintPdf = () => {
+    setShowExportMenu(false);
+    window.setTimeout(() => triggerScreenplayPrint(), 80);
+  };
+
+  const handleExportHtml = async () => {
+    setShowExportMenu(false);
+    try {
+      const html = buildPrintableScreenplayHtml(buildExportInput());
+      const res = await exportTextWithDialog({
+        defaultName: `${safeFileBase}.html`,
+        filterName: '可打印 HTML 剧本',
+        extensions: ['html'],
+        content: html,
+      });
+      if (!res.cancelled) onToast('已导出可打印 HTML', 'ok');
+    } catch (err) {
+      onToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const handleExportArchive = async () => {
+    setShowExportMenu(false);
+    try {
+      const archive = await exportProjectArchive(
+        project?.projectId ?? undefined,
+        activeTaskId ?? undefined
+      );
+      const res = await exportTextWithDialog({
+        defaultName: `${safeFileBase}.cineforge.json`,
+        filterName: 'CineForge 项目归档',
+        extensions: ['json'],
+        content: JSON.stringify(archive, null, 2),
+      });
+      if (!res.cancelled) onToast('已导出项目归档 (.cineforge.json)', 'ok');
+    } catch (err) {
+      onToast(`导出归档失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
+  const handleImportArchive = async () => {
+    setShowExportMenu(false);
+    try {
+      const file = await selectTextFile();
+      if (file.cancelled) {
+        if (file.error) onToast(file.error, 'error');
+        return;
+      }
+      const res = await importProjectArchive(file.content);
+      await onRefreshProjects();
+      if (res.taskId) {
+        onTaskFinalized(res.taskId, res.projectId, res.projectName || undefined);
+      }
+      onSelectProject(res.projectId, res.projectName || '导入项目');
+      await loadProjectById(res.projectId);
+      onToast(`已导入项目归档《${res.projectName || '未命名'}》`, 'ok');
+    } catch (err) {
+      onToast(`导入归档失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
+
   const handleRenameProject = async () => {
     if (!project || !renameValue.trim()) return;
     try {
@@ -515,7 +672,10 @@ export function ScreenplayWorkshop({
     }
   };
 
-  const runPiStream = async (kind: 'generate' | 'review', mode: 'fresh' | 'continue' | 'instruct') => {
+  const runPiStream = async (
+    kind: 'generate' | 'review',
+    mode: 'fresh' | 'continue' | 'instruct'
+  ) => {
     if (!project) return;
     if (!activeProvider || !activeModel || !providerConnected) {
       onToast('请先前往「模型与鉴权」连接 OAuth 订阅或配置 API Key', 'warn');
@@ -552,7 +712,9 @@ export function ScreenplayWorkshop({
       userPrompt = [
         `片名：《${project.init?.name || '未命名'}》`,
         instruction.trim(),
-        currentContent ? `【当前稿件】\n${currentContent}` : `【故事构想】\n${project.init?.concept || ''}`,
+        currentContent
+          ? `【当前稿件】\n${currentContent}`
+          : `【故事构想】\n${project.init?.concept || ''}`,
       ].join('\n\n');
     } else {
       userPrompt = [
@@ -566,7 +728,6 @@ export function ScreenplayWorkshop({
         .join('\n\n');
     }
 
-    // Load persisted Pi context for authentic cross-provider handoff
     let priorMessages: PiMessage[] = [];
     try {
       const stored = await piGetContext(sessionKey);
@@ -689,7 +850,10 @@ export function ScreenplayWorkshop({
       if (activeStep < 8) {
         setActiveStep(nextStep);
         setReviewOutput('');
-        onToast(`已确认第 ${currentStepDef.code} 步，进入第 ${String(nextStep).padStart(2, '0')} 步`, 'ok');
+        onToast(
+          `已确认第 ${currentStepDef.code} 步，进入第 ${String(nextStep).padStart(2, '0')} 步`,
+          'ok'
+        );
       } else {
         onToast('已确认全部 8 个步骤，可点击「定稿至任务」', 'ok');
       }
@@ -757,29 +921,28 @@ export function ScreenplayWorkshop({
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden">
-      {/* Left Index Sidebar (220px) */}
+      {/* Left Index Sidebar (220px) — hidden on print */}
       <aside
         aria-label="剧本大纲与项目索引"
-        className="flex h-full w-[220px] shrink-0 flex-col border-r border-[#E5E0D8] bg-[#FAF8F5]"
+        data-print-hide
+        className="no-print flex h-full w-[220px] shrink-0 flex-col border-r border-paper-border bg-paper print:hidden"
       >
         {/* Project Switcher Header */}
-        <div className="border-b border-[#E5E0D8] p-3">
+        <div className="border-b border-paper-border p-3">
           <div className="relative">
             <button
               type="button"
               onClick={() => setShowProjectMenu((v) => !v)}
-              className="flex h-8 w-full items-center justify-between gap-2 rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] px-2.5 text-left text-[12px] font-medium text-[#1C1917] transition-colors hover:bg-[#F2EFE9] cursor-pointer"
+              className="flex h-8 w-full items-center justify-between gap-2 rounded-[4px] border border-paper-border bg-surface px-2.5 text-left text-[12px] font-medium text-ink transition-colors hover:bg-paper-muted cursor-pointer"
             >
-              <span className="truncate">
-                {project?.init?.name || '选择剧本项目'}
-              </span>
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#57534E]" />
+              <span className="truncate">{project?.init?.name || '选择剧本项目'}</span>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
             </button>
 
             {showProjectMenu ? (
-              <div className="absolute right-0 left-0 z-20 mt-1 max-h-[260px] overflow-y-auto rounded-[6px] border border-[#E5E0D8] bg-[#FFFFFF] p-1 shadow-[0_6px_20px_rgba(28,25,23,0.08)]">
+              <div className="absolute right-0 left-0 z-20 mt-1 max-h-[260px] overflow-y-auto rounded-[6px] border border-paper-border bg-surface p-1 shadow-[0_6px_20px_rgba(0,0,0,0.12)]">
                 {recentProjects.length === 0 ? (
-                  <div className="px-2.5 py-2 text-[12px] text-[#57534E]">暂无已保存项目</div>
+                  <div className="px-2.5 py-2 text-[12px] text-ink-muted">暂无已保存项目</div>
                 ) : (
                   recentProjects.map((item) => {
                     const selected = item.projectId === project?.projectId;
@@ -788,8 +951,8 @@ export function ScreenplayWorkshop({
                         key={item.projectId}
                         className={`group flex items-center justify-between gap-1 rounded-[4px] px-2 py-1.5 text-[12px] ${
                           selected
-                            ? 'bg-[#F5EBE8] text-[#8C3B2B] font-medium'
-                            : 'text-[#1C1917] hover:bg-[#F2EFE9]'
+                            ? 'bg-accent-soft font-medium text-accent'
+                            : 'text-ink hover:bg-paper-muted'
                         }`}
                       >
                         <button
@@ -809,7 +972,7 @@ export function ScreenplayWorkshop({
                             e.stopPropagation();
                             void handleDeleteProject(item.projectId);
                           }}
-                          className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-[#57534E] hover:text-[#B91C1C] group-hover:flex cursor-pointer"
+                          className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-ink-muted hover:text-danger group-hover:flex cursor-pointer"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -825,7 +988,7 @@ export function ScreenplayWorkshop({
             <button
               type="button"
               onClick={() => setShowCreateModal(true)}
-              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] text-[12px] text-[#1C1917] transition-colors hover:bg-[#F2EFE9] cursor-pointer"
+              className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-[4px] border border-paper-border bg-surface text-[12px] text-ink transition-colors hover:bg-paper-muted cursor-pointer"
             >
               <Plus className="h-3 w-3" />
               新建项目
@@ -834,7 +997,7 @@ export function ScreenplayWorkshop({
               type="button"
               onClick={() => void handleImportFile()}
               title="导入本地剧本文本"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] text-[#57534E] transition-colors hover:bg-[#F2EFE9] hover:text-[#1C1917] cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] border border-paper-border bg-surface text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink cursor-pointer"
             >
               <Upload className="h-3.5 w-3.5" />
             </button>
@@ -860,27 +1023,27 @@ export function ScreenplayWorkshop({
                     }}
                     className={`flex w-full items-center gap-2 rounded-[4px] px-2 py-1.5 text-left transition-colors cursor-pointer disabled:cursor-default disabled:opacity-50 ${
                       isActive
-                        ? 'bg-[#FFFFFF] text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.04)] border border-[#E5E0D8]'
-                        : 'border border-transparent text-[#57534E] hover:bg-[#F2EFE9]/70 hover:text-[#1C1917]'
+                        ? 'border border-paper-border bg-surface text-ink shadow-[0_1px_2px_rgba(0,0,0,0.05)]'
+                        : 'border border-transparent text-ink-muted hover:bg-paper-muted/70 hover:text-ink'
                     }`}
                   >
                     <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                       {isActive ? (
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#8C3B2B]" />
+                        <span className="h-1.5 w-1.5 rounded-full bg-accent" />
                       ) : isDone ? (
-                        <Check className="h-3 w-3 text-[#15803D]" />
+                        <Check className="h-3 w-3 text-ok" />
                       ) : hasContent ? (
-                        <span className="h-1.5 w-1.5 rounded-full bg-[#B45309]/60" />
+                        <span className="h-1.5 w-1.5 rounded-full bg-warn/70" />
                       ) : (
-                        <span className="h-1 w-1 rounded-full bg-[#D6CFC3]" />
+                        <span className="h-1 w-1 rounded-full bg-border-strong" />
                       )}
                     </span>
-                    <span className="font-mono-tabular text-[11px] text-[#57534E]">
+                    <span className="font-mono-tabular text-[11px] text-ink-muted">
                       {step.code}
                     </span>
                     <span
                       className={`truncate text-[12px] ${
-                        isActive ? 'font-medium text-[#1C1917]' : ''
+                        isActive ? 'font-medium text-ink' : ''
                       }`}
                     >
                       {step.label}
@@ -893,7 +1056,7 @@ export function ScreenplayWorkshop({
 
           {/* Quick Scene & Character Index */}
           {project && (quickScenes.length > 0 || quickCharacters.length > 0) ? (
-            <div className="mt-5 space-y-4 border-t border-[#E5E0D8] pt-4">
+            <div className="mt-5 space-y-4 border-t border-paper-border pt-4">
               {quickCharacters.length > 0 ? (
                 <div className="px-1.5">
                   <SectionLabel className="pb-1.5">出场人物</SectionLabel>
@@ -901,7 +1064,7 @@ export function ScreenplayWorkshop({
                     {quickCharacters.map((name) => (
                       <span
                         key={name}
-                        className="rounded-full border border-[#E5E0D8] bg-[#FFFFFF] px-2 py-0.5 text-[11px] text-[#57534E]"
+                        className="rounded-full border border-paper-border bg-surface px-2 py-0.5 text-[11px] text-ink-muted"
                       >
                         {name}
                       </span>
@@ -917,7 +1080,7 @@ export function ScreenplayWorkshop({
                     {quickScenes.map((scene, idx) => (
                       <li
                         key={`${scene}-${idx}`}
-                        className="truncate text-[12px] text-[#57534E]"
+                        className="truncate text-[12px] text-ink-muted"
                         title={scene}
                       >
                         {scene}
@@ -931,15 +1094,18 @@ export function ScreenplayWorkshop({
         </div>
 
         {/* Autosave footer */}
-        <div className="flex h-10 shrink-0 items-center justify-between border-t border-[#E5E0D8] px-3 text-[11px] text-[#57534E]">
+        <div
+          data-print-hide
+          className="no-print flex h-10 shrink-0 items-center justify-between border-t border-paper-border px-3 text-[11px] text-ink-muted print:hidden"
+        >
           <span className="inline-flex items-center gap-1.5">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 saveState === 'saving'
-                  ? 'bg-[#B45309] animate-pulse'
+                  ? 'bg-warn animate-pulse'
                   : saveState === 'dirty'
-                    ? 'bg-[#8C3B2B]'
-                    : 'bg-[#15803D]'
+                    ? 'bg-accent'
+                    : 'bg-ok'
               }`}
             />
             {saveState === 'saving'
@@ -952,7 +1118,7 @@ export function ScreenplayWorkshop({
             <button
               type="button"
               onClick={() => onNavigateTab('assets')}
-              className="text-[#8C3B2B] hover:underline cursor-pointer"
+              className="text-accent hover:underline cursor-pointer"
             >
               视觉资产
             </button>
@@ -961,10 +1127,10 @@ export function ScreenplayWorkshop({
       </aside>
 
       {/* Center Editorial Script Canvas */}
-      <main className="flex min-w-0 flex-1 flex-col bg-[#FAF8F5]">
+      <main className="flex min-w-0 flex-1 flex-col bg-paper">
         <div className="flex-1 overflow-y-auto px-6 py-8 lg:px-10">
           {loadingProject ? (
-            <div className="mx-auto max-w-[680px] py-16 text-center text-[13px] text-[#57534E]">
+            <div className="mx-auto max-w-[680px] py-16 text-center text-[13px] text-ink-muted">
               正在读取项目稿件…
             </div>
           ) : !project ? (
@@ -979,24 +1145,24 @@ export function ScreenplayWorkshop({
                   <button
                     type="button"
                     onClick={() => void handleCreateProject(STARTER_DRAMA)}
-                    className="w-full rounded-[6px] border border-[#E5E0D8] bg-[#FAF8F5] p-4 text-left transition-colors hover:border-[#8C3B2B]/50 hover:bg-[#F5EBE8]/40 cursor-pointer"
+                    className="w-full rounded-[6px] border border-paper-border bg-paper p-4 text-left transition-colors hover:border-accent/50 hover:bg-accent-soft/50 cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-display text-[15px] font-semibold text-[#1C1917]">
+                      <span className="font-display text-[15px] font-semibold text-ink">
                         《{STARTER_DRAMA.name}》
                       </span>
                       <StatusPill tone="accent">{STARTER_DRAMA.duration} 剧情短片</StatusPill>
                     </div>
-                    <p className="mt-1.5 text-[12px] leading-[19px] text-[#57534E]">
+                    <p className="mt-1.5 text-[12px] leading-[19px] text-ink-muted">
                       {STARTER_DRAMA.concept}
                     </p>
                   </button>
 
                   <div className="relative py-1 text-center">
-                    <span className="relative z-10 bg-[#FFFFFF] px-2 text-[11px] text-[#57534E]">
+                    <span className="relative z-10 bg-surface px-2 text-[11px] text-ink-muted">
                       或输入你的故事构想
                     </span>
-                    <span className="absolute inset-x-0 top-1/2 h-px bg-[#E5E0D8]" />
+                    <span className="absolute inset-x-0 top-1/2 h-px bg-paper-border" />
                   </div>
 
                   <div className="space-y-2.5">
@@ -1006,12 +1172,12 @@ export function ScreenplayWorkshop({
                         value={newName}
                         onChange={(e) => setNewName(e.target.value)}
                         placeholder="片名（可选）"
-                        className="col-span-2 h-9 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 text-[13px] text-[#1C1917] placeholder:text-[#57534E]/70 focus:border-[#8C3B2B]"
+                        className="col-span-2 h-9 rounded-[4px] border border-paper-border bg-paper px-3 text-[13px] text-ink placeholder:text-ink-muted/70 focus:border-accent"
                       />
                       <select
                         value={newDuration}
                         onChange={(e) => setNewDuration(e.target.value)}
-                        className="h-9 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-2.5 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                        className="h-9 rounded-[4px] border border-paper-border bg-paper px-2.5 text-[13px] text-ink focus:border-accent"
                       >
                         <option value="3分钟">3 分钟</option>
                         <option value="5分钟">5 分钟</option>
@@ -1025,17 +1191,27 @@ export function ScreenplayWorkshop({
                       value={newConcept}
                       onChange={(e) => setNewConcept(e.target.value)}
                       placeholder="写下核心人物、情境或一句你想讲的故事…"
-                      className="w-full resize-none rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 py-2 text-[13px] leading-[20px] text-[#1C1917] placeholder:text-[#57534E]/70 focus:border-[#8C3B2B]"
+                      className="w-full resize-none rounded-[4px] border border-paper-border bg-paper px-3 py-2 text-[13px] leading-[20px] text-ink placeholder:text-ink-muted/70 focus:border-accent"
                     />
-                    <div className="flex items-center justify-between gap-2">
-                      <EditorialButton
-                        variant="secondary"
-                        size="sm"
-                        icon={<Upload className="h-3.5 w-3.5" />}
-                        onClick={() => void handleImportFile()}
-                      >
-                        导入本地剧本
-                      </EditorialButton>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <EditorialButton
+                          variant="secondary"
+                          size="sm"
+                          icon={<Upload className="h-3.5 w-3.5" />}
+                          onClick={() => void handleImportFile()}
+                        >
+                          导入剧本
+                        </EditorialButton>
+                        <EditorialButton
+                          variant="ghost"
+                          size="sm"
+                          icon={<FileArchive className="h-3.5 w-3.5" />}
+                          onClick={() => void handleImportArchive()}
+                        >
+                          导入归档
+                        </EditorialButton>
+                      </div>
                       <EditorialButton
                         variant="primary"
                         size="sm"
@@ -1050,19 +1226,22 @@ export function ScreenplayWorkshop({
               </EmptySheetState>
 
               {!isTauri() ? (
-                <p className="mt-4 text-center text-[12px] text-[#57534E]">
+                <p className="mt-4 text-center text-[12px] text-ink-muted">
                   提示：当前处于浏览器预览模式，创建与保存操作需在桌面端 Tauri 环境运行。
                 </p>
               ) : null}
             </div>
           ) : (
             <div className="mx-auto max-w-[680px] space-y-5">
-              {/* Centered White Archival Script Sheet */}
-              <article className="editorial-sheet rounded-[6px] px-8 py-9 sm:px-12 sm:py-11">
+              {/* Centered Archival Script Sheet */}
+              <article
+                data-print-content
+                className="editorial-sheet rounded-[6px] px-8 py-9 sm:px-12 sm:py-11"
+              >
                 {/* Sheet Metadata Header */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E0D8] pb-4">
-                  <div className="flex items-center gap-2.5 text-[12px] text-[#57534E]">
-                    <span className="font-mono-tabular font-medium text-[#8C3B2B]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-paper-border pb-4">
+                  <div className="flex items-center gap-2.5 text-[12px] text-ink-muted">
+                    <span className="font-mono-tabular font-medium text-accent">
                       STEP {currentStepDef.code}
                     </span>
                     <span aria-hidden="true">·</span>
@@ -1077,12 +1256,12 @@ export function ScreenplayWorkshop({
                             if (e.key === 'Escape') setRenaming(false);
                           }}
                           autoFocus
-                          className="h-6 rounded border border-[#8C3B2B] px-2 text-[12px] text-[#1C1917]"
+                          className="h-6 rounded border border-accent bg-paper px-2 text-[12px] text-ink"
                         />
                         <button
                           type="button"
                           onClick={() => void handleRenameProject()}
-                          className="text-[#15803D] hover:opacity-80 cursor-pointer"
+                          className="text-ok hover:opacity-80 cursor-pointer"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                         </button>
@@ -1094,7 +1273,7 @@ export function ScreenplayWorkshop({
                           setRenameValue(project.init?.name || '');
                           setRenaming(true);
                         }}
-                        className="group inline-flex items-center gap-1 text-[#57534E] hover:text-[#1C1917] cursor-pointer"
+                        className="group inline-flex items-center gap-1 text-ink-muted hover:text-ink cursor-pointer"
                       >
                         <span>{project.init?.name || '未命名剧本'}</span>
                         <Pencil className="h-3 w-3 opacity-0 transition-opacity group-hover:opacity-100" />
@@ -1102,14 +1281,74 @@ export function ScreenplayWorkshop({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-3">
-                    <span className="font-mono-tabular text-[12px] text-[#57534E]">
+                  <div className="no-print flex items-center gap-2 print:hidden" data-print-hide>
+                    <span className="font-mono-tabular text-[12px] text-ink-muted">
                       {project.init?.duration || '8分钟'} · {formatTokens(wordCount)} 字
                     </span>
+
+                    {/* Compact Export / Import Dropdown */}
+                    <div className="relative" ref={exportMenuRef}>
+                      <button
+                        type="button"
+                        onClick={() => setShowExportMenu((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-[4px] px-2 py-1 text-[12px] text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        导出 / 导入
+                        <ChevronDown className="h-3 w-3" />
+                      </button>
+
+                      {showExportMenu ? (
+                        <div className="absolute right-0 z-30 mt-1 w-52 rounded-[6px] border border-paper-border bg-surface p-1 shadow-[0_8px_24px_rgba(0,0,0,0.14)]">
+                          <button
+                            type="button"
+                            onClick={() => void handleExportFountain()}
+                            className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] text-ink hover:bg-paper-muted cursor-pointer"
+                          >
+                            <FileCode2 className="h-3.5 w-3.5 text-ink-muted" />
+                            导出 Fountain (.fountain)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handlePrintPdf}
+                            className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] text-ink hover:bg-paper-muted cursor-pointer"
+                          >
+                            <Printer className="h-3.5 w-3.5 text-ink-muted" />
+                            打印 / 导出 PDF
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleExportHtml()}
+                            className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] text-ink hover:bg-paper-muted cursor-pointer"
+                          >
+                            <FileText className="h-3.5 w-3.5 text-ink-muted" />
+                            导出可打印 HTML
+                          </button>
+                          <div className="my-1 border-t border-paper-border" />
+                          <button
+                            type="button"
+                            onClick={() => void handleExportArchive()}
+                            className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] text-ink hover:bg-paper-muted cursor-pointer"
+                          >
+                            <FileArchive className="h-3.5 w-3.5 text-ink-muted" />
+                            导出归档 (.cineforge.json)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleImportArchive()}
+                            className="flex w-full items-center gap-2 rounded-[4px] px-2.5 py-2 text-left text-[12px] text-accent hover:bg-accent-soft cursor-pointer"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            导入项目归档
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => void openVersionsDrawer()}
-                      className="inline-flex items-center gap-1 rounded-[4px] px-2 py-1 text-[12px] text-[#57534E] transition-colors hover:bg-[#F2EFE9] hover:text-[#1C1917] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[4px] px-2 py-1 text-[12px] text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink cursor-pointer"
                     >
                       <History className="h-3.5 w-3.5" />
                       版本
@@ -1120,28 +1359,28 @@ export function ScreenplayWorkshop({
                 {/* Editorial Display Heading */}
                 <div className="pt-6 pb-5">
                   <h1 className="script-heading">{currentStepDef.label}</h1>
-                  <p className="mt-1.5 text-[13px] text-[#57534E]">
+                  <p className="mt-1.5 text-[13px] text-ink-muted">
                     {currentStepDef.subtitle}
                   </p>
                 </div>
 
                 {/* Concept prompt quote on Step 1 */}
                 {activeStep === 1 && project.init?.concept ? (
-                  <blockquote className="mb-6 border-l-2 border-[#8C3B2B]/50 bg-[#FAF8F5] px-4 py-3 text-[13px] leading-[22px] text-[#57534E]">
+                  <blockquote className="mb-6 border-l-2 border-accent/60 bg-paper px-4 py-3 text-[13px] leading-[22px] text-ink-muted">
                     {project.init.concept}
                   </blockquote>
                 ) : null}
 
                 {/* Script Sheet Body / Live Streaming */}
                 {isStreaming && streamKind === 'generate' ? (
-                  <div className="min-h-[340px] whitespace-pre-wrap break-words script-body">
+                  <div className="script-body min-h-[340px] whitespace-pre-wrap break-words">
                     {streamingText ? (
                       <>
                         {streamingText}
                         <span className="streaming-cursor" aria-hidden="true" />
                       </>
                     ) : (
-                      <span className="text-[#57534E]">
+                      <span className="text-ink-muted">
                         正在构思第 {currentStepDef.code} 步稿件…
                         <span className="streaming-cursor" aria-hidden="true" />
                       </span>
@@ -1152,14 +1391,23 @@ export function ScreenplayWorkshop({
                   <textarea
                     value={currentContent}
                     onChange={(e) => handleContentChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isStreaming) {
+                        e.preventDefault();
+                        void runPiStream('generate', currentContent.trim() ? 'continue' : 'fresh');
+                      }
+                    }}
                     placeholder={`在这里书写「${currentStepDef.label}」，或点击下方「生成当前步」由 Pi 流式起草…`}
                     rows={16}
-                    className="min-h-[340px] w-full resize-y border-0 bg-transparent p-0 script-body placeholder:text-[#57534E]/50 focus:outline-none"
+                    className="script-body min-h-[340px] w-full resize-y border-0 bg-transparent p-0 placeholder:text-ink-muted/50 focus:outline-none"
                   />
                 )}
 
-                {/* Sheet Footer Actions */}
-                <div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E0D8] pt-5">
+                {/* Sheet Footer Actions — hidden on print */}
+                <div
+                  data-print-hide
+                  className="no-print mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-paper-border pt-5 print:hidden"
+                >
                   <div className="flex flex-wrap items-center gap-2">
                     {isStreaming ? (
                       <EditorialButton
@@ -1228,7 +1476,10 @@ export function ScreenplayWorkshop({
 
               {/* Review / Selfcheck Card */}
               {reviewOutput || (isStreaming && streamKind === 'review') ? (
-                <section className="editorial-card rounded-[6px] p-6">
+                <section
+                  data-print-hide
+                  className="no-print editorial-card rounded-[6px] p-6 print:hidden"
+                >
                   <div className="mb-3 flex items-center justify-between">
                     <SectionLabel>编辑审校意见</SectionLabel>
                     {isStreaming && streamKind === 'review' ? (
@@ -1239,13 +1490,13 @@ export function ScreenplayWorkshop({
                       <button
                         type="button"
                         onClick={() => setReviewOutput('')}
-                        className="text-[12px] text-[#57534E] hover:text-[#1C1917] cursor-pointer"
+                        className="text-[12px] text-ink-muted hover:text-ink cursor-pointer"
                       >
                         收起
                       </button>
                     )}
                   </div>
-                  <div className="whitespace-pre-wrap break-words text-[13px] leading-[22px] text-[#1C1917]">
+                  <div className="whitespace-pre-wrap break-words text-[13px] leading-[22px] text-ink">
                     {isStreaming && streamKind === 'review' ? streamingText : reviewOutput}
                     {isStreaming && streamKind === 'review' ? (
                       <span className="streaming-cursor" aria-hidden="true" />
@@ -1257,23 +1508,35 @@ export function ScreenplayWorkshop({
           )}
         </div>
 
-        {/* Quiet Bottom Instruction Bar */}
+        {/* Quiet Bottom Instruction Bar — hidden on print */}
         {project ? (
-          <div className="shrink-0 border-t border-[#E5E0D8] bg-[#FAF8F5] px-6 py-3">
-            <div className="mx-auto flex max-w-[680px] items-center gap-2 rounded-[6px] border border-[#E5E0D8] bg-[#FFFFFF] px-3 py-1.5 shadow-[0_1px_2px_rgba(28,25,23,0.03)]">
+          <div
+            data-print-hide
+            className="no-print shrink-0 border-t border-paper-border bg-paper px-6 py-3 print:hidden"
+          >
+            <div className="mx-auto flex max-w-[680px] items-center gap-2 rounded-[6px] border border-paper-border bg-surface px-3 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
               <input
                 type="text"
                 value={instruction}
                 disabled={isStreaming}
                 onChange={(e) => setInstruction(e.target.value)}
                 onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !isStreaming) {
+                    e.preventDefault();
+                    if (instruction.trim()) {
+                      handleSendInstruction();
+                    } else {
+                      void runPiStream('generate', currentContent.trim() ? 'continue' : 'fresh');
+                    }
+                    return;
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     handleSendInstruction();
                   }
                 }}
-                placeholder="输入修改指令或继续写作…（例如：让陈叔的对白更克制，增加地铁进站的声响细节）"
-                className="min-w-0 flex-1 bg-transparent py-1 text-[13px] text-[#1C1917] placeholder:text-[#57534E]/70 focus:outline-none disabled:opacity-60"
+                placeholder="输入修改指令或按 ⌘Enter 生成…（例如：让陈叔的对白更克制，增加地铁进站的声响细节）"
+                className="min-w-0 flex-1 bg-transparent py-1 text-[13px] text-ink placeholder:text-ink-muted/70 focus:outline-none disabled:opacity-60"
               />
               {isStreaming ? (
                 <EditorialButton
@@ -1300,30 +1563,31 @@ export function ScreenplayWorkshop({
         ) : null}
       </main>
 
-      {/* Create Project Modal */}
+      {/* Create Project Modal — hidden on print */}
       {showCreateModal ? (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="新建剧本项目"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/30 p-4"
+          data-print-hide
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 print:hidden"
         >
-          <div className="w-full max-w-[480px] rounded-[6px] border border-[#E5E0D8] bg-[#FFFFFF] p-6 shadow-[0_12px_40px_rgba(28,25,23,0.12)]">
-            <div className="flex items-center justify-between border-b border-[#E5E0D8] pb-3">
-              <h2 className="font-display text-[18px] font-semibold text-[#1C1917]">
+          <div className="w-full max-w-[480px] rounded-[6px] border border-paper-border bg-surface p-6 shadow-[0_12px_40px_rgba(0,0,0,0.24)]">
+            <div className="flex items-center justify-between border-b border-paper-border pb-3">
+              <h2 className="font-display text-[18px] font-semibold text-ink">
                 新建剧本项目
               </h2>
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="rounded p-1 text-[#57534E] hover:bg-[#F2EFE9] cursor-pointer"
+                className="rounded p-1 text-ink-muted hover:bg-paper-muted cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <div className="mt-4 space-y-3">
               <div>
-                <label className="mb-1 block text-[12px] font-medium text-[#57534E]">
+                <label className="mb-1 block text-[12px] font-medium text-ink-muted">
                   片名
                 </label>
                 <input
@@ -1331,17 +1595,17 @@ export function ScreenplayWorkshop({
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="例如：末班地铁的失物招领"
-                  className="h-9 w-full rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                  className="h-9 w-full rounded-[4px] border border-paper-border bg-paper px-3 text-[13px] text-ink focus:border-accent"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-[12px] font-medium text-[#57534E]">
+                <label className="mb-1 block text-[12px] font-medium text-ink-muted">
                   时长规格
                 </label>
                 <select
                   value={newDuration}
                   onChange={(e) => setNewDuration(e.target.value)}
-                  className="h-9 w-full rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                  className="h-9 w-full rounded-[4px] border border-paper-border bg-paper px-3 text-[13px] text-ink focus:border-accent"
                 >
                   <option value="3分钟">3 分钟超短片</option>
                   <option value="5分钟">5 分钟短片</option>
@@ -1351,7 +1615,7 @@ export function ScreenplayWorkshop({
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-[12px] font-medium text-[#57534E]">
+                <label className="mb-1 block text-[12px] font-medium text-ink-muted">
                   故事构想
                 </label>
                 <textarea
@@ -1359,7 +1623,7 @@ export function ScreenplayWorkshop({
                   value={newConcept}
                   onChange={(e) => setNewConcept(e.target.value)}
                   placeholder="描述核心人物、冲突与情感基调…"
-                  className="w-full resize-none rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 py-2 text-[13px] leading-[20px] text-[#1C1917] focus:border-[#8C3B2B]"
+                  className="w-full resize-none rounded-[4px] border border-paper-border bg-paper px-3 py-2 text-[13px] leading-[20px] text-ink focus:border-accent"
                 />
               </div>
             </div>
@@ -1383,54 +1647,55 @@ export function ScreenplayWorkshop({
         </div>
       ) : null}
 
-      {/* Version History Modal */}
+      {/* Version History Modal — hidden on print */}
       {showVersions ? (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="历史版本"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/30 p-4"
+          data-print-hide
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 print:hidden"
         >
-          <div className="w-full max-w-[560px] rounded-[6px] border border-[#E5E0D8] bg-[#FFFFFF] p-6 shadow-[0_12px_40px_rgba(28,25,23,0.12)]">
-            <div className="flex items-center justify-between border-b border-[#E5E0D8] pb-3">
-              <h2 className="font-display text-[18px] font-semibold text-[#1C1917]">
+          <div className="w-full max-w-[560px] rounded-[6px] border border-paper-border bg-surface p-6 shadow-[0_12px_40px_rgba(0,0,0,0.24)]">
+            <div className="flex items-center justify-between border-b border-paper-border pb-3">
+              <h2 className="font-display text-[18px] font-semibold text-ink">
                 版本历史 · {currentStepDef.code} {currentStepDef.label}
               </h2>
               <button
                 type="button"
                 onClick={() => setShowVersions(false)}
-                className="rounded p-1 text-[#57534E] hover:bg-[#F2EFE9] cursor-pointer"
+                className="rounded p-1 text-ink-muted hover:bg-paper-muted cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
             <div className="mt-4 max-h-[360px] space-y-2 overflow-y-auto">
               {loadingVersions ? (
-                <div className="py-8 text-center text-[13px] text-[#57534E]">加载版本记录中…</div>
+                <div className="py-8 text-center text-[13px] text-ink-muted">
+                  加载版本记录中…
+                </div>
               ) : versions.length === 0 ? (
-                <div className="py-8 text-center text-[13px] text-[#57534E]">
+                <div className="py-8 text-center text-[13px] text-ink-muted">
                   当前步骤暂无可回滚的历史版本。
                 </div>
               ) : (
                 versions.map((ver) => (
                   <div
                     key={ver.id}
-                    className="flex items-start justify-between gap-3 rounded-[6px] border border-[#E5E0D8] bg-[#FAF8F5] p-3"
+                    className="flex items-start justify-between gap-3 rounded-[6px] border border-paper-border bg-paper p-3"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono-tabular text-[12px] font-medium text-[#1C1917]">
+                        <span className="font-mono-tabular text-[12px] font-medium text-ink">
                           v{ver.versionNumber}
                         </span>
-                        {ver.isActive ? (
-                          <StatusPill tone="ok">当前</StatusPill>
-                        ) : null}
-                        <span className="font-mono-tabular text-[11px] text-[#57534E]">
+                        {ver.isActive ? <StatusPill tone="ok">当前</StatusPill> : null}
+                        <span className="font-mono-tabular text-[11px] text-ink-muted">
                           {ver.createdAt.replace('T', ' ').slice(0, 16)}
                         </span>
                       </div>
                       {ver.output ? (
-                        <p className="mt-1 line-clamp-2 text-[12px] text-[#57534E]">
+                        <p className="mt-1 line-clamp-2 text-[12px] text-ink-muted">
                           {ver.output.slice(0, 120)}
                         </p>
                       ) : null}

@@ -2,11 +2,18 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import type {
+  AgentEvent,
+  AgentRunPayload,
   AppSettings,
   AssetRecord,
   DatabaseMeta,
+  ExportFileResult,
   FileSelectImageResult,
   FileSelectTextResult,
+  ImportedArchiveResult,
+  MediaConfig,
+  MediaConfigPatch,
+  MediaGenerationRecord,
   MediaReviewResult,
   MediaTaskSummary,
   PiAuthStatus,
@@ -31,6 +38,7 @@ import type {
   SeedanceAnalysis,
   SeedanceUnit,
   ThinkingLevel,
+  VideoJobStatus,
 } from '../types/cineforge';
 
 declare global {
@@ -167,6 +175,120 @@ export function piSaveContext(
 
 export function piImportLegacySettings(): Promise<PiLegacyImportResult> {
   return invoke<PiLegacyImportResult>('pi_import_legacy_settings');
+}
+
+// ── Media Generation Commands (v3.1.0) ──
+
+export function piMediaGetConfig(): Promise<MediaConfig> {
+  return invoke<MediaConfig>('pi_media_get_config');
+}
+
+export function piMediaSaveConfig(
+  payload: MediaConfigPatch
+): Promise<{ ok: boolean; config: MediaConfig }> {
+  return invoke<{ ok: boolean; config: MediaConfig }>('pi_media_save_config', { payload });
+}
+
+export function piGenerateImage(payload: {
+  prompt: string;
+  size?: string;
+  aspectRatio?: string;
+  style?: string;
+  model?: string;
+  provider?: string;
+  taskId?: string;
+  unitIndex?: number;
+}): Promise<MediaGenerationRecord> {
+  return invoke<MediaGenerationRecord>('pi_generate_image', { payload });
+}
+
+export function piGenerateVideo(payload: {
+  prompt: string;
+  durationSec?: number;
+  aspectRatio?: string;
+  imageBase64?: string;
+  model?: string;
+  provider?: string;
+  taskId?: string;
+  unitIndex?: number;
+}): Promise<VideoJobStatus> {
+  return invoke<VideoJobStatus>('pi_generate_video', { payload });
+}
+
+export function piVideoStatus(jobId: string): Promise<VideoJobStatus> {
+  return invoke<VideoJobStatus>('pi_video_status', { jobId });
+}
+
+export function listMediaGenerations(
+  kind?: string,
+  taskId?: string
+): Promise<MediaGenerationRecord[]> {
+  return invoke<MediaGenerationRecord[]>('list_media_generations', {
+    kind: kind ?? null,
+    taskId: taskId ?? null,
+  });
+}
+
+export function deleteMediaGeneration(
+  id: string
+): Promise<{ success?: boolean; ok?: boolean; id?: string }> {
+  return invoke('delete_media_generation', { id });
+}
+
+// ── Pi Agentic Director Pipeline Commands (v3.1.0) ──
+
+export function piAgentRun(payload: AgentRunPayload): Promise<AgentEvent> {
+  return invoke<AgentEvent>('pi_agent_run', { payload });
+}
+
+export function piAgentApprove(
+  runId: string,
+  approved: boolean,
+  feedback?: string
+): Promise<{ ok: boolean }> {
+  return invoke<{ ok: boolean }>('pi_agent_approve', {
+    runId,
+    approved,
+    feedback: feedback ?? null,
+  });
+}
+
+export function piAgentAbort(
+  runId: string
+): Promise<{ ok: boolean; aborted: boolean }> {
+  return invoke<{ ok: boolean; aborted: boolean }>('pi_agent_abort', { runId });
+}
+
+// ── Export & Archive Commands (v3.1.0) ──
+
+export function saveExportFile(
+  defaultName: string,
+  filterName: string,
+  extensions: string[],
+  content: string
+): Promise<ExportFileResult> {
+  return invoke<ExportFileResult>('save_export_file', {
+    defaultName,
+    filterName,
+    extensions,
+    content,
+  });
+}
+
+export function exportProjectArchive(
+  projectId?: string,
+  taskId?: string
+): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>('export_project_archive', {
+    projectId: projectId ?? null,
+    taskId: taskId ?? null,
+  });
+}
+
+export function importProjectArchive(
+  archiveJson: string
+): Promise<ImportedArchiveResult> {
+  return invoke<ImportedArchiveResult>('import_project_archive', { archiveJson });
 }
 
 // ── Projects & Tasks ──

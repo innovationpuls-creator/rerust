@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  ArrowRight,
   Check,
   ClipboardCheck,
   Copy,
@@ -10,7 +12,9 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Video,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   EditorialButton,
@@ -21,18 +25,27 @@ import {
 import { streamPiGeneration, type StreamPiHandle } from '../lib/pi';
 import {
   deleteImageTask,
+  deleteMediaGeneration,
   deleteVideoTask,
   getRecentImageTasks,
   getRecentVideoTasks,
+  listMediaGenerations,
+  piGenerateImage,
+  piGenerateVideo,
+  piMediaGetConfig,
+  piVideoStatus,
   saveImagePromptDraft,
   saveVideoPromptDraft,
   selectImageFile,
 } from '../lib/tauri';
 import type {
+  MediaConfig,
+  MediaGenerationRecord,
   MediaReviewResult,
   MediaTaskSummary,
   PiMessage,
   ThinkingLevel,
+  VideoJobStatus,
   WorkflowTab,
 } from '../types/cineforge';
 
@@ -40,6 +53,7 @@ type PromptMode = 'image' | 'video';
 
 export interface MediaPromptsViewProps {
   activeProjectId: string | null;
+  activeTaskId?: string | null;
   onNavigateTab: (tab: WorkflowTab) => void;
   activeProvider: string | null;
   activeModel: string | null;
@@ -55,6 +69,12 @@ export interface MediaPromptsViewProps {
   }) => void;
   onRefreshUsage: () => Promise<void>;
   onToast: (message: string, tone?: 'ok' | 'warn' | 'error' | 'info') => void;
+}
+
+interface ParsedPromptSection {
+  id: string;
+  title: string;
+  prompt: string;
 }
 
 function extractJson(text: string): Record<string, unknown> | null {
@@ -79,8 +99,47 @@ function extractJson(text: string): Record<string, unknown> | null {
   }
 }
 
+function parsePromptSections(raw: string): ParsedPromptSection[] {
+  const text = raw.trim();
+  if (!text) return [];
+  const blocks = text
+    .split(/\n(?=(?:#{1,3}\s+|(?:\*\*)?(?:镜头|分镜|Prompt|提示词|画面|组)\s*[\d一二三四五六七八九十]+|\d+[.、]\s+))/i)
+    .map((b) => b.trim())
+    .filter((b) => b.length > 20);
+
+  if (blocks.length <= 1) {
+    return [{ id: 'section-0', title: '完整提示词', prompt: text }];
+  }
+
+  return blocks.slice(0, 8).map((block, idx) => {
+    const firstLine = block.split('\n')[0].replace(/^[#*\s]+/, '').replace(/[*]+$/, '').trim();
+    const title = firstLine.slice(0, 36) || `提示词组 ${idx + 1}`;
+    return {
+      id: `section-${idx}`,
+      title,
+      prompt: block,
+    };
+  });
+}
+
+function videoStatusLabel(status?: string | null): string {
+  switch (status) {
+    case 'queued':
+      return '排队中';
+    case 'running':
+      return '渲染中';
+    case 'completed':
+      return '已完成';
+    case 'failed':
+      return '失败';
+    default:
+      return status || '未知';
+  }
+}
+
 export function MediaPromptsView({
   activeProjectId,
+  activeTaskId,
   onNavigateTab,
   activeProvider,
   activeModel,
@@ -110,7 +169,16 @@ export function MediaPromptsView({
   const [copied, setCopied] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
 
+  // Real media generation state
+  const [mediaConfig, setMediaConfig] = useState<MediaConfig | null>(null);
+  const [generations, setGenerations] = useState<MediaGenerationRecord[]>([]);
+  const [genLoadingKey, setGenLoadingKey] = useState<string | null>(null);
+  const [videoJobs, setVideoJobs] = useState<Record<string, VideoJobStatus>>({});
+  const [sectionResults, setSectionResults] = useState<Record<string, MediaGenerationRecord>>({});
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; caption: string } | null>(null);
+
   const handleRef = useRef<StreamPiHandle | null>(null);
+  const pollTimersRef = useRef<Record<string, number>>({});
 
   const loadHistory = useCallback(async () => {
     const [imgs, vids] = await Promise.all([
@@ -121,15 +189,161 @@ export function MediaPromptsView({
     setVideoHistory(vids);
   }, []);
 
-  useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
+  const loadMediaData = useCallback(async () => {
+    const [cfg, gens] = await Promise.all([
+      piMediaGetConfig().catch(() => null),
+      listMediaGenerations(undefined, activeTaskId ?? undefined).catch(() => []),
+    ]);
+    setMediaConfig(cfg);
+    setGenerations(gens);
+  }, [activeTaskId]);
 
   useEffect(() => {
+    void loadHistory();
+    void loadMediaData();
+  }, [loadHistory, loadMediaData]);
+
+  // Listen to global Esc to close lightbox
+  useEffect(() => {
+    const onEsc = () => setLightboxImage(null);
+    window.addEventListener('cineforge:escape', onEsc);
+    return () => window.removeEventListener('cineforge:escape', onEsc);
+  }, []);
+
+  // Cleanup streams and video polling timers on unmount
+  useEffect(() => {
+    const timers = pollTimersRef.current;
     return () => {
       void handleRef.current?.abort();
+      Object.values(timers).forEach((t) => window.clearInterval(t));
     };
   }, []);
+
+  const startPollingVideoJob = useCallback(
+    (jobId: string, sectionId?: string) => {
+      if (pollTimersRef.current[jobId]) {
+        window.clearInterval(pollTimersRef.current[jobId]);
+      }
+
+      const pollOnce = async () => {
+        try {
+          const status = await piVideoStatus(jobId);
+          setVideoJobs((prev) => ({ ...prev, [sectionId ?? jobId]: status }));
+          if (status.status === 'completed' || status.status === 'failed') {
+            window.clearInterval(pollTimersRef.current[jobId]);
+            delete pollTimersRef.current[jobId];
+            await loadMediaData();
+            if (status.status === 'completed') {
+              onToast('视频片段生成完成', 'ok');
+            } else {
+              onToast(
+                `视频生成失败：${status.errorMessage || status.error || '未知错误'}`,
+                'error'
+              );
+            }
+          }
+        } catch (err) {
+          window.clearInterval(pollTimersRef.current[jobId]);
+          delete pollTimersRef.current[jobId];
+          onToast(`查询视频状态失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+        }
+      };
+
+      pollTimersRef.current[jobId] = window.setInterval(() => {
+        void pollOnce();
+      }, 3000);
+    },
+    [loadMediaData, onToast]
+  );
+
+  // Resume polling any queued/running video jobs from persisted history
+  useEffect(() => {
+    for (const rec of generations) {
+      if (
+        rec.kind === 'video' &&
+        rec.jobId &&
+        (rec.status === 'queued' || rec.status === 'running') &&
+        !pollTimersRef.current[rec.jobId]
+      ) {
+        startPollingVideoJob(rec.jobId);
+      }
+    }
+  }, [generations, startPollingVideoJob]);
+
+  const parsedSections = useMemo(() => parsePromptSections(outputText), [outputText]);
+
+  const handleGenerateImage = async (sectionKey: string, promptText: string) => {
+    const cleanPrompt = promptText.trim();
+    if (!cleanPrompt) {
+      onToast('请先生成或输入提示词内容', 'warn');
+      return;
+    }
+    setGenLoadingKey(`img:${sectionKey}`);
+    try {
+      const rec = await piGenerateImage({
+        prompt: cleanPrompt,
+        style: stylePreset,
+        model: mediaConfig?.imageModel || undefined,
+        provider: mediaConfig?.imageProvider || undefined,
+        taskId: activeTaskId ?? undefined,
+      });
+      setSectionResults((prev) => ({ ...prev, [sectionKey]: rec }));
+      await loadMediaData();
+      onToast('分镜图已生成并保存至本地', 'ok');
+    } catch (err) {
+      onToast(`生图失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setGenLoadingKey(null);
+    }
+  };
+
+  const handleGenerateVideo = async (sectionKey: string, promptText: string) => {
+    const cleanPrompt = promptText.trim();
+    if (!cleanPrompt) {
+      onToast('请先生成或输入动态提示词', 'warn');
+      return;
+    }
+    setGenLoadingKey(`vid:${sectionKey}`);
+    try {
+      const job = await piGenerateVideo({
+        prompt: cleanPrompt,
+        durationSec: 5,
+        imageBase64: refImage?.base64 || undefined,
+        model: mediaConfig?.videoModel || undefined,
+        provider: mediaConfig?.videoProvider || undefined,
+        taskId: activeTaskId ?? undefined,
+      });
+      setVideoJobs((prev) => ({ ...prev, [sectionKey]: job }));
+      await loadMediaData();
+      if (job.jobId && (job.status === 'queued' || job.status === 'running')) {
+        startPollingVideoJob(job.jobId, sectionKey);
+        onToast('视频任务已提交，每 3 秒自动刷新进度', 'info');
+      } else if (job.status === 'completed') {
+        onToast('视频片段已生成', 'ok');
+      }
+    } catch (err) {
+      onToast(`生视频失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setGenLoadingKey(null);
+    }
+  };
+
+  const handleDeleteGeneration = async (id: string) => {
+    try {
+      await deleteMediaGeneration(id);
+      setSectionResults((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(next)) {
+          if (v.id === id) delete next[k];
+        }
+        return next;
+      });
+      await loadMediaData();
+      onToast('已删除生成记录', 'info');
+    } catch (err) {
+      onToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  };
 
   const handlePickImage = async () => {
     try {
@@ -214,7 +428,7 @@ export function MediaPromptsView({
 
     const systemPrompt =
       mode === 'image'
-        ? '你是资深影视概念美术与图像提示词总监。请生成可直接用于 Midjourney / Flux / SD 的结构化分镜图像提示词，包含中文画面说明、英文核心 Prompt、Negative Prompt、景别构图、光线色温与画幅比例。'
+        ? '你是资深影视概念美术与图像提示词总监。请生成可直接用于 Midjourney / Flux / GPT Image 的结构化分镜图像提示词，包含中文画面说明、英文核心 Prompt、Negative Prompt、景别构图、光线色温与画幅比例。'
         : '你是电影摄影指导与视频动态提示词总监。请生成可直接用于 Runway / Sora / Seedance 的动态分镜提示词，明确起始帧、主体运动轨迹、摄影机运动、速度节奏、光线变化与环境声设计。';
 
     const promptBody = isContinue
@@ -224,8 +438,8 @@ export function MediaPromptsView({
           focusGoal ? `重点要求：${focusGoal}` : '',
           `【剧本 / 镜头描述】\n${sourceText}`,
           mode === 'image'
-            ? '请输出 3–5 组高质量静态分镜图像提示词（每组含编号、中文意图、英文 Prompt、光影与比例）。'
-            : '请输出 3–5 组连贯的动态视频提示词（每组含编号、时长、运镜指令、主体动作、英文 Prompt 与声音提示）。',
+            ? '请输出 3–5 组高质量静态分镜图像提示词（每组以「### 镜头 N：标题」开头，含中文意图、英文 Prompt、光影与比例）。'
+            : '请输出 3–5 组连贯的动态视频提示词（每组以「### 镜头 N：标题」开头，含时长、运镜指令、主体动作、英文 Prompt 与声音提示）。',
         ]
           .filter(Boolean)
           .join('\n\n');
@@ -381,30 +595,34 @@ export function MediaPromptsView({
   };
 
   const history = mode === 'image' ? imageHistory : videoHistory;
+  const mediaConfigured =
+    mode === 'image'
+      ? Boolean(mediaConfig?.hasImageKey || mediaConfig?.imageEndpoint)
+      : Boolean(mediaConfig?.hasVideoKey || mediaConfig?.videoEndpoint);
 
   return (
-    <main className="flex-1 overflow-y-auto bg-[#FAF8F5] px-6 py-8 lg:px-10">
-      <div className="mx-auto max-w-[960px] space-y-6">
+    <main className="flex-1 overflow-y-auto bg-paper px-6 py-8 lg:px-10">
+      <div className="mx-auto max-w-[1040px] space-y-6">
         {/* Header */}
-        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E5E0D8] pb-5">
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-paper-border pb-5">
           <div>
-            <span className="text-[12px] font-medium tracking-[0.06em] text-[#8C3B2B]">
-              MEDIA PROMPTS
+            <span className="text-[12px] font-medium tracking-[0.06em] text-accent">
+              MEDIA PROMPTS &amp; STUDIO
             </span>
-            <h1 className="script-heading mt-1">图/视提示词工坊</h1>
-            <p className="mt-1 text-[13px] text-[#57534E]">
-              在图像静态构图与视频动态运镜之间切换，结合参考图与 Pi AI 评审精雕细琢提示词。
+            <h1 className="script-heading mt-1">图/视提示词与生成工坊</h1>
+            <p className="mt-1 text-[13px] text-ink-muted">
+              生成结构化提示词并支持直接出图、出片，所有生成产物自动保存在本地画廊。
             </p>
           </div>
 
-          <div className="inline-flex rounded-[6px] border border-[#E5E0D8] bg-[#F2EFE9] p-1">
+          <div className="inline-flex rounded-[6px] border border-paper-border bg-paper-muted p-1">
             <button
               type="button"
               onClick={() => setMode('image')}
               className={`inline-flex h-8 items-center gap-1.5 rounded-[4px] px-3 text-[13px] cursor-pointer ${
                 mode === 'image'
-                  ? 'border border-[#E5E0D8] bg-[#FFFFFF] font-medium text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.05)]'
-                  : 'border border-transparent text-[#57534E] hover:text-[#1C1917]'
+                  ? 'border border-paper-border bg-surface font-medium text-ink shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                  : 'border border-transparent text-ink-muted hover:text-ink'
               }`}
             >
               <ImageIcon className="h-3.5 w-3.5" />
@@ -415,8 +633,8 @@ export function MediaPromptsView({
               onClick={() => setMode('video')}
               className={`inline-flex h-8 items-center gap-1.5 rounded-[4px] px-3 text-[13px] cursor-pointer ${
                 mode === 'video'
-                  ? 'border border-[#E5E0D8] bg-[#FFFFFF] font-medium text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.05)]'
-                  : 'border border-transparent text-[#57534E] hover:text-[#1C1917]'
+                  ? 'border border-paper-border bg-surface font-medium text-ink shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                  : 'border border-transparent text-ink-muted hover:text-ink'
               }`}
             >
               <Film className="h-3.5 w-3.5" />
@@ -425,12 +643,32 @@ export function MediaPromptsView({
           </div>
         </header>
 
+        {/* Inline notice if image/video API is unconfigured */}
+        {mediaConfig && !mediaConfigured ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-warn/40 bg-warn-soft/40 px-4 py-2.5 text-[12px] text-ink">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn" />
+              <span>
+                尚未配置{mode === 'image' ? '生图' : '生视频'} API 服务，提示词编写仍可正常使用；如需真实出图 / 出片，请先完成配置。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('models')}
+              className="inline-flex shrink-0 items-center gap-1 font-medium text-accent hover:underline cursor-pointer"
+            >
+              前往生图 / 生视频配置
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        ) : null}
+
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Input Column */}
           <div className="space-y-4 lg:col-span-5">
             <EditorialCard padding="md" className="space-y-4">
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-[#57534E]">
+                <label className="mb-1.5 block text-[12px] font-medium text-ink-muted">
                   {mode === 'image' ? '剧本段落或分镜意图' : '分镜节拍与动作描述'}
                 </label>
                 <textarea
@@ -442,24 +680,24 @@ export function MediaPromptsView({
                       ? '粘贴要转化为静态画面的剧本段落、场景与情绪要点…'
                       : '粘贴需要转化为动态视频的镜头节拍、人物动作与转场意图…'
                   }
-                  className="w-full resize-y rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 py-2.5 text-[13px] leading-[21px] text-[#1C1917] focus:border-[#8C3B2B]"
+                  className="w-full resize-y rounded-[4px] border border-paper-border bg-paper px-3 py-2.5 text-[13px] leading-[21px] text-ink focus:border-accent"
                 />
               </div>
 
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-[#57534E]">
+                <label className="mb-1.5 block text-[12px] font-medium text-ink-muted">
                   视觉风格 / 影调参考
                 </label>
                 <input
                   type="text"
                   value={stylePreset}
                   onChange={(e) => setStylePreset(e.target.value)}
-                  className="h-9 w-full rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                  className="h-9 w-full rounded-[4px] border border-paper-border bg-paper px-3 text-[13px] text-ink focus:border-accent"
                 />
               </div>
 
               <div>
-                <label className="mb-1.5 block text-[12px] font-medium text-[#57534E]">
+                <label className="mb-1.5 block text-[12px] font-medium text-ink-muted">
                   {mode === 'image' ? '出图目标（可选）' : '运镜重点（可选）'}
                 </label>
                 <input
@@ -471,44 +709,44 @@ export function MediaPromptsView({
                       ? '例如：16:9 电影关键帧，保留人物面部质感'
                       : '例如：缓慢推进 + 手持呼吸感，避免大幅度摇镜'
                   }
-                  className="h-9 w-full rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                  className="h-9 w-full rounded-[4px] border border-paper-border bg-paper px-3 text-[13px] text-ink focus:border-accent"
                 />
               </div>
 
               {/* Reference Image Attachment */}
-              <div className="space-y-2 border-t border-[#E5E0D8] pt-3">
+              <div className="space-y-2 border-t border-paper-border pt-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[12px] font-medium text-[#57534E]">参考图像</span>
+                  <span className="text-[12px] font-medium text-ink-muted">参考图像</span>
                   <button
                     type="button"
                     onClick={() => void handlePickImage()}
-                    className="inline-flex items-center gap-1 text-[12px] text-[#8C3B2B] hover:underline cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline cursor-pointer"
                   >
                     <Paperclip className="h-3 w-3" />
                     选择图片
                   </button>
                 </div>
                 {refImage ? (
-                  <div className="flex items-center gap-3 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] p-2">
+                  <div className="flex items-center gap-3 rounded-[4px] border border-paper-border bg-paper p-2">
                     <img
                       src={`data:${refImage.mimeType};base64,${refImage.base64}`}
                       alt="参考图像"
-                      className="h-12 w-12 rounded-[3px] object-cover border border-[#E5E0D8]"
+                      className="h-12 w-12 rounded-[3px] border border-paper-border object-cover"
                     />
-                    <span className="min-w-0 flex-1 truncate text-[12px] text-[#57534E]">
+                    <span className="min-w-0 flex-1 truncate text-[12px] text-ink-muted">
                       {refImage.filePath.split(/[\\/]/).pop()}
                     </span>
                     <button
                       type="button"
                       onClick={() => setRefImage(null)}
-                      className="rounded p-1 text-[#57534E] hover:bg-[#F2EFE9] cursor-pointer"
+                      className="rounded p-1 text-ink-muted hover:bg-paper-muted cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 ) : (
-                  <p className="text-[12px] text-[#57534E]/80">
-                    可选附加风格参考帧，多模态模型将参考其影调与构图。
+                  <p className="text-[12px] text-ink-muted/80">
+                    可选附加风格参考帧，多模态模型将参考其影调与构图（生视频时亦可作首帧参考）。
                   </p>
                 )}
               </div>
@@ -549,9 +787,9 @@ export function MediaPromptsView({
             <EditorialCard padding="sm" className="space-y-2.5">
               <SectionLabel>最近{mode === 'image' ? '图像' : '视频'}草稿</SectionLabel>
               {history.length === 0 ? (
-                <p className="text-[12px] text-[#57534E]">暂无历史记录。</p>
+                <p className="text-[12px] text-ink-muted">暂无历史记录。</p>
               ) : (
-                <div className="divide-y divide-[#E5E0D8]">
+                <div className="divide-y divide-paper-border">
                   {history.slice(0, 6).map((item) => (
                     <div
                       key={item.taskId}
@@ -578,20 +816,20 @@ export function MediaPromptsView({
                         }}
                         className="min-w-0 flex-1 text-left cursor-pointer"
                       >
-                        <div className="truncate text-[12px] font-medium text-[#1C1917]">
+                        <div className="truncate text-[12px] font-medium text-ink">
                           {(mode === 'image' ? item.sourceScript : item.scriptBeats)?.slice(
                             0,
                             28
                           ) || item.projectName || '未命名草稿'}
                         </div>
-                        <div className="font-mono-tabular text-[11px] text-[#57534E]">
+                        <div className="font-mono-tabular text-[11px] text-ink-muted">
                           {(item.updatedAt || '').replace('T', ' ').slice(0, 16)}
                         </div>
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleDeleteHistory(item.taskId)}
-                        className="rounded p-1 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
+                        className="rounded p-1 text-ink-muted hover:text-danger cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -602,14 +840,14 @@ export function MediaPromptsView({
             </EditorialCard>
           </div>
 
-          {/* Output & Review Column */}
+          {/* Output, Sections & Review Column */}
           <div className="space-y-4 lg:col-span-7">
             <EditorialCard padding="md" className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E0D8] pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-paper-border pb-3">
                 <SectionLabel>
                   {mode === 'image' ? '图像提示词结果' : '视频提示词结果'}
                 </SectionLabel>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {outputText.trim() && !isStreaming ? (
                     <>
                       <EditorialButton
@@ -633,7 +871,7 @@ export function MediaPromptsView({
                         size="sm"
                         icon={
                           copied ? (
-                            <Check className="h-3.5 w-3.5 text-[#15803D]" />
+                            <Check className="h-3.5 w-3.5 text-ok" />
                           ) : (
                             <Copy className="h-3.5 w-3.5" />
                           )
@@ -648,20 +886,142 @@ export function MediaPromptsView({
               </div>
 
               {isStreaming ? (
-                <div className="min-h-[320px] whitespace-pre-wrap break-words font-mono text-[12px] leading-[21px] text-[#1C1917]">
+                <div className="min-h-[260px] whitespace-pre-wrap break-words font-mono text-[12px] leading-[21px] text-ink">
                   {streamingText || '正在编排提示词…'}
                   <span className="streaming-cursor" aria-hidden="true" />
                 </div>
               ) : (
                 <textarea
-                  rows={14}
+                  rows={12}
                   value={outputText}
                   onChange={(e) => setOutputText(e.target.value)}
-                  placeholder="生成后的结构化提示词将呈现在这里，支持直接编辑、续写与 AI 评审…"
-                  className="min-h-[320px] w-full resize-y border-0 bg-transparent p-0 font-mono text-[12px] leading-[21px] text-[#1C1917] placeholder:text-[#57534E]/60 focus:outline-none"
+                  placeholder="生成后的结构化提示词将呈现在这里，支持直接编辑、续写、评审与一键出图/出片…"
+                  className="min-h-[260px] w-full resize-y border-0 bg-transparent p-0 font-mono text-[12px] leading-[21px] text-ink placeholder:text-ink-muted/60 focus:outline-none"
                 />
               )}
             </EditorialCard>
+
+            {/* Per-section Real Generation Actions */}
+            {parsedSections.length > 0 && !isStreaming ? (
+              <section className="space-y-3">
+                <SectionLabel>分段出图 / 出片工作台</SectionLabel>
+                <div className="space-y-3">
+                  {parsedSections.map((sec) => {
+                    const imgResult = sectionResults[sec.id];
+                    const vidJob = videoJobs[sec.id];
+                    const isGenImg = genLoadingKey === `img:${sec.id}`;
+                    const isGenVid = genLoadingKey === `vid:${sec.id}`;
+
+                    return (
+                      <EditorialCard key={sec.id} padding="sm" className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h4 className="truncate font-display text-[14px] font-semibold text-ink">
+                            {sec.title}
+                          </h4>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <EditorialButton
+                              variant="secondary"
+                              size="sm"
+                              loading={isGenImg}
+                              disabled={Boolean(genLoadingKey && !isGenImg)}
+                              icon={<ImageIcon className="h-3.5 w-3.5" />}
+                              onClick={() => void handleGenerateImage(sec.id, sec.prompt)}
+                            >
+                              生成分镜图
+                            </EditorialButton>
+                            <EditorialButton
+                              variant="primary"
+                              size="sm"
+                              loading={isGenVid}
+                              disabled={Boolean(genLoadingKey && !isGenVid)}
+                              icon={<Video className="h-3.5 w-3.5" />}
+                              onClick={() => void handleGenerateVideo(sec.id, sec.prompt)}
+                            >
+                              生成视频片段
+                            </EditorialButton>
+                          </div>
+                        </div>
+
+                        {imgResult?.dataUrl ? (
+                          <div className="relative inline-block overflow-hidden rounded-[6px] border border-paper-border bg-paper">
+                            <img
+                              src={imgResult.dataUrl}
+                              alt={sec.title}
+                              onClick={() =>
+                                setLightboxImage({
+                                  src: imgResult.dataUrl!,
+                                  caption: sec.title,
+                                })
+                              }
+                              className="max-h-[260px] w-auto cursor-zoom-in object-contain"
+                            />
+                            <div className="absolute top-2 right-2 flex items-center gap-1">
+                              <button
+                                type="button"
+                                title="放大预览"
+                                onClick={() =>
+                                  setLightboxImage({
+                                    src: imgResult.dataUrl!,
+                                    caption: sec.title,
+                                  })
+                                }
+                                className="rounded bg-black/60 p-1.5 text-white hover:bg-black/80 cursor-pointer"
+                              >
+                                <ZoomIn className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="删除生成图"
+                                onClick={() => void handleDeleteGeneration(imgResult.id)}
+                                className="rounded bg-black/60 p-1.5 text-white hover:bg-danger cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {vidJob ? (
+                          <div className="space-y-2 rounded-[4px] border border-paper-border bg-paper p-3">
+                            <div className="flex items-center justify-between gap-2 text-[12px]">
+                              <span className="font-mono-tabular text-ink-muted">
+                                任务 ID：{vidJob.jobId}
+                              </span>
+                              <StatusPill
+                                tone={
+                                  vidJob.status === 'completed'
+                                    ? 'ok'
+                                    : vidJob.status === 'failed'
+                                      ? 'danger'
+                                      : 'accent'
+                                }
+                                dot
+                              >
+                                {videoStatusLabel(vidJob.status)}
+                              </StatusPill>
+                            </div>
+                            {vidJob.status === 'completed' &&
+                            (vidJob.dataUrl || vidJob.videoUrl) ? (
+                              <video
+                                controls
+                                src={vidJob.dataUrl || vidJob.videoUrl || undefined}
+                                className="max-h-[280px] w-full rounded-[4px] border border-paper-border bg-black"
+                              />
+                            ) : null}
+                            {vidJob.status === 'failed' &&
+                            (vidJob.errorMessage || vidJob.error) ? (
+                              <p className="text-[12px] text-danger">
+                                {vidJob.errorMessage || vidJob.error}
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </EditorialCard>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
 
             {/* Structured AI Review Card */}
             {reviewResult ? (
@@ -684,7 +1044,7 @@ export function MediaPromptsView({
                 </div>
 
                 {reviewResult.summary ? (
-                  <p className="text-[13px] leading-[21px] text-[#1C1917]">
+                  <p className="text-[13px] leading-[21px] text-ink">
                     {reviewResult.summary}
                   </p>
                 ) : null}
@@ -694,16 +1054,16 @@ export function MediaPromptsView({
                     {reviewResult.dimensions.map((d) => (
                       <div
                         key={d.name}
-                        className="rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-3 py-2"
+                        className="rounded-[4px] border border-paper-border bg-paper px-3 py-2"
                       >
                         <div className="flex items-center justify-between text-[12px]">
-                          <span className="text-[#57534E]">{d.name}</span>
-                          <span className="font-mono-tabular font-medium text-[#1C1917]">
+                          <span className="text-ink-muted">{d.name}</span>
+                          <span className="font-mono-tabular font-medium text-ink">
                             {d.score}
                           </span>
                         </div>
                         {d.comment ? (
-                          <p className="mt-1 text-[11px] text-[#57534E]">{d.comment}</p>
+                          <p className="mt-1 text-[11px] text-ink-muted">{d.comment}</p>
                         ) : null}
                       </div>
                     ))}
@@ -711,16 +1071,16 @@ export function MediaPromptsView({
                 ) : null}
 
                 {reviewResult.issues?.length ? (
-                  <div className="space-y-1.5 border-t border-[#E5E0D8] pt-3">
-                    <div className="text-[12px] font-medium text-[#57534E]">问题清单</div>
-                    <ul className="space-y-1 text-[12px] text-[#57534E]">
+                  <div className="space-y-1.5 border-t border-paper-border pt-3">
+                    <div className="text-[12px] font-medium text-ink-muted">问题清单</div>
+                    <ul className="space-y-1 text-[12px] text-ink-muted">
                       {reviewResult.issues.map((issue, idx) => {
                         const msg = typeof issue === 'string' ? issue : issue.message;
                         const sug = typeof issue === 'string' ? '' : issue.suggestion;
                         return (
                           <li key={idx}>
                             • {msg}
-                            {sug ? <span className="text-[#8C3B2B]">（{sug}）</span> : null}
+                            {sug ? <span className="text-accent">（{sug}）</span> : null}
                           </li>
                         );
                       })}
@@ -729,9 +1089,9 @@ export function MediaPromptsView({
                 ) : null}
 
                 {reviewResult.suggestions?.length ? (
-                  <div className="space-y-1.5 border-t border-[#E5E0D8] pt-3">
-                    <div className="text-[12px] font-medium text-[#57534E]">优化建议</div>
-                    <ul className="space-y-1 text-[12px] text-[#1C1917]">
+                  <div className="space-y-1.5 border-t border-paper-border pt-3">
+                    <div className="text-[12px] font-medium text-ink-muted">优化建议</div>
+                    <ul className="space-y-1 text-[12px] text-ink">
                       {reviewResult.suggestions.map((s, idx) => (
                         <li key={idx}>· {s}</li>
                       ))}
@@ -742,7 +1102,132 @@ export function MediaPromptsView({
             ) : null}
           </div>
         </div>
+
+        {/* Saved Media Generations Gallery */}
+        <section className="space-y-3 border-t border-paper-border pt-6">
+          <div className="flex items-center justify-between">
+            <SectionLabel>本地媒体生成画廊</SectionLabel>
+            <span className="font-mono-tabular text-[12px] text-ink-muted">
+              共 {generations.length} 条记录
+            </span>
+          </div>
+
+          {generations.length === 0 ? (
+            <EditorialCard padding="md" className="text-center">
+              <p className="text-[13px] text-ink-muted">
+                尚未生成图像或视频片段。在上方提示词分段卡片点击「生成分镜图」或「生成视频片段」后，产物将归档至此。
+              </p>
+            </EditorialCard>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              {generations.map((item) => (
+                <EditorialCard key={item.id} padding="none" className="overflow-hidden">
+                  <div className="relative aspect-video bg-paper-muted flex items-center justify-center">
+                    {item.kind === 'image' && item.dataUrl ? (
+                      <img
+                        src={item.dataUrl}
+                        alt={item.prompt.slice(0, 40)}
+                        onClick={() =>
+                          setLightboxImage({
+                            src: item.dataUrl!,
+                            caption: item.prompt.slice(0, 80),
+                          })
+                        }
+                        className="h-full w-full cursor-zoom-in object-cover"
+                      />
+                    ) : item.kind === 'video' &&
+                      item.status === 'completed' &&
+                      (item.dataUrl || item.videoUrl) ? (
+                      <video
+                        controls
+                        src={item.dataUrl || item.videoUrl || undefined}
+                        className="h-full w-full object-cover bg-black"
+                      />
+                    ) : (
+                      <div className="px-4 text-center text-[12px] text-ink-muted">
+                        {item.kind === 'video' ? (
+                          <Film className="mx-auto mb-1 h-5 w-5" />
+                        ) : (
+                          <ImageIcon className="mx-auto mb-1 h-5 w-5" />
+                        )}
+                        {videoStatusLabel(item.status)}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      title="删除"
+                      onClick={() => void handleDeleteGeneration(item.id)}
+                      className="absolute top-2 right-2 rounded bg-black/60 p-1.5 text-white hover:bg-danger cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <StatusPill
+                        tone={
+                          item.status === 'completed'
+                            ? 'ok'
+                            : item.status === 'failed'
+                              ? 'danger'
+                              : 'accent'
+                        }
+                      >
+                        {item.kind === 'video' ? '视频' : '图像'} · {videoStatusLabel(item.status)}
+                      </StatusPill>
+                      <span className="font-mono-tabular text-[11px] text-ink-muted">
+                        {item.createdAt.replace('T', ' ').slice(0, 16)}
+                      </span>
+                    </div>
+                    <p className="line-clamp-2 text-[12px] text-ink">{item.prompt}</p>
+                    {item.model ? (
+                      <div className="font-mono text-[11px] text-ink-muted">
+                        {item.provider ? `${item.provider} · ` : ''}
+                        {item.model}
+                      </div>
+                    ) : null}
+                  </div>
+                </EditorialCard>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
+
+      {/* Lightbox Modal */}
+      {lightboxImage ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="预览生成图片"
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-h-[90vh] max-w-[90vw] space-y-2 rounded-[6px] border border-paper-border bg-surface p-3"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="absolute top-2 right-2 rounded-full bg-black/60 p-1.5 text-white hover:bg-black/80 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <img
+              src={lightboxImage.src}
+              alt={lightboxImage.caption}
+              className="max-h-[80vh] w-auto rounded-[4px] object-contain"
+            />
+            {lightboxImage.caption ? (
+              <p className="max-w-[720px] truncate text-[12px] text-ink-muted">
+                {lightboxImage.caption}
+              </p>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }

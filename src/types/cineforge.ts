@@ -1,4 +1,12 @@
-export type WorkflowTab = 'screenplay' | 'assets' | 'seedance' | 'prompts' | 'models';
+export type WorkflowTab =
+  | 'screenplay'
+  | 'assets'
+  | 'seedance'
+  | 'prompts'
+  | 'agent'
+  | 'models';
+
+export type ThemeMode = 'light' | 'dark';
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high';
 
@@ -223,6 +231,181 @@ export interface PiLegacyImportResult {
   model?: string;
   reason?: string;
   error?: string;
+}
+
+// ── Media Generation (v3.1.0) ──
+
+export interface MediaConfig {
+  imageProvider: string;
+  imageEndpoint: string;
+  imageModel: string;
+  hasImageKey: boolean;
+  videoProvider: string;
+  videoEndpoint: string;
+  videoModel: string;
+  hasVideoKey: boolean;
+}
+
+export interface MediaConfigPatch {
+  imageProvider?: string;
+  imageEndpoint?: string;
+  imageKey?: string;
+  imageModel?: string;
+  videoProvider?: string;
+  videoEndpoint?: string;
+  videoKey?: string;
+  videoModel?: string;
+}
+
+export interface MediaGenerationRecord {
+  id: string;
+  kind: 'image' | 'video' | string;
+  taskId?: string | null;
+  unitIndex?: number | null;
+  prompt: string;
+  model?: string | null;
+  provider?: string | null;
+  status: 'queued' | 'running' | 'completed' | 'failed' | string;
+  jobId?: string | null;
+  filePath?: string | null;
+  dataUrl?: string | null;
+  videoUrl?: string | null;
+  mimeType?: string | null;
+  errorMessage?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface VideoJobStatus {
+  id?: string;
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | string;
+  videoUrl?: string | null;
+  filePath?: string | null;
+  dataUrl?: string | null;
+  mimeType?: string | null;
+  progress?: number | null;
+  error?: string | null;
+  errorMessage?: string | null;
+  prompt?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+}
+
+// ── Pi Agentic Director Pipeline (v3.1.0) ──
+
+export type AgentStageId =
+  | 'script'
+  | 'review'
+  | 'assets'
+  | 'storyboard'
+  | 'media_prompts';
+
+export interface AgentRunArtifacts {
+  script?: string | null;
+  review?: MediaReviewResult | Record<string, unknown> | null;
+  assets?: Record<string, unknown> | unknown[] | string | null;
+  storyboard?: Record<string, unknown> | unknown[] | string | null;
+  mediaPrompts?: Record<string, unknown> | unknown[] | string | null;
+  [key: string]: unknown;
+}
+
+export type AgentEvent =
+  | {
+      type: 'run_start';
+      runId: string;
+      stages: AgentStageId[];
+    }
+  | {
+      type: 'stage_start';
+      runId: string;
+      stage: AgentStageId;
+      attempt: number;
+    }
+  | {
+      type: 'thinking_delta';
+      runId: string;
+      stage: AgentStageId;
+      delta: string;
+    }
+  | {
+      type: 'text_delta';
+      runId: string;
+      stage: AgentStageId;
+      delta: string;
+    }
+  | {
+      type: 'stage_rework';
+      runId: string;
+      stage: AgentStageId;
+      attempt: number;
+      score: number;
+      threshold: number;
+      feedback: string;
+    }
+  | {
+      type: 'stage_awaiting_approval';
+      runId: string;
+      stage: AgentStageId;
+      attempt: number;
+      output: unknown;
+      review?: MediaReviewResult | Record<string, unknown> | null;
+    }
+  | {
+      type: 'stage_done';
+      runId: string;
+      stage: AgentStageId;
+      output: unknown;
+      usage?: PiUsage | null;
+    }
+  | {
+      type: 'run_done';
+      runId: string;
+      artifacts: AgentRunArtifacts;
+      totalUsage?: PiUsage | null;
+    }
+  | {
+      type: 'run_aborted';
+      runId: string;
+      stage?: AgentStageId | null;
+      partialArtifacts?: AgentRunArtifacts | null;
+    }
+  | {
+      type: 'run_error';
+      runId: string;
+      stage?: AgentStageId | null;
+      error: string;
+    };
+
+export interface AgentRunPayload {
+  runId?: string;
+  title?: string;
+  concept: string;
+  duration?: string;
+  style?: string;
+  genres?: string[];
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel;
+  reviewThreshold?: number;
+  maxReworkRounds?: number;
+  pauseForApproval?: boolean;
+  [key: string]: unknown;
+}
+
+// ── Export & Archive (v3.1.0) ──
+
+export interface ExportFileResult {
+  cancelled: boolean;
+  filePath?: string | null;
+}
+
+export interface ImportedArchiveResult {
+  projectId: string;
+  taskId?: string | null;
+  projectName?: string | null;
 }
 
 export interface ProjectTaskSummary {

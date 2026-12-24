@@ -70,14 +70,15 @@ export function PiMarginalia({
 
   return (
     <aside
+      data-print-hide
       aria-label="Pi 边注与推理控制"
-      className="flex h-full w-[320px] shrink-0 flex-col border-l border-[#E5E0D8] bg-[#F2EFE9]"
+      className="no-print print:hidden flex h-full w-[320px] shrink-0 flex-col border-l border-paper-border bg-paper-muted"
     >
       {/* Header */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#E5E0D8] px-4">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-paper-border px-4">
         <div className="flex items-center gap-2">
-          <Settings2 className="h-3.5 w-3.5 text-[#57534E]" />
-          <span className="text-[12px] font-medium tracking-[0.04em] text-[#1C1917]">
+          <Settings2 className="h-3.5 w-3.5 text-ink-muted" />
+          <span className="text-[12px] font-medium tracking-[0.04em] text-ink">
             Pi 创作边注
           </span>
         </div>
@@ -111,7 +112,7 @@ export function PiMarginalia({
           <div
             role="radiogroup"
             aria-label="思考深度"
-            className="grid grid-cols-4 rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] p-0.5"
+            className="grid grid-cols-4 rounded-[4px] border border-paper-border bg-paper p-0.5"
           >
             {THINKING_OPTIONS.map((opt) => {
               const active =
@@ -126,8 +127,8 @@ export function PiMarginalia({
                   onClick={() => onChangeThinkingLevel(opt.value)}
                   className={`h-7 rounded-[3px] text-[12px] font-medium transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#FFFFFF] text-[#8C3B2B] shadow-[0_1px_2px_rgba(28,25,23,0.06)] border border-[#E5E0D8]'
-                      : 'border border-transparent text-[#57534E] hover:text-[#1C1917]'
+                      ? 'bg-surface text-accent shadow-[0_1px_2px_rgba(0,0,0,0.08)] border border-paper-border'
+                      : 'border border-transparent text-ink-muted hover:text-ink'
                   }`}
                 >
                   {opt.label}
@@ -135,7 +136,7 @@ export function PiMarginalia({
               );
             })}
           </div>
-          <p className="text-[12px] leading-[18px] text-[#57534E]">
+          <p className="text-[12px] leading-[18px] text-ink-muted">
             调整当前任务的推理预算；更高深度适合结构拆解与分镜审校。
           </p>
         </section>
@@ -144,7 +145,7 @@ export function PiMarginalia({
         <section className="space-y-2.5">
           <SectionLabel
             action={
-              <span className="inline-flex items-center gap-1 text-[12px] text-[#57534E]">
+              <span className="inline-flex items-center gap-1 text-[12px] text-ink-muted">
                 <ArrowRightLeft className="h-3 w-3" />
                 保留上下文
               </span>
@@ -164,7 +165,7 @@ export function PiMarginalia({
                   onChangeModel(value.slice(0, sep), value.slice(sep + 2));
                 }
               }}
-              className="h-9 w-full rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] px-3 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+              className="h-9 w-full rounded-[4px] border border-paper-border bg-surface px-3 text-[13px] text-ink focus:border-accent"
             >
               {models.length === 0 ? (
                 <option value={selectedKey}>
@@ -190,11 +191,11 @@ export function PiMarginalia({
               )}
             </select>
             {handoffNotice ? (
-              <p className="rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-2.5 py-1.5 text-[12px] leading-[18px] text-[#57534E]">
+              <p className="rounded-[4px] border border-paper-border bg-paper px-2.5 py-1.5 text-[12px] leading-[18px] text-ink-muted">
                 {handoffNotice}
               </p>
             ) : (
-              <p className="text-[12px] leading-[18px] text-[#57534E]">
+              <p className="text-[12px] leading-[18px] text-ink-muted">
                 中途切换服务商或模型时，当前稿件上下文将自动交接延续。
               </p>
             )}
@@ -208,7 +209,7 @@ export function PiMarginalia({
               <button
                 type="button"
                 onClick={onOpenModelsView}
-                className="text-[12px] font-medium text-[#8C3B2B] hover:underline cursor-pointer"
+                className="text-[12px] font-medium text-accent hover:underline cursor-pointer"
               >
                 管理
               </button>
@@ -217,9 +218,9 @@ export function PiMarginalia({
             模型与鉴权
           </SectionLabel>
 
-          <div className="divide-y divide-[#E5E0D8] rounded-[6px] border border-[#E5E0D8] bg-[#FAF8F5]">
+          <div className="divide-y divide-paper-border rounded-[6px] border border-paper-border bg-paper">
             {displayProviders.length === 0 ? (
-              <div className="px-3 py-3 text-[12px] text-[#57534E]">
+              <div className="px-3 py-3 text-[12px] text-ink-muted">
                 尚未检测到可用服务商，请前往「模型与鉴权」配置订阅或密钥。
               </div>
             ) : (
@@ -233,13 +234,13 @@ export function PiMarginalia({
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       {isOAuth && provider.connected ? (
-                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#15803D]" />
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-ok" />
                       ) : (
-                        <KeyRound className="h-3.5 w-3.5 shrink-0 text-[#57534E]" />
+                        <KeyRound className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                       )}
                       <span
                         className={`truncate text-[12px] ${
-                          isActive ? 'font-medium text-[#1C1917]' : 'text-[#57534E]'
+                          isActive ? 'font-medium text-ink' : 'text-ink-muted'
                         }`}
                       >
                         {provider.name}
@@ -270,7 +271,7 @@ export function PiMarginalia({
           <button
             type="button"
             onClick={onOpenModelsView}
-            className="flex h-8 w-full items-center justify-center rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] text-[12px] font-medium text-[#1C1917] transition-colors hover:bg-[#FAF8F5] cursor-pointer"
+            className="flex h-8 w-full items-center justify-center rounded-[4px] border border-paper-border bg-surface text-[12px] font-medium text-ink transition-colors hover:bg-paper cursor-pointer"
           >
             打开完整「模型与鉴权」设置
           </button>
@@ -278,27 +279,27 @@ export function PiMarginalia({
       </div>
 
       {/* Bottom-pinned Token & Cost ledger readout */}
-      <div className="shrink-0 border-t border-[#E5E0D8] bg-[#FAF8F5] px-4 py-3.5">
+      <div className="shrink-0 border-t border-paper-border bg-paper px-4 py-3.5">
         <div className="mb-2 flex items-center justify-between">
-          <span className="text-[12px] font-medium text-[#57534E]">Token 与费用</span>
-          <span className="font-mono-tabular text-[12px] text-[#57534E]">USD</span>
+          <span className="text-[12px] font-medium text-ink-muted">Token 与费用</span>
+          <span className="font-mono-tabular text-[12px] text-ink-muted">USD</span>
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <div className="text-[12px] text-[#57534E]">累计 Token</div>
-            <div className="font-mono-tabular text-[15px] font-medium text-[#1C1917]">
+            <div className="text-[12px] text-ink-muted">累计 Token</div>
+            <div className="font-mono-tabular text-[15px] font-medium text-ink">
               {formatTokens(totalTokens)}
             </div>
           </div>
           <div className="text-right">
-            <div className="text-[12px] text-[#57534E]">累计费用</div>
-            <div className="font-mono-tabular text-[15px] font-medium text-[#1C1917]">
+            <div className="text-[12px] text-ink-muted">累计费用</div>
+            <div className="font-mono-tabular text-[15px] font-medium text-ink">
               {formatCost(totalCostUsd)}
             </div>
           </div>
         </div>
         {typeof lastTokens === 'number' && lastTokens > 0 ? (
-          <div className="mt-2.5 flex items-center justify-between border-t border-[#E5E0D8] pt-2 text-[12px] text-[#57534E]">
+          <div className="mt-2.5 flex items-center justify-between border-t border-paper-border pt-2 text-[12px] text-ink-muted">
             <span>最近一轮</span>
             <span className="font-mono-tabular">
               {formatTokens(lastTokens)} tok · {formatCost(lastCostUsd ?? 0)}

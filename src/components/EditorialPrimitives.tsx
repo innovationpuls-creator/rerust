@@ -10,7 +10,7 @@ export interface SectionLabelProps {
 export function SectionLabel({ children, className = '', action }: SectionLabelProps) {
   return (
     <div className={`flex items-center justify-between gap-2 ${className}`}>
-      <h3 className="text-[12px] font-medium tracking-[0.04em] text-[#57534E]">{children}</h3>
+      <h3 className="text-[12px] font-medium tracking-[0.04em] text-ink-muted">{children}</h3>
       {action ? <div className="shrink-0">{action}</div> : null}
     </div>
   );
@@ -31,9 +31,9 @@ const CARD_PADDING: Record<NonNullable<EditorialCardProps['padding']>, string> =
 };
 
 const CARD_TONE: Record<NonNullable<EditorialCardProps['tone']>, string> = {
-  surface: 'bg-[#FFFFFF] border-[#E5E0D8]',
-  paper: 'bg-[#FAF8F5] border-[#E5E0D8]',
-  muted: 'bg-[#F2EFE9] border-[#E5E0D8]',
+  surface: 'bg-surface border-paper-border editorial-card',
+  paper: 'bg-paper border-paper-border',
+  muted: 'bg-paper-muted border-paper-border',
 };
 
 export function EditorialCard({
@@ -44,9 +44,7 @@ export function EditorialCard({
 }: EditorialCardProps) {
   return (
     <div
-      className={`rounded-[6px] border ${CARD_TONE[tone]} ${CARD_PADDING[padding]} ${
-        tone === 'surface' ? 'shadow-[0_1px_2px_rgba(28,25,23,0.03)]' : ''
-      } ${className}`}
+      className={`rounded-[6px] border ${CARD_TONE[tone]} ${CARD_PADDING[padding]} ${className}`}
     >
       {children}
     </div>
@@ -65,13 +63,13 @@ export interface EditorialButtonProps extends ButtonHTMLAttributes<HTMLButtonEle
 
 const BUTTON_VARIANTS: Record<EditorialButtonVariant, string> = {
   primary:
-    'bg-[#8C3B2B] text-[#FFFFFF] border border-[#8C3B2B] hover:bg-[#733022] hover:border-[#733022] disabled:opacity-50',
+    'bg-accent text-white border border-accent hover:bg-accent-hover hover:border-accent-hover disabled:opacity-50',
   secondary:
-    'bg-[#FFFFFF] text-[#1C1917] border border-[#E5E0D8] hover:bg-[#F2EFE9] hover:border-[#D6CFC3] disabled:opacity-50',
+    'bg-surface text-ink border border-paper-border hover:bg-paper-muted hover:border-border-strong disabled:opacity-50',
   ghost:
-    'bg-transparent text-[#57534E] border border-transparent hover:bg-[#F2EFE9] hover:text-[#1C1917] disabled:opacity-50',
+    'bg-transparent text-ink-muted border border-transparent hover:bg-paper-muted hover:text-ink disabled:opacity-50',
   danger:
-    'bg-[#FFFFFF] text-[#B91C1C] border border-[#FECACA] hover:bg-[#FEE2E2]/60 disabled:opacity-50',
+    'bg-surface text-danger border border-danger/35 hover:bg-danger-soft disabled:opacity-50',
 };
 
 const BUTTON_SIZES: Record<EditorialButtonSize, string> = {
@@ -120,12 +118,12 @@ export interface StatusPillProps {
 }
 
 const PILL_STYLES: Record<StatusPillTone, { wrap: string; dot: string }> = {
-  ok: { wrap: 'bg-[#DCFCE7] text-[#15803D]', dot: 'bg-[#15803D]' },
-  warn: { wrap: 'bg-[#FEF3C7] text-[#B45309]', dot: 'bg-[#B45309]' },
-  info: { wrap: 'bg-[#DBEAFE] text-[#1D4ED8]', dot: 'bg-[#1D4ED8]' },
-  neutral: { wrap: 'bg-[#F2EFE9] text-[#57534E]', dot: 'bg-[#57534E]' },
-  accent: { wrap: 'bg-[#F5EBE8] text-[#8C3B2B]', dot: 'bg-[#8C3B2B]' },
-  danger: { wrap: 'bg-[#FEE2E2] text-[#B91C1C]', dot: 'bg-[#B91C1C]' },
+  ok: { wrap: 'bg-ok-soft text-ok', dot: 'bg-ok' },
+  warn: { wrap: 'bg-warn-soft text-warn', dot: 'bg-warn' },
+  info: { wrap: 'bg-info-soft text-info', dot: 'bg-info' },
+  neutral: { wrap: 'bg-paper-muted text-ink-muted', dot: 'bg-ink-muted' },
+  accent: { wrap: 'bg-accent-soft text-accent', dot: 'bg-accent' },
+  danger: { wrap: 'bg-danger-soft text-danger', dot: 'bg-danger' },
 };
 
 export function StatusPill({
@@ -180,7 +178,7 @@ export function ThinkingDisclosure({
 
   return (
     <div
-      className={`rounded-[6px] border border-[#E5E0D8] bg-[#FAF8F5] overflow-hidden ${className}`}
+      className={`rounded-[6px] border border-paper-border bg-paper overflow-hidden ${className}`}
     >
       <button
         type="button"
@@ -191,42 +189,42 @@ export function ThinkingDisclosure({
             return next;
           });
         }}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-[#F2EFE9]/70 cursor-pointer"
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-paper-muted/70 cursor-pointer"
         aria-expanded={expanded}
       >
         <div className="flex items-center gap-2 min-w-0">
           {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#57534E]" />
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#57534E]" />
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
           )}
-          <span className="text-[12px] font-medium text-[#1C1917]">{title}</span>
+          <span className="text-[12px] font-medium text-ink">{title}</span>
           {isStreaming ? (
-            <span className="inline-flex items-center gap-1 text-[12px] text-[#8C3B2B]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#8C3B2B] animate-pulse" />
+            <span className="inline-flex items-center gap-1 text-[12px] text-accent">
+              <span className="h-1.5 w-1.5 rounded-full bg-accent animate-pulse" />
               推演中
             </span>
           ) : null}
         </div>
         {typeof durationSec === 'number' && durationSec > 0 ? (
-          <span className="font-mono-tabular text-[12px] text-[#57534E]">
+          <span className="font-mono-tabular text-[12px] text-ink-muted">
             {durationSec.toFixed(1)}s
           </span>
         ) : thinking ? (
-          <span className="font-mono-tabular text-[12px] text-[#57534E]">
+          <span className="font-mono-tabular text-[12px] text-ink-muted">
             {thinking.length} 字
           </span>
         ) : null}
       </button>
       {expanded ? (
-        <div className="border-t border-[#E5E0D8] px-3 py-2.5 max-h-[260px] overflow-y-auto">
+        <div className="border-t border-paper-border px-3 py-2.5 max-h-[260px] overflow-y-auto">
           {thinking ? (
-            <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-[20px] text-[#57534E]">
+            <p className="whitespace-pre-wrap break-words font-mono text-[12px] leading-[20px] text-ink-muted">
               {thinking}
               {isStreaming ? <span className="streaming-cursor" aria-hidden="true" /> : null}
             </p>
           ) : (
-            <p className="text-[12px] text-[#57534E]/80">
+            <p className="text-[12px] text-ink-muted/80">
               {isStreaming ? '正在等待模型展开推理…' : '本轮生成尚未产生可展开的推理记录。'}
             </p>
           )}
@@ -255,20 +253,20 @@ export function EmptySheetState({
 }: EmptySheetStateProps) {
   return (
     <div
-      className={`mx-auto flex max-w-[540px] flex-col items-center justify-center rounded-[6px] border border-[#E5E0D8] bg-[#FFFFFF] px-8 py-12 text-center shadow-[0_1px_2px_rgba(28,25,23,0.03)] ${className}`}
+      className={`editorial-card mx-auto flex max-w-[540px] flex-col items-center justify-center rounded-[6px] border border-paper-border bg-surface px-8 py-12 text-center ${className}`}
     >
-      <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-full border border-[#E5E0D8] bg-[#FAF8F5] text-[#8C3B2B]">
+      <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-full border border-paper-border bg-paper text-accent">
         {icon ?? <Sparkles className="h-4 w-4" />}
       </div>
       {eyebrow ? (
-        <span className="mb-2 text-[12px] font-medium tracking-[0.06em] text-[#57534E]">
+        <span className="mb-2 text-[12px] font-medium tracking-[0.06em] text-ink-muted">
           {eyebrow}
         </span>
       ) : null}
-      <h2 className="font-display text-[24px] leading-[34px] font-semibold text-[#1C1917]">
+      <h2 className="font-display text-[24px] leading-[34px] font-semibold text-ink">
         {title}
       </h2>
-      <p className="mt-2 max-w-[420px] text-[14px] leading-[22px] text-[#57534E]">
+      <p className="mt-2 max-w-[420px] text-[14px] leading-[22px] text-ink-muted">
         {description}
       </p>
       {children ? <div className="mt-6 w-full">{children}</div> : null}

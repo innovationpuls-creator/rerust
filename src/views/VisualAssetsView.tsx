@@ -427,16 +427,16 @@ export function VisualAssetsView({
   const meta = CATEGORY_META.find((c) => c.key === category) ?? CATEGORY_META[0];
 
   return (
-    <main className="flex-1 overflow-y-auto bg-[#FAF8F5] px-6 py-8 lg:px-10">
+    <main className="flex-1 overflow-y-auto bg-paper px-6 py-8 lg:px-10">
       <div className="mx-auto max-w-[920px] space-y-6">
         {/* Header */}
-        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E5E0D8] pb-5">
+        <header className="flex flex-wrap items-end justify-between gap-4 border-b border-paper-border pb-5">
           <div>
-            <span className="text-[12px] font-medium tracking-[0.06em] text-[#8C3B2B]">
+            <span className="text-[12px] font-medium tracking-[0.06em] text-accent">
               ASSET BIBLE
             </span>
             <h1 className="script-heading mt-1">视觉资产圣经</h1>
-            <p className="mt-1 text-[13px] text-[#57534E]">
+            <p className="mt-1 text-[13px] text-ink-muted">
               集中维护角色造型、场景美术与核心道具，为分镜和图/视提示词提供统一视觉锚点。
             </p>
           </div>
@@ -450,7 +450,7 @@ export function VisualAssetsView({
                   const found = tasks.find((t) => t.taskId === e.target.value);
                   onSelectTask(e.target.value || null, found?.projectName ?? null);
                 }}
-                className="h-9 max-w-[200px] rounded-[4px] border border-[#E5E0D8] bg-[#FFFFFF] px-2.5 text-[13px] text-[#1C1917] focus:border-[#8C3B2B]"
+                className="h-9 max-w-[200px] rounded-[4px] border border-paper-border bg-surface px-2.5 text-[13px] text-ink focus:border-accent"
               >
                 {tasks.map((t) => (
                   <option key={t.taskId} value={t.taskId}>
@@ -513,7 +513,7 @@ export function VisualAssetsView({
           <>
             {/* Editorial Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex items-center gap-1 rounded-[6px] border border-[#E5E0D8] bg-[#F2EFE9] p-1">
+              <div className="inline-flex items-center gap-1 rounded-[6px] border border-paper-border bg-paper-muted p-1">
                 {CATEGORY_META.map((tab) => {
                   const Icon = tab.icon;
                   const active = tab.key === category;
@@ -525,13 +525,13 @@ export function VisualAssetsView({
                       onClick={() => setCategory(tab.key)}
                       className={`inline-flex h-8 items-center gap-1.5 rounded-[4px] px-3 text-[13px] transition-colors cursor-pointer ${
                         active
-                          ? 'bg-[#FFFFFF] font-medium text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.05)] border border-[#E5E0D8]'
-                          : 'border border-transparent text-[#57534E] hover:text-[#1C1917]'
+                          ? 'border border-paper-border bg-surface font-medium text-ink shadow-[0_1px_2px_rgba(0,0,0,0.06)]'
+                          : 'border border-transparent text-ink-muted hover:text-ink'
                       }`}
                     >
                       <Icon className="h-3.5 w-3.5" />
                       {tab.label}
-                      <span className="font-mono-tabular text-[11px] text-[#57534E]">
+                      <span className="font-mono-tabular text-[11px] text-ink-muted">
                         {count}
                       </span>
                     </button>
@@ -554,12 +554,12 @@ export function VisualAssetsView({
 
             {/* Cards Grid */}
             {loading ? (
-              <div className="py-12 text-center text-[13px] text-[#57534E]">
+              <div className="py-12 text-center text-[13px] text-ink-muted">
                 正在加载资产档案…
               </div>
             ) : currentItems.length === 0 ? (
               <EditorialCard tone="surface" padding="lg" className="text-center">
-                <p className="text-[13px] text-[#57534E]">{meta.emptyText}</p>
+                <p className="text-[13px] text-ink-muted">{meta.emptyText}</p>
               </EditorialCard>
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -571,7 +571,7 @@ export function VisualAssetsView({
                           type="text"
                           value={item.name}
                           onChange={(e) => handleUpdateItem(item.id, { name: e.target.value })}
-                          className="w-full bg-transparent font-display text-[17px] font-semibold text-[#1C1917] focus:outline-none"
+                          className="w-full bg-transparent font-display text-[17px] font-semibold text-ink focus:outline-none"
                         />
                         <input
                           type="text"
@@ -586,7 +586,7 @@ export function VisualAssetsView({
                                 ? '时空类型（如：夜 · 内景）'
                                 : '道具类别 / 归属'
                           }
-                          className="w-full bg-transparent text-[12px] text-[#57534E] placeholder:text-[#57534E]/60 focus:outline-none"
+                          className="w-full bg-transparent text-[12px] text-ink-muted placeholder:text-ink-muted/60 focus:outline-none"
                         />
                       </div>
 
@@ -595,10 +595,10 @@ export function VisualAssetsView({
                           type="button"
                           title="复制描述"
                           onClick={() => void handleCopy(item)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] text-[#57534E] hover:bg-[#F2EFE9] hover:text-[#1C1917] cursor-pointer"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] text-ink-muted hover:bg-paper-muted hover:text-ink cursor-pointer"
                         >
                           {copiedId === item.id ? (
-                            <Check className="h-3.5 w-3.5 text-[#15803D]" />
+                            <Check className="h-3.5 w-3.5 text-ok" />
                           ) : (
                             <Copy className="h-3.5 w-3.5" />
                           )}
@@ -607,16 +607,16 @@ export function VisualAssetsView({
                           type="button"
                           title="删除"
                           onClick={() => handleDeleteItem(item.id)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] text-[#57534E] hover:bg-[#FEE2E2]/70 hover:text-[#B91C1C] cursor-pointer"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-[4px] text-ink-muted hover:bg-danger-soft hover:text-danger cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>
 
-                    <div className="border-t border-[#E5E0D8] pt-3 space-y-2.5">
+                    <div className="space-y-2.5 border-t border-paper-border pt-3">
                       <div>
-                        <label className="mb-1 block text-[11px] font-medium text-[#57534E]">
+                        <label className="mb-1 block text-[11px] font-medium text-ink-muted">
                           美术与叙事设定
                         </label>
                         <textarea
@@ -626,12 +626,12 @@ export function VisualAssetsView({
                             handleUpdateItem(item.id, { description: e.target.value })
                           }
                           placeholder="外形特征、服装色彩、空间气氛或剧情作用…"
-                          className="w-full resize-none rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-2.5 py-2 text-[13px] leading-[20px] text-[#1C1917] focus:border-[#8C3B2B]"
+                          className="w-full resize-none rounded-[4px] border border-paper-border bg-paper px-2.5 py-2 text-[13px] leading-[20px] text-ink focus:border-accent"
                         />
                       </div>
 
                       <div>
-                        <label className="mb-1 block text-[11px] font-medium text-[#57534E]">
+                        <label className="mb-1 block text-[11px] font-medium text-ink-muted">
                           视觉提示词（Visual Prompt）
                         </label>
                         <textarea
@@ -641,7 +641,7 @@ export function VisualAssetsView({
                             handleUpdateItem(item.id, { visualPrompt: e.target.value })
                           }
                           placeholder="可直接复制给图像/视频模型的光影与材质描述…"
-                          className="w-full resize-none rounded-[4px] border border-[#E5E0D8] bg-[#FAF8F5] px-2.5 py-2 font-mono text-[12px] leading-[18px] text-[#57534E] focus:border-[#8C3B2B]"
+                          className="w-full resize-none rounded-[4px] border border-paper-border bg-paper px-2.5 py-2 font-mono text-[12px] leading-[18px] text-ink-muted focus:border-accent"
                         />
                       </div>
                     </div>
