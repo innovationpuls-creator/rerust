@@ -5,6 +5,7 @@ pub mod script_generation;
 pub mod script_review;
 pub mod asset_extraction;
 pub mod prompt_generation;
+pub mod media_prompts;
 pub mod seedance_service;
 pub mod seedance_store;
 
@@ -61,4 +62,23 @@ pub(crate) fn ceil_char_boundary(s: &str, index: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Run a `Send` future synchronously from a non-async context without panicking on
+/// multi-thread Tokio workers, `spawn_blocking` threads, or `current_thread` runtimes.
+pub(crate) fn run_async_opt<F>(fut: F) -> Option<F::Output>
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            std::thread::scope(|s| s.spawn(move || handle.block_on(fut)).join()).ok()
+        }
+        Ok(_) => std::thread::scope(|s| {
+            s.spawn(move || tauri::async_runtime::block_on(fut)).join()
+        })
+        .ok(),
+        Err(_) => Some(tauri::async_runtime::block_on(fut)),
+    }
 }

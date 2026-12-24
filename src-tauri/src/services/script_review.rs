@@ -412,12 +412,12 @@ struct ScriptReviewContext {
     script_body: String,
 }
 
-fn persist_review_result(
+fn try_persist_review_result(
     conn: &Connection,
     task_id: &str,
     result: &ReviewResult,
     review_time: &str,
-) {
+) -> Result<(), String> {
     conn.execute(
         "INSERT INTO review_records (id, task_id, score, status, summary, issues_json, suggestions_json, dimensions_json, priority_json, rewrite_example, surgery_table_json, revision_path_json, review_model, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -432,20 +432,169 @@ fn persist_review_result(
             serde_json::to_string(&result.dimensions).unwrap_or_default(),
             serde_json::to_string(&result.priority).unwrap_or_default(),
             result.rewrite_example,
-            result.surgery_table.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
-            result.revision_path.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default()),
+            result
+                .surgery_table
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
+            result
+                .revision_path
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default()),
             result.review_model,
             review_time,
         ],
     )
-    .ok();
+    .map_err(|e| format!("保存剧本审查记录失败：{}", e))?;
 
-    let task_stage = if result.status == "passed" { "reviewed_passed" } else { "reviewed_failed" };
+    let task_stage = if result.status == "passed" {
+        "reviewed_passed"
+    } else {
+        "reviewed_failed"
+    };
     conn.execute(
         "UPDATE script_tasks SET stage = ?1, updated_at = ?2 WHERE id = ?3",
         params![task_stage, review_time, task_id],
     )
-    .ok();
+    .map_err(|e| format!("更新剧本任务审查状态失败：{}", e))?;
+    Ok(())
+}
+
+fn review_result_to_json(task_id: &str, result: &ReviewResult, review_time: &str) -> serde_json::Value {
+    json!({
+        "taskId": task_id,
+        "score": result.score,
+        "status": result.status,
+        "summary": result.summary,
+        "issues": result.issues,
+        "suggestions": result.suggestions,
+        "dimensions": result.dimensions,
+        "priority": result.priority,
+        "rewriteExample": result.rewrite_example,
+        "surgeryTable": result.surgery_table,
+        "revisionPath": result.revision_path,
+        "reviewedAt": review_time,
+        "reviewModel": result.review_model,
+    })
+}
+
+fn json_to_review_result(review: &serde_json::Value) -> ReviewResult {
+    let score = review
+        .get("score")
+        .and_then(|v| v.as_f64())
+        .map(clamp_score)
+        .unwrap_or(0);
+    let status = review
+        .get("status")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if score >= 90 { "passed" } else { "failed" })
+        .to_string();
+    let str_vec = |key: &str| -> Vec<String> {
+        review
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    let dimensions: Vec<ReviewDimension> = review
+        .get("dimensions")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let surgery_table = review
+        .get("surgeryTable")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .filter(|v| !v.is_empty());
+    let revision_path = review
+        .get("revisionPath")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
+
+    ReviewResult {
+        score,
+        status,
+        summary: review.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        issues: str_vec("issues"),
+        suggestions: str_vec("suggestions"),
+        dimensions,
+        priority: str_vec("priority"),
+        rewrite_example: review
+            .get("rewriteExample")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        review_model: review
+            .get("reviewModel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("workfisher-review-master-v1")
+            .to_string(),
+        surgery_table,
+        revision_path,
+    }
+}
+
+/// Prepare script review context and runtime config before releasing DB locks.
+pub fn prepare_script_review(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<(RuntimeConfig, String), String> {
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
+    let ctx = load_script_review_context(conn, task_id)?;
+    Ok((runtime_config, ctx.script_body))
+}
+
+/// Execute script review (remote LLM with local heuristic fallback) without holding a DB lock.
+pub fn execute_script_review(runtime_config: &RuntimeConfig, script_body: &str) -> serde_json::Value {
+    let review_time = now();
+    let fallback = || {
+        build_local_review_result(
+            script_body,
+            runtime_config.review_threshold as i32,
+            &runtime_config.default_model,
+        )
+    };
+
+    let result = if runtime_config.api_key.trim().is_empty()
+        || runtime_config.api_base_url.trim().is_empty()
+    {
+        fallback()
+    } else {
+        let cfg = runtime_config.clone();
+        let body = script_body.to_string();
+        match crate::services::run_async_opt(async move {
+            build_remote_review_result("", &body, "", "", "plot", &cfg).await
+        }) {
+            Some(Ok(r)) => r,
+            Some(Err(err)) => {
+                log::warn!("Remote script review failed ({}); using local heuristic fallback", err);
+                fallback()
+            }
+            None => {
+                log::warn!("Remote script review task panicked; using local heuristic fallback");
+                fallback()
+            }
+        }
+    };
+
+    review_result_to_json("", &result, &review_time)
+}
+
+/// Persist a previously executed script review result and return the full JSON payload.
+pub fn save_script_review_result(
+    conn: &Connection,
+    task_id: &str,
+    review: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let review_time = review
+        .get("reviewedAt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(now);
+    let result = json_to_review_result(review);
+    try_persist_review_result(conn, task_id, &result, &review_time)?;
+    Ok(review_result_to_json(task_id, &result, &review_time))
 }
 
 /// Main entry: run script review (remote LLM or local heuristic).
@@ -468,23 +617,9 @@ pub async fn run_script_review(
     )
     .await?;
 
-    persist_review_result(conn, task_id, &result, &review_time);
+    try_persist_review_result(conn, task_id, &result, &review_time)?;
 
-    Ok(json!({
-        "taskId": task_id,
-        "score": result.score,
-        "status": result.status,
-        "summary": result.summary,
-        "issues": result.issues,
-        "suggestions": result.suggestions,
-        "dimensions": result.dimensions,
-        "priority": result.priority,
-        "rewriteExample": result.rewrite_example,
-        "surgeryTable": result.surgery_table,
-        "revisionPath": result.revision_path,
-        "reviewedAt": review_time,
-        "reviewModel": result.review_model,
-    }))
+    Ok(review_result_to_json(task_id, &result, &review_time))
 }
 
 /// Load persisted script review.
@@ -560,5 +695,37 @@ mod tests {
         let table = result.surgery_table.expect("non-empty surgery table");
         assert_eq!(table.len(), 1);
         assert_eq!(table[0]["rewrite"], "新台词");
+    }
+
+    #[test]
+    fn prepare_execute_save_script_review_roundtrip() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        crate::db::schema::create_tables(&conn).expect("create schema");
+        conn.execute(
+            "INSERT INTO projects (id, name, module_type, status, created_at, updated_at)
+             VALUES ('p1', '测试', 'script', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert project");
+        conn.execute(
+            "INSERT INTO script_tasks (id, project_id, mode, input_summary, duration, stage, created_at, updated_at)
+             VALUES ('t1', 'p1', 'plot', '梗概', '2分钟', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert task");
+        conn.execute(
+            "INSERT INTO script_outputs (id, task_id, characters_json, plot_outline, script_body, raw_response, created_at)
+             VALUES ('o1', 't1', '[]', '', '※ 场1\n林晚：你背叛了我？\n沈墨：逼迫你的人不是我。', '{}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert output");
+
+        let (cfg, body) = prepare_script_review(&conn, "t1").expect("prepare_script_review");
+        assert!(body.contains("林晚"));
+        let review = execute_script_review(&cfg, &body);
+        assert!(review["score"].as_i64().is_some());
+        let saved = save_script_review_result(&conn, "t1", &review).expect("save_script_review_result");
+        assert_eq!(saved["taskId"], "t1");
+        assert!(load_persisted_script_review(&conn, "t1").is_some());
     }
 }

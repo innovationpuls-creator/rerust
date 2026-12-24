@@ -184,29 +184,38 @@ fn extract_props_from_script(_script_body: &str) -> Vec<serde_json::Value> {
     vec![]
 }
 
-fn persist_assets(conn: &Connection, task_id: &str, characters: &[serde_json::Value], scenes: &[serde_json::Value], props: &[serde_json::Value], time: &str) {
-    conn.execute("DELETE FROM asset_records WHERE task_id = ?1", params![task_id]).ok();
+fn try_persist_assets(
+    conn: &Connection,
+    task_id: &str,
+    characters: &[serde_json::Value],
+    scenes: &[serde_json::Value],
+    props: &[serde_json::Value],
+    time: &str,
+) -> Result<(), String> {
+    conn.execute("DELETE FROM asset_records WHERE task_id = ?1", params![task_id])
+        .map_err(|e| format!("清理旧资产记录失败：{}", e))?;
     for c in characters {
         conn.execute(
             "INSERT INTO asset_records (id, task_id, asset_type, asset_data_json, created_at) VALUES (?1, ?2, 'character', ?3, ?4)",
             params![uuid(), task_id, c.to_string(), time],
         )
-        .ok();
+        .map_err(|e| format!("保存角色资产失败：{}", e))?;
     }
     for s in scenes {
         conn.execute(
             "INSERT INTO asset_records (id, task_id, asset_type, asset_data_json, created_at) VALUES (?1, ?2, 'scene', ?3, ?4)",
             params![uuid(), task_id, s.to_string(), time],
         )
-        .ok();
+        .map_err(|e| format!("保存场景资产失败：{}", e))?;
     }
     for p in props {
         conn.execute(
             "INSERT INTO asset_records (id, task_id, asset_type, asset_data_json, created_at) VALUES (?1, ?2, 'prop', ?3, ?4)",
             params![uuid(), task_id, p.to_string(), time],
         )
-        .ok();
+        .map_err(|e| format!("保存道具资产失败：{}", e))?;
     }
+    Ok(())
 }
 
 /// Try LLM extraction with silent retry.
@@ -259,19 +268,36 @@ fn load_script_body(conn: &Connection, task_id: &str) -> Result<String, String> 
     }
 }
 
-/// Main entry: run asset extraction (LLM + regex fallback).
-pub async fn run_asset_extraction(
-    conn: &Connection,
-    task_id: &str,
-) -> Result<serde_json::Value, String> {
+fn extract_assets_local_fallback(runtime_config: &RuntimeConfig, script_body: &str) -> serde_json::Value {
     let time = now();
-    let runtime_config = crate::services::runtime_config_from_conn(conn);
+    let characters = extract_characters_from_script(script_body);
+    let scenes = extract_scenes_from_script(script_body);
+    let props = extract_props_from_script(script_body);
+    let fallback_used = !characters.is_empty() || !scenes.is_empty();
+    let extraction_model = format!(
+        "workfisher-asset-extractor-v2 / {} / regex-fallback",
+        runtime_config.default_model
+    );
+    json!({
+        "characters": characters,
+        "scenes": scenes,
+        "props": props,
+        "extractedAt": time,
+        "extractionModel": extraction_model,
+        "fallbackUsed": fallback_used,
+    })
+}
 
-    let script_body = load_script_body(conn, task_id)?;
+async fn extract_assets_with_config(
+    runtime_config: &RuntimeConfig,
+    script_body: &str,
+) -> serde_json::Value {
+    let time = now();
     let mut fallback_used = false;
 
-    // Characters
-    let characters = if let Some(parsed) = try_extract_array(&runtime_config, "asset_character", &script_body).await {
+    let characters = if let Some(parsed) =
+        try_extract_array(runtime_config, "asset_character", script_body).await
+    {
         parsed.iter().map(normalize_character).collect()
     } else {
         vec![]
@@ -279,15 +305,16 @@ pub async fn run_asset_extraction(
     let characters = if !characters.is_empty() {
         characters
     } else {
-        let extracted = extract_characters_from_script(&script_body);
+        let extracted = extract_characters_from_script(script_body);
         if !extracted.is_empty() {
             fallback_used = true;
         }
         extracted
     };
 
-    // Scenes
-    let scenes = if let Some(parsed) = try_extract_array(&runtime_config, "asset_scene", &script_body).await {
+    let scenes = if let Some(parsed) =
+        try_extract_array(runtime_config, "asset_scene", script_body).await
+    {
         parsed.iter().map(normalize_scene).collect()
     } else {
         vec![]
@@ -295,15 +322,16 @@ pub async fn run_asset_extraction(
     let scenes = if !scenes.is_empty() {
         scenes
     } else {
-        let extracted = extract_scenes_from_script(&script_body);
+        let extracted = extract_scenes_from_script(script_body);
         if !extracted.is_empty() {
             fallback_used = true;
         }
         extracted
     };
 
-    // Props
-    let props = if let Some(parsed) = try_extract_array(&runtime_config, "asset_prop", &script_body).await {
+    let props = if let Some(parsed) =
+        try_extract_array(runtime_config, "asset_prop", script_body).await
+    {
         parsed.iter().map(normalize_prop).collect()
     } else {
         vec![]
@@ -311,16 +339,94 @@ pub async fn run_asset_extraction(
     let props = if !props.is_empty() {
         props
     } else {
-        extract_props_from_script(&script_body)
+        extract_props_from_script(script_body)
     };
 
-    persist_assets(conn, task_id, &characters, &scenes, &props, &time);
-
     let extraction_model = if fallback_used {
-        format!("workfisher-asset-extractor-v2 / {} / regex-fallback", runtime_config.default_model)
+        format!(
+            "workfisher-asset-extractor-v2 / {} / regex-fallback",
+            runtime_config.default_model
+        )
     } else {
         format!("workfisher-asset-extractor-v2 / {}", runtime_config.default_model)
     };
+
+    json!({
+        "characters": characters,
+        "scenes": scenes,
+        "props": props,
+        "extractedAt": time,
+        "extractionModel": extraction_model,
+        "fallbackUsed": fallback_used,
+    })
+}
+
+/// Prepare asset extraction runtime config and script text before releasing DB locks.
+pub fn prepare_asset_extraction(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<(RuntimeConfig, String), String> {
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
+    let script_body = load_script_body(conn, task_id)?;
+    Ok((runtime_config, script_body))
+}
+
+/// Execute asset extraction (LLM with regex fallback) without holding a DB lock.
+pub fn execute_asset_extraction(
+    runtime_config: &RuntimeConfig,
+    script_body: &str,
+) -> serde_json::Value {
+    if runtime_config.api_key.trim().is_empty() || runtime_config.api_base_url.trim().is_empty() {
+        return extract_assets_local_fallback(runtime_config, script_body);
+    }
+
+    let cfg = runtime_config.clone();
+    let body = script_body.to_string();
+    crate::services::run_async_opt(async move { extract_assets_with_config(&cfg, &body).await })
+        .unwrap_or_else(|| {
+            log::warn!("Asset extraction task panicked; using regex fallback");
+            extract_assets_local_fallback(runtime_config, script_body)
+        })
+}
+
+/// Persist previously extracted assets and return the enriched JSON payload.
+pub fn save_asset_extraction_result(
+    conn: &Connection,
+    task_id: &str,
+    extracted: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let time = extracted
+        .get("extractedAt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(now);
+    let characters = extracted
+        .get("characters")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let scenes = extracted
+        .get("scenes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let props = extracted
+        .get("props")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let extraction_model = extracted
+        .get("extractionModel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("workfisher-asset-extractor-v2")
+        .to_string();
+    let fallback_used = extracted
+        .get("fallbackUsed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    try_persist_assets(conn, task_id, &characters, &scenes, &props, &time)?;
 
     Ok(json!({
         "taskId": task_id,
@@ -331,6 +437,16 @@ pub async fn run_asset_extraction(
         "extractionModel": extraction_model,
         "fallbackUsed": fallback_used,
     }))
+}
+
+/// Main entry: run asset extraction (LLM + regex fallback).
+pub async fn run_asset_extraction(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<serde_json::Value, String> {
+    let (runtime_config, script_body) = prepare_asset_extraction(conn, task_id)?;
+    let extracted = extract_assets_with_config(&runtime_config, &script_body).await;
+    save_asset_extraction_result(conn, task_id, &extracted)
 }
 
 /// Update assets directly (from user edit).
@@ -383,5 +499,38 @@ mod tests {
         assert_eq!(normalize_character(&json!({}))["name"], "Unknown");
         assert_eq!(normalize_scene(&json!({}))["name"], "Unknown");
         assert_eq!(normalize_prop(&json!({}))["name"], "Unknown");
+    }
+
+    #[test]
+    fn prepare_execute_save_asset_extraction_roundtrip() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        crate::db::schema::create_tables(&conn).expect("create schema");
+        conn.execute(
+            "INSERT INTO projects (id, name, module_type, status, created_at, updated_at)
+             VALUES ('p1', '测试', 'script', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert project");
+        conn.execute(
+            "INSERT INTO script_tasks (id, project_id, mode, input_summary, duration, stage, created_at, updated_at)
+             VALUES ('t1', 'p1', 'plot', '梗概', '2分钟', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert task");
+        conn.execute(
+            "INSERT INTO script_outputs (id, task_id, characters_json, plot_outline, script_body, raw_response, created_at)
+             VALUES ('o1', 't1', '[]', '', '**场景：** 码头·夜\n**林晚**：走。\n**沈墨**：等等。', '{}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert output");
+
+        let (cfg, body) = prepare_asset_extraction(&conn, "t1").expect("prepare_asset_extraction");
+        let extracted = execute_asset_extraction(&cfg, &body);
+        assert_eq!(extracted["fallbackUsed"], true);
+        let saved = save_asset_extraction_result(&conn, "t1", &extracted)
+            .expect("save_asset_extraction_result");
+        assert_eq!(saved["taskId"], "t1");
+        assert_eq!(saved["characters"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["scenes"].as_array().unwrap().len(), 1);
     }
 }

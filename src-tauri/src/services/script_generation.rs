@@ -78,6 +78,16 @@ struct GenerationPayload {
     raw_response: Option<serde_json::Value>,
 }
 
+/// Generate script sections without touching SQLite so callers can drop DB locks during LLM I/O.
+pub async fn generate_script_content(
+    runtime_config: &RuntimeConfig,
+    input: &ScriptGenerationInput,
+    on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<(Vec<ScriptSection>, Vec<serde_json::Value>, Option<serde_json::Value>), String> {
+    let payload = build_generation_payload(runtime_config, input, on_chunk).await?;
+    Ok((payload.sections, payload.characters, payload.raw_response))
+}
+
 /// Main entry: run full script generation (planning + writing).
 pub async fn run_script_generation(
     conn: &Connection,

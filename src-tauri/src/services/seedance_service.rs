@@ -580,18 +580,25 @@ fn extract_script_fragment(
 // Phase A-D · Analysis
 // ═══════════════════════════════════════════════════════════════
 
-pub async fn run_phase_ad(
-    conn: &Connection,
-    task_id: &str,
-) -> Result<V5Analysis, String> {
-    let runtime_config = crate::services::runtime_config_from_conn(conn);
+pub struct PhaseAdPrepared {
+    pub runtime_config: RuntimeConfig,
+    pub script_body: String,
+    pub paragraphs: Vec<v5_parser::ParagraphIndexItem>,
+    pub scene_count: usize,
+    pub has_scenes: bool,
+    pub total_units: usize,
+    pub context_params: serde_json::Value,
+}
 
+pub fn prepare_phase_ad(conn: &Connection, task_id: &str) -> Result<PhaseAdPrepared, String> {
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
     let script_body = load_script_body(conn, task_id)?;
     let duration = load_duration(conn, task_id);
     let assets_json = load_assets_json(conn, task_id);
 
     let mut working_script = script_body.clone();
-    let (mut paragraphs, mut scenes, mut total_units) = split_script_into_paragraphs(&working_script);
+    let (mut paragraphs, mut scenes, mut total_units) =
+        split_script_into_paragraphs(&working_script);
 
     if scenes.is_empty() {
         let total_sec = parse_init_duration_to_sec(&duration);
@@ -602,23 +609,38 @@ pub async fn run_phase_ad(
         total_units = tu;
     }
 
+    let scene_count = scenes.len();
     let has_scenes = !scenes.is_empty();
-
     let context_params = json!({
         "scriptBody": working_script,
         "duration": duration,
         "assetsJson": assets_json,
     });
 
+    Ok(PhaseAdPrepared {
+        runtime_config,
+        script_body,
+        paragraphs,
+        scene_count,
+        has_scenes,
+        total_units,
+        context_params,
+    })
+}
+
+pub async fn execute_phase_ad_stream<F: FnMut(&str)>(
+    prepared: &PhaseAdPrepared,
+    on_chunk: F,
+) -> Result<V5Analysis, String> {
     let full_text = server_proxy::request_contextual_llm_stream(
         ContextualLlmParams {
-            runtime_config: RuntimeConfig { ..runtime_config.clone() },
+            runtime_config: prepared.runtime_config.clone(),
             context_type: "seedance_phase_ad".into(),
-            context_params,
+            context_params: prepared.context_params.clone(),
             temperature: Some(0.3),
             max_tokens_override: None,
         },
-        |_chunk| {},
+        on_chunk,
     )
     .await?;
 
@@ -627,14 +649,14 @@ pub async fn run_phase_ad(
     if parsed.units.is_empty() {
         let diag = format!(
             "[切段诊断] script_body={}字 → 切出 {} 段, {} 场, totalUnits={}\n{}",
-            script_body.len(),
-            paragraphs.len(),
-            scenes.len(),
-            total_units,
-            if paragraphs.is_empty() {
+            prepared.script_body.len(),
+            prepared.paragraphs.len(),
+            prepared.scene_count,
+            prepared.total_units,
+            if prepared.paragraphs.is_empty() {
                 format!(
                     "⚠ 切段为空! 检查剧本格式是否含场景头标注\n剧本前200字:\n{}",
-                    crate::services::truncate_chars(&script_body, 200)
+                    crate::services::truncate_chars(&prepared.script_body, 200)
                 )
             } else {
                 "切段正常但 LLM 返回 0 UNIT blocks".to_string()
@@ -643,8 +665,8 @@ pub async fn run_phase_ad(
         return Err(format!("Phase A-D 分析失败:\n{}", diag));
     }
 
-    if has_scenes {
-        let expected = total_units;
+    if prepared.has_scenes {
+        let expected = prepared.total_units;
         let actual = parsed.units.len();
         if (actual as isize - expected as isize).abs() > 1 {
             log::warn!(
@@ -655,9 +677,18 @@ pub async fn run_phase_ad(
         }
     }
 
-    crate::services::seedance_store::save_analysis(conn, task_id, &parsed);
-    crate::services::seedance_store::delete_units(conn, task_id);
+    Ok(parsed)
+}
 
+pub fn commit_phase_ad(conn: &Connection, task_id: &str, analysis: &V5Analysis) {
+    crate::services::seedance_store::save_analysis(conn, task_id, analysis);
+    crate::services::seedance_store::delete_units(conn, task_id);
+}
+
+pub async fn run_phase_ad(conn: &Connection, task_id: &str) -> Result<V5Analysis, String> {
+    let prepared = prepare_phase_ad(conn, task_id)?;
+    let parsed = execute_phase_ad_stream(&prepared, |_chunk| {}).await?;
+    commit_phase_ad(conn, task_id, &parsed);
     Ok(parsed)
 }
 
@@ -669,11 +700,18 @@ pub fn get_analysis(conn: &Connection, task_id: &str) -> Option<V5Analysis> {
 // Phase E-F-G · Unit generation
 // ═══════════════════════════════════════════════════════════════
 
-pub async fn run_unit_generation(
+pub struct UnitPrepared {
+    pub runtime_config: RuntimeConfig,
+    pub unit: V5UnitPlan,
+    pub retry_count: i32,
+    pub context_params: serde_json::Value,
+}
+
+pub fn prepare_unit_generation(
     conn: &Connection,
     task_id: &str,
     unit_index: usize,
-) -> Result<serde_json::Value, String> {
+) -> Result<UnitPrepared, String> {
     let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let analysis = crate::services::seedance_store::load_analysis(conn, task_id)
@@ -684,7 +722,13 @@ pub async fn run_unit_generation(
         .iter()
         .find(|u| u.index == unit_index)
         .cloned()
-        .ok_or_else(|| format!("单元 #{} 不存在 (分析里只有 {} 个单元).", unit_index, analysis.units.len()))?;
+        .ok_or_else(|| {
+            format!(
+                "单元 #{} 不存在 (分析里只有 {} 个单元).",
+                unit_index,
+                analysis.units.len()
+            )
+        })?;
 
     let plan_entry = unit.planned_entry_state.clone();
     let previous_unit_plan = if unit_index > 1 {
@@ -717,9 +761,8 @@ pub async fn run_unit_generation(
         },
     )?;
 
-    let (paragraphs, _, _) = split_script_into_paragraphs(
-        &load_script_body(conn, task_id).unwrap_or_default(),
-    );
+    let (paragraphs, _, _) =
+        split_script_into_paragraphs(&load_script_body(conn, task_id).unwrap_or_default());
 
     let script_fragment = extract_script_fragment(&paragraphs, &unit);
     let assets_json = load_assets_json(conn, task_id);
@@ -743,61 +786,32 @@ pub async fn run_unit_generation(
         "previousPlanExit": if previous_plan_exit.is_empty() { serde_json::Value::Null } else { json!(previous_plan_exit) },
     });
 
-    let full_text = match server_proxy::request_contextual_llm_stream(
+    Ok(UnitPrepared {
+        runtime_config,
+        unit,
+        retry_count,
+        context_params,
+    })
+}
+
+pub async fn execute_unit_stream<F: FnMut(&str)>(
+    prepared: &UnitPrepared,
+    on_chunk: F,
+) -> Result<(String, NoteArea), String> {
+    let full_text = server_proxy::request_contextual_llm_stream(
         ContextualLlmParams {
-            runtime_config: RuntimeConfig { ..runtime_config.clone() },
+            runtime_config: prepared.runtime_config.clone(),
             context_type: "seedance_unit_efg".into(),
-            context_params,
+            context_params: prepared.context_params.clone(),
             temperature: Some(0.3),
             max_tokens_override: None,
         },
-        |_chunk| {},
+        on_chunk,
     )
-    .await
-    {
-        Ok(t) => t,
-        Err(e) => {
-            if let Err(db_err) = seedance_store::upsert_unit_record(
-                conn,
-                &UpsertUnitInput {
-                    task_id,
-                    unit_index: unit_index as i32,
-                    duration_sec: Some(unit.duration_sec as i32),
-                    scene_type: &unit.scene_type,
-                    sub_shot_count: Some(unit.sub_shot_count as i32),
-                    copy_area: "",
-                    note_area: &NoteArea::default(),
-                    status: "failed",
-                    retry_count: retry_count + 1,
-                    error_message: Some(&e),
-                },
-            ) {
-                log::error!("{}", db_err);
-            }
-            return Err(e);
-        }
-    };
+    .await?;
 
     if full_text.trim().is_empty() {
-        let msg = "LLM 返回空, 请重试".to_string();
-        if let Err(db_err) = seedance_store::upsert_unit_record(
-            conn,
-            &UpsertUnitInput {
-                task_id,
-                unit_index: unit_index as i32,
-                duration_sec: Some(unit.duration_sec as i32),
-                scene_type: &unit.scene_type,
-                sub_shot_count: Some(unit.sub_shot_count as i32),
-                copy_area: "",
-                note_area: &NoteArea::default(),
-                status: "failed",
-                retry_count: retry_count + 1,
-                error_message: Some(&msg),
-            },
-        ) {
-            log::error!("{}", db_err);
-        }
-        return Err(msg);
+        return Err("LLM 返回空, 请重试".to_string());
     }
 
     let dual_region = v5_parser::parse_dual_region(&full_text);
@@ -806,58 +820,94 @@ pub async fn run_unit_generation(
 
     if copy_area.chars().count() < 200 {
         let preview = crate::services::truncate_chars(&full_text, 500);
-        let msg = format!(
+        return Err(format!(
             "LLM 产出异常: COPY 区字数 {} < 200. 原始前 500 字:\n{}",
             copy_area.chars().count(),
             preview
-        );
-        if let Err(db_err) = seedance_store::upsert_unit_record(
-            conn,
-            &UpsertUnitInput {
-                task_id,
-                unit_index: unit_index as i32,
-                duration_sec: Some(unit.duration_sec as i32),
-                scene_type: &unit.scene_type,
-                sub_shot_count: Some(unit.sub_shot_count as i32),
-                copy_area: &copy_area,
-                note_area: &note_area,
-                status: "failed",
-                retry_count: retry_count + 1,
-                error_message: Some(&msg),
-            },
-        ) {
-            log::error!("{}", db_err);
-        }
-        return Err(msg);
+        ));
     }
 
+    Ok((copy_area, note_area))
+}
+
+pub fn commit_unit_success(
+    conn: &Connection,
+    task_id: &str,
+    prepared: &UnitPrepared,
+    copy_area: &str,
+    note_area: &NoteArea,
+) -> Result<serde_json::Value, String> {
+    let unit = &prepared.unit;
     seedance_store::upsert_unit_record(
         conn,
         &UpsertUnitInput {
             task_id,
-            unit_index: unit_index as i32,
+            unit_index: unit.index as i32,
             duration_sec: Some(unit.duration_sec as i32),
             scene_type: &unit.scene_type,
             sub_shot_count: Some(unit.sub_shot_count as i32),
-            copy_area: &copy_area,
-            note_area: &note_area,
+            copy_area,
+            note_area,
             status: "done",
-            retry_count,
+            retry_count: prepared.retry_count,
             error_message: None,
         },
     )?;
 
     Ok(json!({
         "taskId": task_id,
-        "unitIndex": unit_index,
+        "unitIndex": unit.index,
         "durationSec": unit.duration_sec,
         "sceneType": unit.scene_type,
         "subShotCount": unit.sub_shot_count,
         "copyArea": copy_area,
         "noteArea": note_area,
         "status": "done",
-        "retryCount": retry_count,
+        "retryCount": prepared.retry_count,
     }))
+}
+
+pub fn commit_unit_failure(
+    conn: &Connection,
+    task_id: &str,
+    prepared: &UnitPrepared,
+    error_message: &str,
+) {
+    let unit = &prepared.unit;
+    if let Err(db_err) = seedance_store::upsert_unit_record(
+        conn,
+        &UpsertUnitInput {
+            task_id,
+            unit_index: unit.index as i32,
+            duration_sec: Some(unit.duration_sec as i32),
+            scene_type: &unit.scene_type,
+            sub_shot_count: Some(unit.sub_shot_count as i32),
+            copy_area: "",
+            note_area: &NoteArea::default(),
+            status: "failed",
+            retry_count: prepared.retry_count + 1,
+            error_message: Some(error_message),
+        },
+    ) {
+        log::error!("{}", db_err);
+    }
+}
+
+pub async fn run_unit_generation(
+    conn: &Connection,
+    task_id: &str,
+    unit_index: usize,
+) -> Result<serde_json::Value, String> {
+    let prepared = prepare_unit_generation(conn, task_id, unit_index)?;
+    match execute_unit_stream(&prepared, |_chunk| {}).await {
+        Ok((copy_area, note_area)) => {
+            commit_unit_success(conn, task_id, &prepared, &copy_area, &note_area)
+        }
+        Err(err) => {
+            commit_unit_failure(conn, task_id, &prepared, &err);
+            Err(err)
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -945,5 +995,99 @@ mod tests {
         let (long_paras, long_scenes, _) = split_script_into_paragraphs(&long_script);
         assert_eq!(long_scenes.len(), 1);
         assert!(long_paras.len() >= 2);
+    }
+
+    fn setup_seedance_test_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        crate::db::schema::create_tables(&conn).expect("create schema");
+        conn.execute(
+            "INSERT INTO projects (id, name, module_type, status, created_at, updated_at)
+             VALUES ('p1', '测试项目', 'script', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert project");
+        conn.execute(
+            "INSERT INTO script_tasks (id, project_id, mode, input_summary, duration, stage, created_at, updated_at)
+             VALUES ('t1', 'p1', 'plot', '测试梗概', '30秒', 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert task");
+        conn.execute(
+            "INSERT INTO script_outputs (id, task_id, characters_json, plot_outline, script_body, raw_response, created_at)
+             VALUES ('o1', 't1', '[]', '', '【场景1：雨夜码头】（约30秒）\n林晚推门而入，雨声骤响。\n\n沈墨回头冷笑。', '{}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert output");
+        conn
+    }
+
+    #[test]
+    fn phase_ad_and_unit_prepare_commit_roundtrip() {
+        let conn = setup_seedance_test_db();
+
+        let ad_prep = prepare_phase_ad(&conn, "t1").expect("prepare_phase_ad");
+        assert!(ad_prep.has_scenes);
+        assert_eq!(ad_prep.scene_count, 1);
+        assert!(ad_prep.total_units >= 1);
+        assert!(!ad_prep.paragraphs.is_empty());
+        assert_eq!(ad_prep.context_params["duration"], "30秒");
+
+        let analysis = V5Analysis {
+            paragraph_facts: vec![],
+            structure_type: "linear".into(),
+            emotion_map: v5_parser::EmotionMap::default(),
+            units: vec![V5UnitPlan {
+                index: 1,
+                section_refs: vec!["§1".into()],
+                duration_sec: 15,
+                scene_type: "文戏".into(),
+                sub_shot_count: 3,
+                summary: "开场".into(),
+                planned_entry_state: "推门".into(),
+                planned_exit_state: "对视".into(),
+                scene_id: Some(1),
+            }],
+            total_sec: 15,
+            total_units: 1,
+            warnings: vec![],
+        };
+        commit_phase_ad(&conn, "t1", &analysis);
+        let loaded = get_analysis(&conn, "t1").expect("loaded analysis");
+        assert_eq!(loaded.total_units, 1);
+
+        // First attempt: prepare marks generating, then failure increments retry_count
+        let prep1 = prepare_unit_generation(&conn, "t1", 1).expect("prepare_unit_generation #1");
+        assert_eq!(prep1.retry_count, 0);
+        let gen_row = get_unit_record(&conn, "t1", 1).expect("generating record");
+        assert_eq!(gen_row["status"], "generating");
+
+        commit_unit_failure(&conn, "t1", &prep1, "网络超时");
+        let failed_row = get_unit_record(&conn, "t1", 1).expect("failed record");
+        assert_eq!(failed_row["status"], "failed");
+        assert_eq!(failed_row["retryCount"], 1);
+        assert_eq!(failed_row["errorMessage"], "网络超时");
+
+        // Second attempt: prepare sees retry_count=1, commit success writes copyArea & status=done
+        let prep2 = prepare_unit_generation(&conn, "t1", 1).expect("prepare_unit_generation #2");
+        assert_eq!(prep2.retry_count, 1);
+        let ok_res = commit_unit_success(&conn, "t1", &prep2, "完整分镜提示词正文", &NoteArea::default())
+            .expect("commit_unit_success");
+        assert_eq!(ok_res["status"], "done");
+        assert_eq!(ok_res["retryCount"], 1);
+        assert_eq!(ok_res["copyArea"], "完整分镜提示词正文");
+
+        let done_row = get_unit_record(&conn, "t1", 1).expect("done record");
+        assert_eq!(done_row["status"], "done");
+        assert!(done_row["errorMessage"].is_null());
+
+        // Missing unit index returns descriptive error
+        assert!(prepare_unit_generation(&conn, "t1", 99).is_err());
+    }
+
+    #[test]
+    fn prepare_types_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PhaseAdPrepared>();
+        assert_send_sync::<UnitPrepared>();
     }
 }
