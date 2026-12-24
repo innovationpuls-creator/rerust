@@ -386,3 +386,728 @@ test("POST /api/stream streams SSE events against custom OpenAI-compatible mock 
     await new Promise((resolve) => mockServer.close(resolve));
   }
 });
+
+test("GET/POST /api/media/config persists with 0o600, redacts keys, preserves omitted keys, and clears on empty string", async () => {
+  const imageSecret = "sk-img-secret-never-return-112233";
+  const videoSecret = "sk-vid-secret-never-return-445566";
+
+  const saveRes = await apiFetch("/api/media/config", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      imageProvider: "openai",
+      imageEndpoint: "http://127.0.0.1:9999/v1",
+      imageKey: imageSecret,
+      imageModel: "gpt-image-1",
+      videoProvider: "openai",
+      videoEndpoint: "http://127.0.0.1:9999/v1",
+      videoKey: videoSecret,
+      videoModel: "sora-2",
+    }),
+  });
+  assert.equal(saveRes.status, 200);
+  const saveText = await saveRes.text();
+  assert.equal(saveText.includes(imageSecret), false);
+  assert.equal(saveText.includes(videoSecret), false);
+  const saveJson = JSON.parse(saveText);
+  assert.equal(saveJson.ok, true);
+  assert.equal(saveJson.config.hasImageKey, true);
+  assert.equal(saveJson.config.hasVideoKey, true);
+
+  const authFile = path.join(dataDir, "pi-auth.json");
+  assert.equal(fs.statSync(authFile).mode & 0o777, 0o600);
+
+  // Update model without sending keys -> existing keys must be preserved
+  const patchRes = await apiFetch("/api/media/config", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ imageModel: "dall-e-3" }),
+  });
+  assert.equal(patchRes.status, 200);
+  const patchJson = await patchRes.json();
+  assert.equal(patchJson.config.imageModel, "dall-e-3");
+  assert.equal(patchJson.config.hasImageKey, true);
+  assert.equal(patchJson.config.hasVideoKey, true);
+
+  const getRes = await apiFetch("/api/media/config", { headers: authHeaders() });
+  assert.equal(getRes.status, 200);
+  const getText = await getRes.text();
+  assert.equal(getText.includes(imageSecret), false);
+  assert.equal(getText.includes(videoSecret), false);
+  const getJson = JSON.parse(getText);
+  assert.deepEqual(
+    Object.keys(getJson).sort(),
+    [
+      "hasImageKey",
+      "hasVideoKey",
+      "imageEndpoint",
+      "imageModel",
+      "imageProvider",
+      "videoEndpoint",
+      "videoModel",
+      "videoProvider",
+    ],
+  );
+  assert.equal(getJson.hasImageKey, true);
+  assert.equal(getJson.hasVideoKey, true);
+
+  // Explicit empty string clears only that key
+  const clearRes = await apiFetch("/api/media/config", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ imageKey: "" }),
+  });
+  assert.equal(clearRes.status, 200);
+  const clearJson = await clearRes.json();
+  assert.equal(clearJson.config.hasImageKey, false);
+  assert.equal(clearJson.config.hasVideoKey, true);
+});
+
+test("POST /api/media/generate-image saves b64_json PNG to disk and returns dataUrl", async () => {
+  // Minimal valid 1x1 PNG
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const mockImgKey = "sk-img-mock-key-abcxyz";
+  let seenAuth = "";
+
+  const mockServer = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/images/generations") {
+      seenAuth = req.headers.authorization || "";
+      let raw = "";
+      req.on("data", (chunk) => {
+        raw += chunk;
+      });
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            created: 1700000000,
+            data: [{ b64_json: pngBytes.toString("base64") }],
+          }),
+        );
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+
+  try {
+    const cfgRes = await apiFetch("/api/media/config", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        imageProvider: "custom",
+        imageEndpoint: `http://127.0.0.1:${port}/v1`,
+        imageKey: mockImgKey,
+        imageModel: "mock-image-v1",
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    const genRes = await apiFetch("/api/media/generate-image", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        prompt: "雨夜霓虹街道，电影感广角构图",
+        aspectRatio: "16:9",
+      }),
+    });
+    assert.equal(genRes.status, 200);
+    const data = await genRes.json();
+    assert.equal(seenAuth, `Bearer ${mockImgKey}`);
+    assert.equal(data.mimeType, "image/png");
+    assert.equal(data.provider, "custom");
+    assert.equal(data.model, "mock-image-v1");
+    assert.ok(data.dataUrl.startsWith("data:image/png;base64,"));
+    assert.equal(typeof data.id, "string");
+    assert.equal(typeof data.createdAt, "number");
+    assert.ok(fs.existsSync(data.filePath));
+    assert.deepEqual(fs.readFileSync(data.filePath), pngBytes);
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+test("POST /api/media/generate-video + GET /api/media/video-status/:jobId downloads MP4 on completion", async () => {
+  const fakeMp4 = Buffer.from([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,
+  ]);
+  const mockVidKey = "sk-vid-mock-key-xyz123";
+  let port = 0;
+
+  const mockServer = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/videos/generations") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "job-mock-42", status: "queued" }));
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v1/videos/generations/job-mock-42") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "job-mock-42",
+          status: "completed",
+          video_url: `http://127.0.0.1:${port}/files/job-mock-42.mp4`,
+        }),
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/files/job-mock-42.mp4") {
+      res.writeHead(200, { "Content-Type": "video/mp4" });
+      res.end(fakeMp4);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  port = mockServer.address().port;
+
+  try {
+    await apiFetch("/api/media/config", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        videoProvider: "custom",
+        videoEndpoint: `http://127.0.0.1:${port}/v1`,
+        videoKey: mockVidKey,
+        videoModel: "mock-video-v1",
+      }),
+    });
+
+    const submitRes = await apiFetch("/api/media/generate-video", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        prompt: "推进镜头穿过雨中霓虹小巷",
+        durationSec: 5,
+        aspectRatio: "16:9",
+      }),
+    });
+    assert.equal(submitRes.status, 200);
+    const job = await submitRes.json();
+    assert.equal(job.jobId, "job-mock-42");
+    assert.equal(job.status, "queued");
+
+    const statusRes = await apiFetch("/api/media/video-status/job-mock-42", {
+      headers: authHeaders(),
+    });
+    assert.equal(statusRes.status, 200);
+    const completed = await statusRes.json();
+    assert.equal(completed.jobId, "job-mock-42");
+    assert.equal(completed.status, "completed");
+    assert.ok(completed.filePath.endsWith("job-mock-42.mp4"));
+    assert.ok(fs.existsSync(completed.filePath));
+    assert.deepEqual(fs.readFileSync(completed.filePath), fakeMp4);
+
+    // Ensure persisted job map does not leak videoKey
+    const jobsFile = path.join(dataDir, "generated-media", "video-jobs.json");
+    assert.ok(fs.existsSync(jobsFile));
+    assert.equal(fs.readFileSync(jobsFile, "utf8").includes(mockVidKey), false);
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+test("POST /api/agent/run executes 5-stage pipeline with auto-rework loop and accumulates usage", async () => {
+  let scriptCalls = 0;
+  let reviewCalls = 0;
+
+  const sendCompletionSse = (res, contentObj, usage) => {
+    const content = JSON.stringify(contentObj);
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+    });
+    const chunks = [
+      {
+        id: "chatcmpl-agent",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "mock-model",
+        choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+      },
+      {
+        id: "chatcmpl-agent",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "mock-model",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage,
+      },
+    ];
+    for (const chunk of chunks) {
+      res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    }
+    res.write("data: [DONE]\n\n");
+    res.end();
+  };
+
+  const mockServer = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(body);
+        const sysMsg =
+          parsed.messages?.find((m) => m.role === "system")?.content || "";
+
+        if (sysMsg.includes("电影编剧")) {
+          scriptCalls += 1;
+          sendCompletionSse(
+            res,
+            {
+              title: `雨夜来信 v${scriptCalls}`,
+              logline: "一封来自十年前的信件改变了两个人的命运。",
+              synopsis: "雨夜旧书店中，陈默收到神秘信封。",
+              scenes: [
+                {
+                  sceneNumber: 1,
+                  heading: "内景 旧书店 夜",
+                  location: "旧书店",
+                  timeOfDay: "夜",
+                  action: "陈默拆开信封，眼神凝固。",
+                  dialogue: "这字迹……不可能。",
+                },
+              ],
+            },
+            { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+          );
+          return;
+        }
+
+        if (sysMsg.includes("审片专家")) {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            sendCompletionSse(
+              res,
+              {
+                score: 72,
+                summary: "冲突偏弱，需要加强悬念钩子。",
+                issues: ["开场节奏偏缓"],
+                suggestions: ["增加倒计时压力与环境音效"],
+              },
+              { prompt_tokens: 5, completion_tokens: 10, total_tokens: 15 },
+            );
+          } else {
+            sendCompletionSse(
+              res,
+              {
+                score: 92,
+                summary: "修订后节奏紧凑，视听张力强。",
+                issues: [],
+                suggestions: [],
+              },
+              { prompt_tokens: 5, completion_tokens: 10, total_tokens: 15 },
+            );
+          }
+          return;
+        }
+
+        if (sysMsg.includes("美术指导")) {
+          sendCompletionSse(
+            res,
+            {
+              characters: [
+                { name: "陈默", role: "主角", appearance: "旧风衣", personality: "克制" },
+              ],
+              scenes: [{ name: "旧书店", atmosphere: "潮湿暖黄", visualDetails: "堆满旧书" }],
+              props: [{ name: "牛皮纸信封", significance: "线索", description: "泛黄火漆印" }],
+            },
+            { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          );
+          return;
+        }
+
+        if (sysMsg.includes("分镜导演")) {
+          sendCompletionSse(
+            res,
+            {
+              shots: [
+                {
+                  shotNumber: 1,
+                  sceneNumber: 1,
+                  durationSec: 4,
+                  camera: "特写缓慢推进",
+                  visual: "雨滴滑落橱窗，信封置于台灯下",
+                  dialogue: "",
+                  sound: "雨声与钟表滴答",
+                },
+              ],
+            },
+            { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+          );
+          return;
+        }
+
+        sendCompletionSse(
+          res,
+          {
+            prompts: [
+              {
+                shotNumber: 1,
+                imagePrompt: "rainy old bookstore window, warm desk lamp, envelope, cinematic",
+                videoPrompt: "slow push-in shot through rain-streaked glass",
+                negativePrompt: "blurry, watermark",
+                aspectRatio: "16:9",
+              },
+            ],
+          },
+          { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+        );
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+
+  try {
+    await apiFetch("/api/auth/apikey", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        provider: "custom",
+        apiKey: "",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: "mock-model",
+      }),
+    });
+
+    const runRes = await apiFetch("/api/agent/run", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        runId: "run-rework-1",
+        provider: "custom",
+        modelId: "mock-model",
+        brief: "写一部雨夜悬疑短片",
+        reviewThreshold: 85,
+        maxReworkRounds: 2,
+      }),
+    });
+    assert.equal(runRes.status, 200);
+    assert.ok(runRes.headers.get("content-type")?.includes("text/event-stream"));
+
+    const raw = await runRes.text();
+    const events = raw
+      .split("\n\n")
+      .map((f) => f.trim())
+      .filter((f) => f.startsWith("data: "))
+      .map((f) => JSON.parse(f.slice("data: ".length)));
+
+    const types = events.map((e) => e.type);
+    assert.equal(types[0], "run_start");
+    assert.ok(types.includes("stage_rework"), `expected stage_rework in ${types}`);
+    assert.equal(types[types.length - 1], "run_done");
+
+    const reworkEvt = events.find((e) => e.type === "stage_rework");
+    assert.equal(reworkEvt.stage, "script");
+    assert.equal(reworkEvt.score, 72);
+    assert.equal(reworkEvt.threshold, 85);
+    assert.equal(reworkEvt.attempt, 2);
+
+    const doneEvt = events[events.length - 1];
+    assert.equal(scriptCalls, 2);
+    assert.equal(reviewCalls, 2);
+    assert.equal(doneEvt.artifacts.script.title, "雨夜来信 v2");
+    assert.equal(doneEvt.artifacts.review.score, 92);
+    assert.ok(doneEvt.artifacts.assets);
+    assert.ok(doneEvt.artifacts.storyboard);
+    assert.ok(doneEvt.artifacts.mediaPrompts);
+    // 2 script (30*2=60) + 2 review (15*2=30) + assets (20) + storyboard (20) + media_prompts (20) = 150
+    assert.equal(doneEvt.totalUsage.totalTokens, 150);
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+test("POST /api/agent/run supports pauseForApproval + approve + abort", async () => {
+  const mockServer = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+      });
+      res.write(
+        `data: ${JSON.stringify({
+          id: "chatcmpl-approve",
+          object: "chat.completion.chunk",
+          created: 1700000000,
+          model: "mock-model",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                content: JSON.stringify({
+                  title: "测试剧本",
+                  logline: "l",
+                  synopsis: "s",
+                  scenes: [],
+                }),
+              },
+              finish_reason: null,
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: "chatcmpl-approve",
+          object: "chat.completion.chunk",
+          created: 1700000000,
+          model: "mock-model",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+
+  try {
+    await apiFetch("/api/auth/apikey", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        provider: "custom",
+        apiKey: "",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: "mock-model",
+      }),
+    });
+
+    const runRes = await apiFetch("/api/agent/run", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        runId: "run-abort-1",
+        provider: "custom",
+        modelId: "mock-model",
+        stages: ["script", "assets"],
+        pauseForApproval: true,
+      }),
+    });
+    assert.equal(runRes.status, 200);
+
+    const reader = runRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const events = [];
+    let abortedSent = false;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+      for (const frame of frames) {
+        const trimmed = frame.trim();
+        if (!trimmed.startsWith("data: ")) continue;
+        const evt = JSON.parse(trimmed.slice("data: ".length));
+        events.push(evt);
+        if (evt.type === "stage_awaiting_approval" && !abortedSent) {
+          abortedSent = true;
+          const abortRes = await apiFetch("/api/agent/abort/run-abort-1", {
+            method: "POST",
+            headers: authHeaders(),
+          });
+          assert.equal(abortRes.status, 200);
+          assert.deepEqual(await abortRes.json(), { ok: true, aborted: true });
+        }
+      }
+    }
+
+    assert.equal(abortedSent, true);
+    const last = events[events.length - 1];
+    assert.equal(last.type, "run_aborted");
+    assert.equal(last.stage, "script");
+    assert.equal(last.partialArtifacts.script.title, "测试剧本");
+
+    // Also test unknown abort returns aborted: false
+    const unknownAbort = await apiFetch("/api/agent/abort/does-not-exist", {
+      method: "POST",
+      headers: authHeaders(),
+    });
+    assert.equal(unknownAbort.status, 200);
+    assert.deepEqual(await unknownAbort.json(), { ok: true, aborted: false });
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+test("POST /api/agent/approve/:runId rejects with feedback to rerun stage then approves to finish", async () => {
+  let scriptAttempts = 0;
+  let lastUserPrompt = "";
+
+  const mockServer = http.createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      let body = "";
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(body);
+        const userMsg = parsed.messages?.find((m) => m.role === "user")?.content || "";
+        lastUserPrompt = typeof userMsg === "string" ? userMsg : JSON.stringify(userMsg);
+        scriptAttempts += 1;
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-approve-2",
+            object: "chat.completion.chunk",
+            created: 1700000000,
+            model: "mock-model",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    title: `修订版 v${scriptAttempts}`,
+                    logline: "l",
+                    synopsis: "s",
+                    scenes: [],
+                  }),
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-approve-2",
+            object: "chat.completion.chunk",
+            created: 1700000000,
+            model: "mock-model",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: { prompt_tokens: 4, completion_tokens: 6, total_tokens: 10 },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+
+  try {
+    await apiFetch("/api/auth/apikey", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        provider: "custom",
+        apiKey: "",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: "mock-model",
+      }),
+    });
+
+    const runRes = await apiFetch("/api/agent/run", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        runId: "run-approve-1",
+        provider: "custom",
+        modelId: "mock-model",
+        stages: ["script"],
+        pauseForApproval: true,
+      }),
+    });
+    assert.equal(runRes.status, 200);
+
+    const reader = runRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const events = [];
+    let awaitingCount = 0;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+      for (const frame of frames) {
+        const trimmed = frame.trim();
+        if (!trimmed.startsWith("data: ")) continue;
+        const evt = JSON.parse(trimmed.slice("data: ".length));
+        events.push(evt);
+        if (evt.type === "stage_awaiting_approval") {
+          awaitingCount += 1;
+          const approveRes = await apiFetch("/api/agent/approve/run-approve-1", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(
+              awaitingCount === 1
+                ? { approved: false, feedback: "加强结尾反转" }
+                : { approved: true },
+            ),
+          });
+          assert.equal(approveRes.status, 200);
+          assert.deepEqual(await approveRes.json(), { ok: true });
+        }
+      }
+    }
+
+    assert.equal(awaitingCount, 2);
+    assert.equal(scriptAttempts, 2);
+    assert.ok(lastUserPrompt.includes("加强结尾反转"));
+    const last = events[events.length - 1];
+    assert.equal(last.type, "run_done");
+    assert.equal(last.artifacts.script.title, "修订版 v2");
+    assert.equal(last.totalUsage.totalTokens, 20);
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
+test("POST /api/media/generate-image returns clear Chinese error when unconfigured", async () => {
+  await apiFetch("/api/media/config", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      imageProvider: "openai",
+      imageEndpoint: "",
+      imageKey: "",
+    }),
+  });
+  const res = await apiFetch("/api/media/generate-image", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ prompt: "海边灯塔" }),
+  });
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.ok(body.error.includes("尚未配置图像生成"));
+});

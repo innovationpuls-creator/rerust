@@ -6,6 +6,8 @@ import {
   streamSimple,
 } from "@mariozechner/pi-ai";
 import { AuthStore, isValidThinkingLevel } from "./auth-store.mjs";
+import { AgentPipelineManager } from "./agent-pipeline.mjs";
+import { MediaGenerator } from "./media-gen.mjs";
 import { OAuthSessionManager } from "./oauth.mjs";
 import {
   CUSTOM_PROVIDER_ID,
@@ -30,6 +32,8 @@ const TOKEN_DIGEST = createHash("sha256").update(TOKEN, "utf8").digest();
 
 const authStore = new AuthStore();
 const oauthManager = new OAuthSessionManager(authStore);
+const mediaGenerator = new MediaGenerator(authStore);
+const agentPipeline = new AgentPipelineManager(authStore);
 const activeStreams = new Map();
 
 function isAuthorized(req) {
@@ -653,6 +657,123 @@ async function route(req, res) {
     return sendJson(res, 200, { ok: true, aborted: true });
   }
 
+  // --- Media configuration & real generation endpoints ---
+  if (method === "GET" && pathname === "/api/media/config") {
+    return sendJson(res, 200, authStore.getMediaConfigPublic());
+  }
+
+  if (method === "POST" && pathname === "/api/media/config") {
+    const body = await readJsonBody(req);
+    const config = authStore.saveMediaConfig(body);
+    return sendJson(res, 200, { ok: true, config });
+  }
+
+  if (method === "POST" && pathname === "/api/media/generate-image") {
+    const body = await readJsonBody(req);
+    const result = await mediaGenerator.generateImage(body);
+    return sendJson(res, 200, result);
+  }
+
+  if (method === "POST" && pathname === "/api/media/generate-video") {
+    const body = await readJsonBody(req);
+    const result = await mediaGenerator.generateVideo(body);
+    return sendJson(res, 200, result);
+  }
+
+  if (method === "GET" && pathname.startsWith("/api/media/video-status/")) {
+    const jobId = decodeURIComponent(
+      pathname.slice("/api/media/video-status/".length),
+    ).trim();
+    if (!jobId || jobId.includes("/")) {
+      return sendJson(res, 400, { error: "Invalid jobId" });
+    }
+    const status = await mediaGenerator.getVideoStatus(jobId);
+    return sendJson(res, 200, status);
+  }
+
+  // --- Pi Agentic Film Director Pipeline endpoints ---
+  if (method === "POST" && pathname === "/api/agent/run") {
+    const body = await readJsonBody(req);
+    const state = authStore.getState();
+    const provider =
+      typeof body.provider === "string" && body.provider.trim()
+        ? body.provider.trim()
+        : state.activeProvider;
+    const modelId =
+      typeof body.modelId === "string" && body.modelId.trim()
+        ? body.modelId.trim()
+        : state.activeModel;
+    if (!provider) {
+      return sendJson(res, 400, { error: "provider is required" });
+    }
+    // Validate model & credentials before switching response to SSE
+    const cred = authStore.getCredential(provider);
+    resolveModel(provider, modelId, cred, {
+      baseUrl: body.baseUrl,
+      customModel: body.customModel,
+    });
+    await resolveApiKey(provider, authStore);
+
+    const disconnectController = new AbortController();
+    let finished = false;
+    const onClose = () => {
+      if (!res.writableEnded && !finished) {
+        disconnectController.abort();
+      }
+    };
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+    res.on("close", onClose);
+
+    try {
+      await agentPipeline.runPipeline(
+        body,
+        (event) => writeSse(res, event),
+        disconnectController.signal,
+        [TOKEN],
+      );
+    } finally {
+      finished = true;
+      res.off("close", onClose);
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+    return;
+  }
+
+  if (method === "POST" && pathname.startsWith("/api/agent/approve/")) {
+    const runId = decodeURIComponent(
+      pathname.slice("/api/agent/approve/".length),
+    ).trim();
+    if (!runId || runId.includes("/")) {
+      return sendJson(res, 400, { error: "Invalid runId" });
+    }
+    const body = await readJsonBody(req);
+    if (typeof body.approved !== "boolean") {
+      return sendJson(res, 400, { error: "approved boolean is required" });
+    }
+    const result = agentPipeline.approve(runId, body.approved, body.feedback);
+    return sendJson(res, 200, result);
+  }
+
+  if (method === "POST" && pathname.startsWith("/api/agent/abort/")) {
+    const runId = decodeURIComponent(
+      pathname.slice("/api/agent/abort/".length),
+    ).trim();
+    if (!runId || runId.includes("/")) {
+      return sendJson(res, 400, { error: "Invalid runId" });
+    }
+    const result = agentPipeline.abort(runId);
+    return sendJson(res, 200, result);
+  }
+
   return sendJson(res, 404, { error: "Not found" });
 }
 
@@ -662,9 +783,10 @@ const server = http.createServer((req, res) => {
       typeof err?.status === "number" && err.status >= 400 && err.status < 600
         ? err.status
         : 500;
+    const mediaCfg = authStore.getMediaConfig();
     const message = sanitizeSecret(
       err instanceof Error ? err.message : String(err),
-      [TOKEN],
+      [TOKEN, mediaCfg.imageKey, mediaCfg.videoKey].filter(Boolean),
     );
     if (res.headersSent) {
       if (!res.writableEnded) {
@@ -686,6 +808,7 @@ function shutdown() {
     controller.abort();
   }
   activeStreams.clear();
+  agentPipeline.abortAll();
   oauthManager.abortAll();
 
   const forceExit = setTimeout(() => process.exit(0), 2000);

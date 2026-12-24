@@ -24,6 +24,44 @@ function defaultDataDir() {
   return path.join(os.homedir(), ".cineforge", "pi-engine");
 }
 
+function defaultMediaConfig() {
+  return {
+    imageProvider: "openai",
+    imageEndpoint: "",
+    imageKey: "",
+    imageModel: "",
+    videoProvider: "openai",
+    videoEndpoint: "",
+    videoKey: "",
+    videoModel: "",
+  };
+}
+
+function normalizeMediaConfig(raw) {
+  const base = defaultMediaConfig();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return base;
+  }
+  const fields = [
+    "imageProvider",
+    "imageEndpoint",
+    "imageKey",
+    "imageModel",
+    "videoProvider",
+    "videoEndpoint",
+    "videoKey",
+    "videoModel",
+  ];
+  for (const field of fields) {
+    if (typeof raw[field] === "string") {
+      base[field] = raw[field].trim();
+    }
+  }
+  if (!base.imageProvider) base.imageProvider = "openai";
+  if (!base.videoProvider) base.videoProvider = "openai";
+  return base;
+}
+
 function defaultState() {
   return {
     activeProvider: null,
@@ -31,6 +69,7 @@ function defaultState() {
     thinkingLevel: "medium",
     temperature: null,
     credentials: {},
+    mediaConfig: defaultMediaConfig(),
   };
 }
 
@@ -71,6 +110,7 @@ function normalizeState(raw) {
       }
     }
   }
+  base.mediaConfig = normalizeMediaConfig(raw.mediaConfig);
   return base;
 }
 
@@ -131,7 +171,60 @@ export class AuthStore {
       credentials: Object.fromEntries(
         Object.entries(this.state.credentials).map(([k, v]) => [k, { ...v }]),
       ),
+      mediaConfig: { ...this.state.mediaConfig },
     };
+  }
+
+  getMediaConfig() {
+    return { ...normalizeMediaConfig(this.state.mediaConfig) };
+  }
+
+  getMediaConfigPublic() {
+    const cfg = normalizeMediaConfig(this.state.mediaConfig);
+    return {
+      imageProvider: cfg.imageProvider,
+      imageEndpoint: cfg.imageEndpoint,
+      imageModel: cfg.imageModel,
+      hasImageKey: Boolean(cfg.imageKey),
+      videoProvider: cfg.videoProvider,
+      videoEndpoint: cfg.videoEndpoint,
+      videoModel: cfg.videoModel,
+      hasVideoKey: Boolean(cfg.videoKey),
+    };
+  }
+
+  saveMediaConfig(patch = {}) {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      return this.getMediaConfigPublic();
+    }
+    const next = this.getState();
+    const current = normalizeMediaConfig(next.mediaConfig);
+    const updated = { ...current };
+
+    for (const field of [
+      "imageProvider",
+      "imageEndpoint",
+      "imageModel",
+      "videoProvider",
+      "videoEndpoint",
+      "videoModel",
+    ]) {
+      if (patch[field] !== undefined && typeof patch[field] === "string") {
+        updated[field] = patch[field].trim();
+      }
+    }
+
+    // Preserve existing keys when omitted/undefined; clear only on explicit ""
+    if (patch.imageKey !== undefined && typeof patch.imageKey === "string") {
+      updated.imageKey = patch.imageKey.trim();
+    }
+    if (patch.videoKey !== undefined && typeof patch.videoKey === "string") {
+      updated.videoKey = patch.videoKey.trim();
+    }
+
+    next.mediaConfig = normalizeMediaConfig(updated);
+    this._save(next);
+    return this.getMediaConfigPublic();
   }
 
   getCredential(provider) {
