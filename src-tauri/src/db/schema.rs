@@ -198,6 +198,29 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
+        CREATE TABLE IF NOT EXISTS pi_usage_logs (
+          id TEXT PRIMARY KEY,
+          session_key TEXT,
+          provider TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          cost_usd REAL NOT NULL DEFAULT 0.0,
+          stop_reason TEXT,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS pi_contexts (
+          session_key TEXT PRIMARY KEY,
+          provider TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          context_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
         -- Foreign key, timestamp, and auth lookup indexes
         CREATE INDEX IF NOT EXISTS idx_projects_updated_at
           ON projects(updated_at DESC);
@@ -243,6 +266,15 @@ pub fn create_tables(conn: &Connection) -> Result<(), Box<dyn std::error::Error>
           ON users(token);
         CREATE INDEX IF NOT EXISTS idx_users_email
           ON users(email);
+
+        CREATE INDEX IF NOT EXISTS idx_pi_usage_logs_created_at
+          ON pi_usage_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_pi_usage_logs_provider
+          ON pi_usage_logs(provider);
+        CREATE INDEX IF NOT EXISTS idx_pi_usage_logs_session_key
+          ON pi_usage_logs(session_key);
+        CREATE INDEX IF NOT EXISTS idx_pi_contexts_updated_at
+          ON pi_contexts(updated_at DESC);
         ",
     )?;
 

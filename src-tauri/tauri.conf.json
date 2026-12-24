@@ -1,13 +1,13 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicedoc/tauri/HEAD/tooling/cli/config.schema.json",
   "productName": "CineForge",
-  "version": "2.1.1",
+  "version": "3.0.0",
   "identifier": "com.cineforge.desktop",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npx serve -s dist -l 5173",
-    "beforeBuildCommand": ""
+    "beforeDevCommand": "npm run dev:web",
+    "beforeBuildCommand": "npm run build:web"
   },
   "app": {
     "windows": [
@@ -34,6 +34,9 @@
       "icons/icon.icns",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "../pi-engine": "pi-engine"
+    }
   }
 }

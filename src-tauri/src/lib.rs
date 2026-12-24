@@ -1,5 +1,6 @@
 pub mod db;
 pub mod llm;
+pub mod pi_sidecar;
 pub mod services;
 pub mod utils;
 
@@ -8,6 +9,7 @@ use tauri::Manager;
 
 mod cmd {
     use crate::db::crud;
+    use crate::pi_sidecar::{self, PiSidecar};
     use crate::services::{self, screenplay, screenplay_store};
     use futures::StreamExt;
     use rusqlite::Connection;
@@ -16,6 +18,7 @@ mod cmd {
     use tauri_plugin_dialog::DialogExt;
 
     type DbState = Arc<Mutex<Connection>>;
+    type PiState = Arc<PiSidecar>;
 
     const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
     const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
@@ -1273,6 +1276,370 @@ mod cmd {
         screenplay::generate_checkpoint_async(settings_json, &pid, &trigger).await
     }
 
+    // ── Pi AI Sidecar ──
+
+    pub(crate) async fn import_legacy_settings_impl(
+        db: &DbState,
+        pi: &PiState,
+        only_if_empty: bool,
+    ) -> Result<serde_json::Value, String> {
+        let settings = with_db(db, crud::get_app_settings)?;
+        let api_key = settings.text_key.trim().to_string();
+        if api_key.is_empty() {
+            return Ok(serde_json::json!({
+                "imported": false,
+                "reason": "no_legacy_key",
+            }));
+        }
+
+        if only_if_empty {
+            let auth_status = pi.get_json("/api/auth/status").await?;
+            let has_connected = auth_status
+                .get("providers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .any(|p| p.get("connected").and_then(|c| c.as_bool()) == Some(true))
+                })
+                .unwrap_or(false);
+            if has_connected {
+                return Ok(serde_json::json!({
+                    "imported": false,
+                    "reason": "already_configured",
+                }));
+            }
+        }
+
+        let endpoint = settings.text_endpoint.trim().to_string();
+        let model = settings.text_model.trim().to_string();
+        let provider = pi_sidecar::map_legacy_provider(&endpoint);
+
+        let mut key_payload = serde_json::json!({
+            "provider": provider,
+            "apiKey": api_key,
+        });
+        if provider == "custom" && !endpoint.is_empty() {
+            key_payload["baseUrl"] = serde_json::Value::String(endpoint);
+        }
+        if !model.is_empty() {
+            key_payload["defaultModel"] = serde_json::Value::String(model.clone());
+        }
+
+        pi.post_json("/api/auth/apikey", &key_payload).await?;
+
+        if !model.is_empty() {
+            let _ = pi
+                .post_json(
+                    "/api/auth/defaults",
+                    &serde_json::json!({
+                        "activeProvider": provider,
+                        "activeModel": model,
+                    }),
+                )
+                .await;
+        }
+
+        Ok(serde_json::json!({
+            "imported": true,
+            "provider": provider,
+            "model": model,
+        }))
+    }
+
+    #[tauri::command]
+    pub fn pi_status(pi_state: State<'_, PiState>) -> serde_json::Value {
+        pi_state.status()
+    }
+
+    #[tauri::command]
+    pub async fn pi_list_providers(pi_state: State<'_, PiState>) -> Result<serde_json::Value, String> {
+        pi_state.get_json("/api/providers").await
+    }
+
+    #[tauri::command]
+    pub async fn pi_list_models(
+        pi_state: State<'_, PiState>,
+        provider: String,
+    ) -> Result<serde_json::Value, String> {
+        let encoded = pi_sidecar::url_encode_component(provider.trim());
+        pi_state
+            .get_json(&format!("/api/models?provider={}", encoded))
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn pi_get_auth_status(
+        pi_state: State<'_, PiState>,
+    ) -> Result<serde_json::Value, String> {
+        pi_state.get_json("/api/auth/status").await
+    }
+
+    #[tauri::command]
+    pub async fn pi_save_api_key(
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        pi_state.post_json("/api/auth/apikey", &payload).await
+    }
+
+    #[tauri::command]
+    pub async fn pi_remove_auth(
+        pi_state: State<'_, PiState>,
+        provider: String,
+    ) -> Result<serde_json::Value, String> {
+        let encoded = pi_sidecar::url_encode_component(provider.trim());
+        pi_state
+            .delete_json(&format!("/api/auth/{}", encoded))
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn pi_save_defaults(
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        pi_state.post_json("/api/auth/defaults", &payload).await
+    }
+
+    #[tauri::command]
+    pub async fn pi_test_provider(
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        pi_state.post_json("/api/auth/test", &payload).await
+    }
+
+    #[tauri::command]
+    pub async fn pi_oauth_start(
+        pi_state: State<'_, PiState>,
+        provider: String,
+    ) -> Result<serde_json::Value, String> {
+        pi_state
+            .post_json(
+                "/api/oauth/start",
+                &serde_json::json!({ "provider": provider }),
+            )
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn pi_oauth_status(
+        pi_state: State<'_, PiState>,
+        session_id: String,
+    ) -> Result<serde_json::Value, String> {
+        let encoded = pi_sidecar::url_encode_component(session_id.trim());
+        pi_state
+            .get_json(&format!("/api/oauth/status/{}", encoded))
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn pi_oauth_submit(
+        pi_state: State<'_, PiState>,
+        session_id: String,
+        input: String,
+    ) -> Result<serde_json::Value, String> {
+        let encoded = pi_sidecar::url_encode_component(session_id.trim());
+        pi_state
+            .post_json(
+                &format!("/api/oauth/submit/{}", encoded),
+                &serde_json::json!({ "input": input }),
+            )
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn pi_stream_generate(
+        app: AppHandle,
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let session_key = payload
+            .get("sessionKey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let provider = payload
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let model_id = payload
+            .get("modelId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut terminal_event: Option<serde_json::Value> = None;
+        let app_for_emit = app.clone();
+
+        pi_state
+            .stream_sse("/api/stream", &payload, |event| {
+                if let Some(ev_type) = event.get("type").and_then(|v| v.as_str()) {
+                    if matches!(ev_type, "done" | "aborted" | "error") {
+                        terminal_event = Some(event.clone());
+                    }
+                }
+                app_for_emit.emit("pi:stream-event", &event).ok();
+            })
+            .await?;
+
+        let Some(final_event) = terminal_event else {
+            return Err("Pi stream ended without terminal event".to_string());
+        };
+
+        let ev_type = final_event
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        match ev_type {
+            "done" => {
+                let effective_provider = final_event
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&provider)
+                    .to_string();
+                let effective_model = final_event
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&model_id)
+                    .to_string();
+                let usage = final_event
+                    .get("usage")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let stop_reason = final_event
+                    .get("stopReason")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let context_opt = final_event
+                    .get("context")
+                    .filter(|v| !v.is_null())
+                    .cloned();
+
+                let db_res = with_db(&state, |conn| {
+                    if let Err(e) = crud::record_pi_usage(
+                        conn,
+                        session_key.as_deref(),
+                        &effective_provider,
+                        &effective_model,
+                        &usage,
+                        stop_reason.as_deref(),
+                    ) {
+                        log::warn!("Failed to persist Pi usage log: {}", e);
+                    }
+                    if let (Some(sk), Some(ctx)) = (session_key.as_deref(), context_opt.as_ref()) {
+                        if let Err(e) = crud::save_pi_context(
+                            conn,
+                            sk,
+                            &effective_provider,
+                            &effective_model,
+                            ctx,
+                        ) {
+                            log::warn!("Failed to persist Pi context: {}", e);
+                        }
+                    }
+                });
+                if let Err(e) = db_res {
+                    log::warn!("Failed to lock DB for Pi persistence: {}", e);
+                }
+
+                Ok(final_event)
+            }
+            "aborted" => {
+                if let (Some(sk), Some(ctx)) = (
+                    session_key.as_deref(),
+                    final_event.get("context").filter(|v| !v.is_null()),
+                ) {
+                    let effective_provider = final_event
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&provider);
+                    let effective_model = final_event
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&model_id);
+                    if let Err(e) = with_db(&state, |conn| {
+                        if let Err(err) = crud::save_pi_context(
+                            conn,
+                            sk,
+                            effective_provider,
+                            effective_model,
+                            ctx,
+                        ) {
+                            log::warn!("Failed to persist aborted Pi context: {}", err);
+                        }
+                    }) {
+                        log::warn!("Failed to lock DB for aborted Pi context: {}", e);
+                    }
+                }
+                Ok(final_event)
+            }
+            "error" => {
+                let msg = final_event
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Pi generation error");
+                Err(msg.to_string())
+            }
+            _ => Ok(final_event),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn pi_abort_stream(
+        pi_state: State<'_, PiState>,
+        request_id: String,
+    ) -> Result<serde_json::Value, String> {
+        pi_state
+            .post_json(
+                "/api/abort",
+                &serde_json::json!({ "requestId": request_id }),
+            )
+            .await
+    }
+
+    #[tauri::command]
+    pub fn pi_get_usage_summary(state: State<'_, DbState>) -> Result<serde_json::Value, String> {
+        with_db(&state, crud::get_pi_usage_summary)
+    }
+
+    #[tauri::command]
+    pub fn pi_get_context(
+        state: State<'_, DbState>,
+        session_key: String,
+    ) -> Result<Option<serde_json::Value>, String> {
+        with_db(&state, |c| crud::get_pi_context(c, &session_key))
+    }
+
+    #[tauri::command]
+    pub fn pi_save_context(
+        state: State<'_, DbState>,
+        session_key: String,
+        provider: String,
+        model_id: String,
+        context: serde_json::Value,
+    ) -> Result<(), String> {
+        with_db(&state, |c| {
+            crud::save_pi_context(c, &session_key, &provider, &model_id, &context)
+        })?
+    }
+
+    #[tauri::command]
+    pub async fn pi_import_legacy_settings(
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+    ) -> Result<serde_json::Value, String> {
+        import_legacy_settings_impl(state.inner(), pi_state.inner(), false).await
+    }
+
     // ── File dialogs ──
 
     #[tauri::command]
@@ -1421,7 +1788,7 @@ pub fn run() {
         log::error!("CineForge unhandled panic: {}", panic_info);
     }));
 
-    tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
@@ -1434,8 +1801,43 @@ pub fn run() {
             }
 
             let conn = db::init_database(&db_path)?;
-            app.manage(Arc::new(Mutex::new(conn)));
+            let db_state = Arc::new(Mutex::new(conn));
+            app.manage(db_state.clone());
             app.manage(Mutex::<Option<String>>::new(None));
+
+            let resource_dir = app.path().resource_dir().ok();
+            let sidecar = Arc::new(pi_sidecar::PiSidecar::new(app_data.clone(), resource_dir));
+            app.manage(sidecar.clone());
+
+            // Non-blocking background startup + one-time legacy key auto-migration
+            tauri::async_runtime::spawn(async move {
+                let start_res = tokio::task::spawn_blocking({
+                    let s = sidecar.clone();
+                    move || s.start()
+                })
+                .await;
+
+                match start_res {
+                    Ok(Ok(())) => {
+                        match cmd::import_legacy_settings_impl(&db_state, &sidecar, true).await {
+                            Ok(result) => {
+                                if result.get("imported").and_then(|v| v.as_bool()) == Some(true) {
+                                    log::info!("Auto-migrated legacy text API settings: {}", result);
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("Legacy API key auto-migration skipped: {}", e);
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("Pi sidecar background startup failed (non-fatal): {}", e);
+                    }
+                    Err(e) => {
+                        log::warn!("Pi sidecar startup task panicked (non-fatal): {}", e);
+                    }
+                }
+            });
 
             // Initialize screenplay projects directory
             services::screenplay_store::init_projects_dir(&app_data);
@@ -1520,11 +1922,42 @@ pub fn run() {
             cmd::screenplay_set_step_selection,
             cmd::screenplay_get_checkpoint,
             cmd::screenplay_regenerate_checkpoint,
+            cmd::pi_status,
+            cmd::pi_list_providers,
+            cmd::pi_list_models,
+            cmd::pi_get_auth_status,
+            cmd::pi_save_api_key,
+            cmd::pi_remove_auth,
+            cmd::pi_save_defaults,
+            cmd::pi_test_provider,
+            cmd::pi_oauth_start,
+            cmd::pi_oauth_status,
+            cmd::pi_oauth_submit,
+            cmd::pi_stream_generate,
+            cmd::pi_abort_stream,
+            cmd::pi_get_usage_summary,
+            cmd::pi_get_context,
+            cmd::pi_save_context,
+            cmd::pi_import_legacy_settings,
             cmd::select_text_file,
             cmd::select_image_file,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running CineForge");
+        .build(tauri::generate_context!())
+    {
+        Ok(app) => app,
+        Err(e) => {
+            log::error!("error while building CineForge: {}", e);
+            return;
+        }
+    };
+
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(sidecar) = app_handle.try_state::<Arc<pi_sidecar::PiSidecar>>() {
+                sidecar.shutdown();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

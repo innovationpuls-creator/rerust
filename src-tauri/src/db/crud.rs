@@ -2588,6 +2588,224 @@ pub fn run_asset_extraction(conn: &Connection, input: &serde_json::Value) -> Res
     run_async(crate::services::asset_extraction::run_asset_extraction(conn, &task_id))
 }
 
+// ── Pi AI Usage Logs & Cross-Provider Contexts ──
+
+fn value_as_i64(val: Option<&serde_json::Value>) -> Option<i64> {
+    val.and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| v.as_f64().map(|f| f as i64))
+    })
+}
+
+fn value_as_f64(val: Option<&serde_json::Value>) -> Option<f64> {
+    val.and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+}
+
+pub fn record_pi_usage(
+    conn: &Connection,
+    session_key: Option<&str>,
+    provider: &str,
+    model_id: &str,
+    usage: &serde_json::Value,
+    stop_reason: Option<&str>,
+) -> Result<(), String> {
+    let clean_session = session_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_stop = stop_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let input_tokens = value_as_i64(usage.get("input").or_else(|| usage.get("inputTokens")))
+        .unwrap_or(0)
+        .max(0);
+    let output_tokens = value_as_i64(usage.get("output").or_else(|| usage.get("outputTokens")))
+        .unwrap_or(0)
+        .max(0);
+    let cache_read_tokens =
+        value_as_i64(usage.get("cacheRead").or_else(|| usage.get("cacheReadTokens")))
+            .unwrap_or(0)
+            .max(0);
+    let cache_write_tokens =
+        value_as_i64(usage.get("cacheWrite").or_else(|| usage.get("cacheWriteTokens")))
+            .unwrap_or(0)
+            .max(0);
+    let total_tokens = value_as_i64(usage.get("totalTokens").or_else(|| usage.get("total")))
+        .unwrap_or(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens)
+        .max(0);
+
+    let cost_usd = value_as_f64(usage.get("cost").and_then(|c| c.get("total")))
+        .or_else(|| value_as_f64(usage.get("costUsd")))
+        .or_else(|| value_as_f64(usage.get("cost")))
+        .unwrap_or(0.0)
+        .max(0.0);
+
+    conn.execute(
+        "INSERT INTO pi_usage_logs (
+            id, session_key, provider, model_id,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            total_tokens, cost_usd, stop_reason, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            uuid(),
+            clean_session,
+            provider.trim(),
+            model_id.trim(),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+            cost_usd,
+            clean_stop,
+            now(),
+        ],
+    )
+    .map_err(|e| format!("record_pi_usage failed: {}", e))?;
+
+    Ok(())
+}
+
+pub fn get_pi_usage_summary(conn: &Connection) -> serde_json::Value {
+    let (total_tokens, total_cost_usd): (i64, f64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0), COALESCE(SUM(cost_usd), 0.0) FROM pi_usage_logs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap_or((0, 0.0));
+
+    let by_provider: Vec<serde_json::Value> = match conn.prepare(
+        "SELECT provider,
+                COALESCE(SUM(total_tokens), 0),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cost_usd), 0.0),
+                COUNT(*)
+         FROM pi_usage_logs
+         GROUP BY provider
+         ORDER BY SUM(cost_usd) DESC, SUM(total_tokens) DESC",
+    ) {
+        Ok(mut stmt) => match stmt.query_map([], |row| {
+            Ok(serde_json::json!({
+                "provider": row.get::<_, String>(0)?,
+                "totalTokens": row.get::<_, i64>(1)?,
+                "inputTokens": row.get::<_, i64>(2)?,
+                "outputTokens": row.get::<_, i64>(3)?,
+                "costUsd": row.get::<_, f64>(4)?,
+                "requests": row.get::<_, i64>(5)?,
+            }))
+        }) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(e) => {
+                log::error!("get_pi_usage_summary by_provider query failed: {}", e);
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            log::error!("get_pi_usage_summary by_provider prepare failed: {}", e);
+            Vec::new()
+        }
+    };
+
+    let recent_logs: Vec<serde_json::Value> = match conn.prepare(
+        "SELECT id, session_key, provider, model_id,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                total_tokens, cost_usd, stop_reason, created_at
+         FROM pi_usage_logs
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 30",
+    ) {
+        Ok(mut stmt) => match stmt.query_map([], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "sessionKey": row.get::<_, Option<String>>(1)?,
+                "provider": row.get::<_, String>(2)?,
+                "modelId": row.get::<_, String>(3)?,
+                "inputTokens": row.get::<_, i64>(4)?,
+                "outputTokens": row.get::<_, i64>(5)?,
+                "cacheReadTokens": row.get::<_, i64>(6)?,
+                "cacheWriteTokens": row.get::<_, i64>(7)?,
+                "totalTokens": row.get::<_, i64>(8)?,
+                "costUsd": row.get::<_, f64>(9)?,
+                "stopReason": row.get::<_, Option<String>>(10)?,
+                "createdAt": row.get::<_, String>(11)?,
+            }))
+        }) {
+            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+            Err(e) => {
+                log::error!("get_pi_usage_summary recent_logs query failed: {}", e);
+                Vec::new()
+            }
+        },
+        Err(e) => {
+            log::error!("get_pi_usage_summary recent_logs prepare failed: {}", e);
+            Vec::new()
+        }
+    };
+
+    serde_json::json!({
+        "totalTokens": total_tokens,
+        "totalCostUsd": total_cost_usd,
+        "byProvider": by_provider,
+        "recentLogs": recent_logs,
+    })
+}
+
+pub fn save_pi_context(
+    conn: &Connection,
+    session_key: &str,
+    provider: &str,
+    model_id: &str,
+    context: &serde_json::Value,
+) -> Result<(), String> {
+    let key = session_key.trim();
+    if key.is_empty() {
+        return Err("session_key cannot be empty".to_string());
+    }
+    let context_json = serde_json::to_string(context)
+        .map_err(|e| format!("Failed to serialize pi context: {}", e))?;
+    conn.execute(
+        "INSERT INTO pi_contexts (session_key, provider, model_id, context_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_key) DO UPDATE SET
+           provider = excluded.provider,
+           model_id = excluded.model_id,
+           context_json = excluded.context_json,
+           updated_at = excluded.updated_at",
+        params![key, provider.trim(), model_id.trim(), context_json, now()],
+    )
+    .map_err(|e| format!("save_pi_context failed: {}", e))?;
+    Ok(())
+}
+
+pub fn get_pi_context(conn: &Connection, session_key: &str) -> Option<serde_json::Value> {
+    let key = session_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    conn.query_row(
+        "SELECT session_key, provider, model_id, context_json, updated_at
+         FROM pi_contexts
+         WHERE session_key = ?1",
+        params![key],
+        |row| {
+            let raw_ctx: String = row.get(3)?;
+            let context =
+                serde_json::from_str::<serde_json::Value>(&raw_ctx).unwrap_or(serde_json::Value::Null);
+            Ok(serde_json::json!({
+                "sessionKey": row.get::<_, String>(0)?,
+                "provider": row.get::<_, String>(1)?,
+                "modelId": row.get::<_, String>(2)?,
+                "context": context,
+                "updatedAt": row.get::<_, String>(4)?,
+            }))
+        },
+    )
+    .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3667,5 +3885,112 @@ mod tests {
 
         let done_qc = run_quality_check(&conn, &draft.task_id);
         assert!(done_qc["score"].as_i64().unwrap() > failed_qc["score"].as_i64().unwrap());
+    }
+
+    #[test]
+    fn pi_usage_logs_record_and_summary() {
+        let conn = setup_memory_db();
+
+        let empty = get_pi_usage_summary(&conn);
+        assert_eq!(empty["totalTokens"], 0);
+        assert_eq!(empty["totalCostUsd"], 0.0);
+        assert_eq!(empty["byProvider"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["recentLogs"].as_array().unwrap().len(), 0);
+
+        record_pi_usage(
+            &conn,
+            Some("screenplay:p1:step1"),
+            "anthropic",
+            "claude-sonnet-4-20250514",
+            &serde_json::json!({
+                "input": 100,
+                "output": 50,
+                "cacheRead": 20,
+                "cacheWrite": 10,
+                "totalTokens": 180,
+                "cost": { "total": 0.0125 }
+            }),
+            Some("stop"),
+        )
+        .unwrap();
+
+        record_pi_usage(
+            &conn,
+            Some("  "),
+            "deepseek",
+            "deepseek-reasoner",
+            &serde_json::json!({
+                "input": 200,
+                "output": 300,
+                "cost": { "total": 0.0025 }
+            }),
+            None,
+        )
+        .unwrap();
+
+        // Insert 32 more logs to verify recentLogs caps at 30
+        for i in 0..32 {
+            record_pi_usage(
+                &conn,
+                Some(&format!("sess-{}", i)),
+                "openai",
+                "gpt-4.1",
+                &serde_json::json!({
+                    "input": 10,
+                    "output": 5,
+                    "totalTokens": 15,
+                    "cost": { "total": 0.001 }
+                }),
+                Some("stop"),
+            )
+            .unwrap();
+        }
+
+        let summary = get_pi_usage_summary(&conn);
+        assert_eq!(summary["totalTokens"], 180 + 500 + 32 * 15);
+        let cost = summary["totalCostUsd"].as_f64().unwrap();
+        assert!((cost - 0.047).abs() < 1e-9, "unexpected total cost: {}", cost);
+        assert_eq!(summary["byProvider"].as_array().unwrap().len(), 3);
+        assert_eq!(summary["recentLogs"].as_array().unwrap().len(), 30);
+        assert_eq!(summary["recentLogs"][0]["provider"], "openai");
+        assert_eq!(summary["recentLogs"][0]["sessionKey"], "sess-31");
+    }
+
+    #[test]
+    fn pi_contexts_save_update_and_get() {
+        let conn = setup_memory_db();
+
+        assert!(get_pi_context(&conn, "missing").is_none());
+        assert!(get_pi_context(&conn, "   ").is_none());
+        assert!(save_pi_context(&conn, "  ", "openai", "gpt-4.1", &serde_json::json!({})).is_err());
+
+        let ctx1 = serde_json::json!({
+            "systemPrompt": "你是编剧",
+            "messages": [{ "role": "user", "content": "开场雨夜" }]
+        });
+        save_pi_context(&conn, "screenplay:1", "anthropic", "claude-sonnet-4-20250514", &ctx1)
+            .unwrap();
+
+        let loaded1 = get_pi_context(&conn, "screenplay:1").unwrap();
+        assert_eq!(loaded1["sessionKey"], "screenplay:1");
+        assert_eq!(loaded1["provider"], "anthropic");
+        assert_eq!(loaded1["modelId"], "claude-sonnet-4-20250514");
+        assert_eq!(loaded1["context"], ctx1);
+        assert!(loaded1["updatedAt"].is_string());
+
+        // Upsert cross-provider handoff
+        let ctx2 = serde_json::json!({
+            "systemPrompt": "你是编剧",
+            "messages": [
+                { "role": "user", "content": "开场雨夜" },
+                { "role": "assistant", "content": "第一幕..." }
+            ]
+        });
+        save_pi_context(&conn, "screenplay:1", "openai", "gpt-4.1", &ctx2).unwrap();
+
+        let loaded2 = get_pi_context(&conn, "screenplay:1").unwrap();
+        assert_eq!(loaded2["provider"], "openai");
+        assert_eq!(loaded2["modelId"], "gpt-4.1");
+        assert_eq!(loaded2["context"], ctx2);
     }
 }
