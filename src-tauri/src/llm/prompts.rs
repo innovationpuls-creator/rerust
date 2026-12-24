@@ -1,6 +1,19 @@
+use crate::llm::truncate_chars;
 use serde_json::Value;
+use std::fmt::Write;
 
 // ── Template files (embedded at compile time) ──
+
+const STEP_TEMPLATES: [&str; 8] = [
+    include_str!("prompts/step1.txt"),
+    include_str!("prompts/step2.txt"),
+    include_str!("prompts/step3.txt"),
+    include_str!("prompts/step4.txt"),
+    include_str!("prompts/step5.txt"),
+    include_str!("prompts/step6.txt"),
+    include_str!("prompts/step7.txt"),
+    include_str!("prompts/step8.txt"),
+];
 
 const SELFCHECK_TEMPLATE: &str = include_str!("prompts/selfcheck.txt");
 const CHECKPOINT_TEMPLATE: &str = include_str!("prompts/checkpoint.txt");
@@ -20,6 +33,8 @@ const SLUG_PROMPT_SEEDANCE_SCENE: &str = include_str!("prompts/slug_prompt_seeda
 
 const CTX_SEEDANCE_PHASE_AD: &str = include_str!("prompts/ctx_seedance_phase_ad.txt");
 const CTX_SEEDANCE_UNIT_EFG: &str = include_str!("prompts/ctx_seedance_unit_efg.txt");
+
+const STEP_OUTPUT_MAX_CHARS: usize = 1500;
 
 /// Build system prompt and user message for a given LLM context type.
 pub fn build_prompt(context_type: &str, params: &Value) -> (String, String) {
@@ -59,6 +74,22 @@ pub fn build_prompt_slug(slug: &str, user_messages: &[Value]) -> (String, Vec<Va
 
 // ── Step prompt builder ──
 
+fn write_joined_genres(dst: &mut String, prefix: &str, suffix: &str, genres: &[Value]) {
+    let mut wrote_any = false;
+    for genre in genres.iter().filter_map(|v| v.as_str()) {
+        if !wrote_any {
+            dst.push_str(prefix);
+            wrote_any = true;
+        } else {
+            dst.push('、');
+        }
+        dst.push_str(genre);
+    }
+    if wrote_any {
+        dst.push_str(suffix);
+    }
+}
+
 fn build_step_prompt(params: &Value) -> (String, String) {
     let step_number = params["stepNumber"].as_u64().unwrap_or(1);
     let init = &params["init"];
@@ -76,22 +107,26 @@ fn build_step_prompt(params: &Value) -> (String, String) {
     // Prep config block at the top so step templates' "顶部" references find it
     let mut config_block = String::new();
     if let Some(f) = init["format"].as_str().filter(|s| !s.is_empty()) {
-        config_block.push_str(&format!("format: {}\n", f));
+        let _ = writeln!(config_block, "format: {f}");
     }
     if let Some(u) = init["ultrashortMode"].as_str().filter(|s| !s.is_empty()) {
-        config_block.push_str(&format!("ultrashortMode: {}\n", u));
+        let _ = writeln!(config_block, "ultrashortMode: {u}");
     }
     if let Some(g) = init["genres"].as_array() {
-        let genres: Vec<&str> = g.iter().filter_map(|v| v.as_str()).collect();
-        if !genres.is_empty() {
-            config_block.push_str(&format!("genres: {}\n", genres.join("、")));
-        }
+        write_joined_genres(&mut config_block, "genres: ", "\n", g);
     }
     if init["chinese"].as_bool().unwrap_or(false) {
         config_block.push_str("chinese: true\n");
     }
     if !config_block.is_empty() {
-        system = format!("## 项目配置\n{}\n\n{}", config_block, system);
+        let mut combined = String::with_capacity(
+            "## 项目配置\n".len() + config_block.len() + 2 + system.len(),
+        );
+        combined.push_str("## 项目配置\n");
+        combined.push_str(&config_block);
+        combined.push_str("\n\n");
+        combined.push_str(&system);
+        system = combined;
     }
 
     let user = build_user_message(step_number, init, project_snapshot, user_feedback);
@@ -100,16 +135,12 @@ fn build_step_prompt(params: &Value) -> (String, String) {
 }
 
 fn build_step_system(step_number: u64, duration: &str, seconds: &str) -> String {
-    let template = match step_number {
-        1 => include_str!("prompts/step1.txt"),
-        2 => include_str!("prompts/step2.txt"),
-        3 => include_str!("prompts/step3.txt"),
-        4 => include_str!("prompts/step4.txt"),
-        5 => include_str!("prompts/step5.txt"),
-        6 => include_str!("prompts/step6.txt"),
-        7 => include_str!("prompts/step7.txt"),
-        8 => include_str!("prompts/step8.txt"),
-        _ => return String::new(),
+    let Some(template) = step_number
+        .checked_sub(1)
+        .and_then(|idx| usize::try_from(idx).ok())
+        .and_then(|idx| STEP_TEMPLATES.get(idx))
+    else {
+        return String::new();
     };
 
     template
@@ -119,11 +150,12 @@ fn build_step_system(step_number: u64, duration: &str, seconds: &str) -> String 
 
 fn parse_seconds(duration: &str) -> String {
     let cleaned: String = duration.chars().filter(|c| c.is_ascii_digit()).collect();
-    if let Ok(n) = cleaned.parse::<u32>() {
-        (n * 60).to_string()
-    } else {
-        "120".to_string()
-    }
+    cleaned
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(60))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "120".to_string())
 }
 
 // ── User message builder ──
@@ -141,26 +173,23 @@ fn build_user_message(
 
     // Include project concept (the user's original idea)
     if let Some(c) = concept {
-        msg.push_str(&format!("## 项目核心概念\n{}\n\n", c));
+        let _ = write!(msg, "## 项目核心概念\n{c}\n\n");
     }
     if let Some(n) = name {
         if name != concept {
-            msg.push_str(&format!("## 项目名称\n{}\n\n", n));
+            let _ = write!(msg, "## 项目名称\n{n}\n\n");
         }
     }
 
     // Include project config fields for template branching
     if let Some(f) = init["format"].as_str().filter(|s| !s.is_empty()) {
-        msg.push_str(&format!("## 项目格式\n{}\n\n", f));
+        let _ = write!(msg, "## 项目格式\n{f}\n\n");
     }
     if let Some(u) = init["ultrashortMode"].as_str().filter(|s| !s.is_empty()) {
-        msg.push_str(&format!("## 超短片模式\n{}\n\n", u));
+        let _ = write!(msg, "## 超短片模式\n{u}\n\n");
     }
     if let Some(g) = init["genres"].as_array() {
-        let genres: Vec<&str> = g.iter().filter_map(|v| v.as_str()).collect();
-        if !genres.is_empty() {
-            msg.push_str(&format!("## 题材\n{}\n\n", genres.join("、")));
-        }
+        write_joined_genres(&mut msg, "## 题材\n", "\n\n", g);
     }
     if init["chinese"].as_bool().unwrap_or(false) {
         msg.push_str("## 中式叙事\n启用\n\n");
@@ -171,40 +200,43 @@ fn build_user_message(
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or("2分钟");
-        msg.push_str(&format!(
+        let _ = write!(
+            msg,
             "\n## ⚠ 时长红线\n\
-             本步涉及具体场景时长。所有场景 duration 加起来必须 ≈ **{}** (±10%)。\n\
-             输出前先自己把 duration 字段转秒累加一次，验证在目标区间内再输出。\n\n",
-            duration
-        ));
+             本步涉及具体场景时长。所有场景 duration 加起来必须 ≈ **{duration}** (±10%)。\n\
+             输出前先自己把 duration 字段转秒累加一次，验证在目标区间内再输出。\n\n"
+        );
     }
 
-    // Include previous steps' structured output as context
-    if let Some(snapshot) = project_snapshot.as_object() {
-        if let Some(steps) = snapshot.get("steps").and_then(|s| s.as_object()) {
-            for n in 1..step_number {
-                let key = n.to_string();
-                if let Some(step_data) = steps.get(&key) {
-                    if let Some(structured) = step_data.get("structured") {
-                        if !structured.is_null() {
-                            let pretty =
-                                serde_json::to_string_pretty(structured).unwrap_or_default();
-                            let truncated: String = pretty.chars().take(1500).collect();
-                            msg.push_str(&format!("### 第{}步产出\n{}\n\n", n, truncated));
-                        }
-                    }
-                }
+    // Include previous steps' structured output as context (iterate only existing numeric keys)
+    if let Some(steps) = project_snapshot
+        .as_object()
+        .and_then(|snapshot| snapshot.get("steps"))
+        .and_then(|s| s.as_object())
+    {
+        let mut prev_steps: Vec<(u64, &Value)> = steps
+            .iter()
+            .filter_map(|(k, v)| {
+                let n = k.parse::<u64>().ok()?;
+                (n >= 1 && n < step_number).then_some((n, v))
+            })
+            .collect();
+        prev_steps.sort_by_key(|(n, _)| *n);
+
+        for (n, step_data) in prev_steps {
+            if let Some(structured) = step_data.get("structured").filter(|s| !s.is_null()) {
+                let pretty = serde_json::to_string_pretty(structured).unwrap_or_default();
+                let truncated = truncate_chars(&pretty, STEP_OUTPUT_MAX_CHARS);
+                let _ = write!(msg, "### 第{n}步产出\n{truncated}\n\n");
             }
         }
     }
 
     if !user_feedback.is_empty() {
-        msg.push_str(&format!("## 用户修改要求\n{}\n\n", user_feedback));
+        let _ = write!(msg, "## 用户修改要求\n{user_feedback}\n\n");
     }
 
-    msg.push_str(
-        "请严格按 system 中 \"当前任务\" 的输出格式要求产出，不要输出任何 meta 解释。",
-    );
+    msg.push_str("请严格按 system 中 \"当前任务\" 的输出格式要求产出，不要输出任何 meta 解释。");
 
     msg
 }
@@ -221,7 +253,6 @@ fn build_selfcheck_prompt(params: &Value) -> (String, String) {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("");
-    let _name = init["name"].as_str().unwrap_or("");
 
     let system = SELFCHECK_TEMPLATE.replace("{stepNumber}", &step_number.to_string());
 
@@ -241,7 +272,6 @@ fn build_selfcheck_prompt(params: &Value) -> (String, String) {
 
 fn build_checkpoint_prompt(params: &Value) -> (String, String) {
     let init = &params["init"];
-    let _project_snapshot = &params["projectSnapshot"];
 
     let name = init["name"].as_str().unwrap_or("");
     let concept = init["concept"].as_str().unwrap_or("");
@@ -249,11 +279,9 @@ fn build_checkpoint_prompt(params: &Value) -> (String, String) {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("");
-    let format_val = init["format"]
-        .as_str()
-        .unwrap_or("");
-    let project_snapshot_str = serde_json::to_string_pretty(&params["projectSnapshot"])
-        .unwrap_or_default();
+    let format_val = init["format"].as_str().unwrap_or("");
+    let project_snapshot_str =
+        serde_json::to_string_pretty(&params["projectSnapshot"]).unwrap_or_default();
 
     let system = CHECKPOINT_TEMPLATE.to_string();
 
@@ -293,7 +321,8 @@ fn build_seedance_unit_efg_prompt(params: &Value) -> (String, String) {
 
     let unit = serde_json::to_string_pretty(&params["unit"]).unwrap_or_default();
     let script_fragment = params["scriptFragment"].as_str().unwrap_or("");
-    let analysis_context = serde_json::to_string_pretty(&params["analysisContext"]).unwrap_or_default();
+    let analysis_context =
+        serde_json::to_string_pretty(&params["analysisContext"]).unwrap_or_default();
     let assets_json = params["assetsJson"].as_str().unwrap_or("{}");
     let unit_index = params["unitIndex"].as_i64().unwrap_or(0);
     let planned_entry_state = params["plannedEntryState"].as_str().unwrap_or("");
@@ -305,4 +334,103 @@ fn build_seedance_unit_efg_prompt(params: &Value) -> (String, String) {
     );
 
     (system, user)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn all_step_templates_are_embedded_and_non_empty() {
+        for (i, tpl) in STEP_TEMPLATES.iter().enumerate() {
+            assert!(!tpl.trim().is_empty(), "step{} template should not be empty", i + 1);
+        }
+        assert!(build_step_system(0, "2分钟", "120").is_empty());
+        assert!(build_step_system(9, "2分钟", "120").is_empty());
+        assert!(build_step_system(u64::MAX, "2分钟", "120").is_empty());
+    }
+
+    #[test]
+    fn all_prompt_slugs_load_expected_templates() {
+        let slugs = [
+            "script_planning",
+            "script_writing",
+            "script_review",
+            "asset_character",
+            "asset_scene",
+            "asset_prop",
+            "prompt_segment_planning",
+            "prompt_seedance_scene",
+        ];
+        let msgs = vec![json!({"role": "user", "content": "测试"})];
+        for slug in slugs {
+            let (sys, out_msgs) = build_prompt_slug(slug, &msgs);
+            assert!(!sys.trim().is_empty(), "slug {slug} should load non-empty template");
+            assert_eq!(out_msgs, msgs);
+        }
+        let (fallback, _) = build_prompt_slug("unknown_slug", &msgs);
+        assert_eq!(fallback, "你是一个专业的AI助手。");
+    }
+
+    #[test]
+    fn step_prompt_truncates_chinese_snapshot_safely_and_handles_huge_step_number() {
+        let long_cn = "中".repeat(2200);
+        let params = json!({
+            "stepNumber": 3,
+            "init": {
+                "name": "测试剧",
+                "concept": "一个关于光影的短片",
+                "format": "短片",
+                "genres": ["科幻", "治愈"],
+                "chinese": true,
+                "duration": "3分钟"
+            },
+            "projectSnapshot": {
+                "steps": {
+                    "2": { "structured": { "note": long_cn } },
+                    "1": { "structured": { "title": "第一步" } },
+                    "3": { "structured": { "shouldSkip": true } }
+                }
+            },
+            "userFeedback": "节奏更紧凑"
+        });
+
+        let (sys, user) = build_prompt("screenplay_step", &params);
+        assert!(sys.starts_with("## 项目配置\n"));
+        assert!(sys.contains("genres: 科幻、治愈\n"));
+        assert!(sys.contains("chinese: true\n"));
+
+        let pos1 = user.find("### 第1步产出").expect("step 1 present");
+        let pos2 = user.find("### 第2步产出").expect("step 2 present");
+        assert!(pos1 < pos2, "steps must be ordered");
+        assert!(!user.contains("shouldSkip"));
+        assert!(user.contains("## 题材\n科幻、治愈\n\n"));
+        assert!(user.contains("## 用户修改要求\n节奏更紧凑\n\n"));
+
+        let step2_section = &user[pos2..user.find("## 用户修改要求").unwrap()];
+        let after_header = step2_section
+            .strip_prefix("### 第2步产出\n")
+            .unwrap()
+            .trim_end();
+        assert_eq!(after_header.chars().count(), STEP_OUTPUT_MAX_CHARS);
+
+        // Huge stepNumber should return promptly without iterating to u64::MAX
+        let huge = json!({
+            "stepNumber": u64::MAX,
+            "init": { "duration": "999999999999" },
+            "projectSnapshot": { "steps": { "1": { "structured": { "ok": true } } } }
+        });
+        let (huge_sys, huge_user) = build_prompt("screenplay_step", &huge);
+        assert!(huge_sys.is_empty());
+        assert!(huge_user.contains("### 第1步产出"));
+    }
+
+    #[test]
+    fn parse_seconds_handles_valid_empty_and_overflow() {
+        assert_eq!(parse_seconds("2分钟"), "120");
+        assert_eq!(parse_seconds("5"), "300");
+        assert_eq!(parse_seconds("未知"), "120");
+        assert_eq!(parse_seconds("999999999999"), "120");
+    }
 }
