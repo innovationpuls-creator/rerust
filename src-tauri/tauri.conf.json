@@ -6,7 +6,7 @@
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npx serve -s /Users/torch/Desktop/rerust/dist -l 5173",
+    "beforeDevCommand": "npx serve -s dist -l 5173",
     "beforeBuildCommand": ""
   },
   "app": {
@@ -28,6 +28,11 @@
     "active": true,
     "targets": "all",
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
     ]
   }

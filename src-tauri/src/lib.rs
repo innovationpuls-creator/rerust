@@ -57,6 +57,28 @@ mod cmd {
         with_db(&state, |c| crud::save_app_settings(c, &payload))
     }
 
+    fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+        static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
+        CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| format!("HTTP 客户端初始化失败：{}", e))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn truncate_chars(s: &str, max_chars: usize) -> &str {
+        match s.char_indices().nth(max_chars) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
+        }
+    }
+
     #[tauri::command]
     pub async fn test_connection(payload: serde_json::Value) -> serde_json::Value {
         let endpoint = payload["endpoint"].as_str().unwrap_or("");
@@ -69,10 +91,10 @@ mod cmd {
             // Image endpoints use openai-compatible format
             let start = std::time::Instant::now();
             let url = format!("{}/images/generations", endpoint.trim_end_matches('/'));
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .build()
-                .unwrap_or_default();
+            let client = match shared_http_client() {
+                Ok(c) => c,
+                Err(e) => return serde_json::json!({ "ok": false, "latencyMs": 0, "error": e }),
+            };
             let response = client
                 .post(&url)
                 .header("Content-Type", "application/json")
@@ -94,7 +116,7 @@ mod cmd {
                     } else {
                         let code = status.as_u16();
                         let detail = r.text().await.unwrap_or_default();
-                        serde_json::json!({ "ok": false, "latencyMs": latency, "error": format!("HTTP {}: {}", code, &detail[..detail.len().min(200)]) })
+                        serde_json::json!({ "ok": false, "latencyMs": latency, "error": format!("HTTP {}: {}", code, truncate_chars(&detail, 200)) })
                     }
                 }
                 Err(e) => serde_json::json!({ "ok": false, "latencyMs": 0, "error": format!("网络错误：{}", e) }),
@@ -143,21 +165,30 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn delete_script_task(state: State<'_, Mutex<Connection>>, task_id: String) -> serde_json::Value {
-        with_db(&state, |c| crud::delete_script_task(c, &task_id)).ok();
-        serde_json::json!({ "success": true, "taskId": task_id })
+    pub fn delete_script_task(
+        state: State<'_, Mutex<Connection>>,
+        task_id: String,
+    ) -> Result<serde_json::Value, String> {
+        with_db(&state, |c| crud::delete_script_task(c, &task_id))?;
+        Ok(serde_json::json!({ "success": true, "taskId": task_id }))
     }
 
     #[tauri::command]
-    pub fn delete_image_task(state: State<'_, Mutex<Connection>>, task_id: String) -> serde_json::Value {
-        with_db(&state, |c| crud::delete_image_task(c, &task_id)).ok();
-        serde_json::json!({ "success": true, "taskId": task_id })
+    pub fn delete_image_task(
+        state: State<'_, Mutex<Connection>>,
+        task_id: String,
+    ) -> Result<serde_json::Value, String> {
+        with_db(&state, |c| crud::delete_image_task(c, &task_id))?;
+        Ok(serde_json::json!({ "success": true, "taskId": task_id }))
     }
 
     #[tauri::command]
-    pub fn delete_video_task(state: State<'_, Mutex<Connection>>, task_id: String) -> serde_json::Value {
-        with_db(&state, |c| crud::delete_video_task(c, &task_id)).ok();
-        serde_json::json!({ "success": true, "taskId": task_id })
+    pub fn delete_video_task(
+        state: State<'_, Mutex<Connection>>,
+        task_id: String,
+    ) -> Result<serde_json::Value, String> {
+        with_db(&state, |c| crud::delete_video_task(c, &task_id))?;
+        Ok(serde_json::json!({ "success": true, "taskId": task_id }))
     }
 
     #[tauri::command]
@@ -410,7 +441,7 @@ mod cmd {
         project_id: String,
         new_name: String,
     ) -> Result<serde_json::Value, String> {
-        let _ = with_db(&state, |c| crud::rename_project(c, &project_id, &new_name));
+        with_db(&state, |c| crud::rename_project(c, &project_id, &new_name))??;
         Ok(serde_json::json!({ "success": true }))
     }
 
@@ -419,7 +450,7 @@ mod cmd {
         state: State<'_, Mutex<Connection>>,
         project_id: String,
     ) -> Result<serde_json::Value, String> {
-        let _ = with_db(&state, |c| crud::delete_project(c, &project_id));
+        with_db(&state, |c| crud::delete_project(c, &project_id))??;
         Ok(serde_json::json!({ "success": true, "projectId": project_id }))
     }
 
@@ -462,11 +493,31 @@ mod cmd {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("").to_string();
+        let concurrency = payload["concurrency"].as_u64().map(|n| n as usize);
         let conn = state.lock().map_err(|e| e.to_string())?;
-        let result = crud::seedance_run_all(&conn, &task_id)?;
+        let results = match tokio::runtime::Handle::try_current() {
+            Ok(h) => tokio::task::block_in_place(|| {
+                h.block_on(crate::services::seedance_service::run_generate_all(
+                    &conn,
+                    &task_id,
+                    concurrency,
+                ))
+            }),
+            Err(_) => tauri::async_runtime::block_on(
+                crate::services::seedance_service::run_generate_all(
+                    &conn,
+                    &task_id,
+                    concurrency,
+                ),
+            ),
+        }?;
         app.emit("seedance:progress", serde_json::json!({ "taskId": task_id, "progress": 1.0 }))
             .ok();
-        Ok(result)
+        Ok(serde_json::json!({
+            "taskId": task_id,
+            "completed": true,
+            "results": results,
+        }))
     }
 
     #[tauri::command]
@@ -491,8 +542,14 @@ mod cmd {
     // ── Auth / Token ──
 
     #[tauri::command]
-    pub fn set_auth_token(_app: AppHandle, token: String, _refresh_token: String) {
-        std::env::set_var("CINEFORGE_AUTH_TOKEN", &token);
+    pub fn set_auth_token(
+        auth_state: State<'_, Mutex<Option<String>>>,
+        token: String,
+        _refresh_token: String,
+    ) -> Result<(), String> {
+        let mut guard = auth_state.lock().map_err(|e| e.to_string())?;
+        *guard = if token.is_empty() { None } else { Some(token) };
+        Ok(())
     }
 
     fn hash_password(password: &str, salt: &str) -> String {
@@ -857,6 +914,7 @@ pub fn run() {
 
             let conn = db::init_database(&db_path).expect("failed to initialize database");
             app.manage(Mutex::new(conn));
+            app.manage(Mutex::<Option<String>>::new(None));
 
             // Initialize screenplay projects directory
             let app_data = app.path().app_data_dir().expect("failed to resolve app data dir");
