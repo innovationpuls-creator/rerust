@@ -140,8 +140,8 @@ fn extract_json(text: &str) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(stripped) {
         return Some(v);
     }
-    if let Some(start) = stripped.find('{') {
-        if let Some(end) = stripped.rfind('}') {
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
+        if end >= start {
             let slice = &stripped[start..=end];
             if let Ok(v) = serde_json::from_str(slice) {
                 return Some(v);
@@ -229,12 +229,7 @@ fn build_fallback_v2_shot(scene_index: usize) -> V2Shot {
 // ── Cross-shot context builder ──
 
 fn build_previous_context(last_shot: &V2Shot, last_script_content: &str, scene_quality: &str) -> serde_json::Value {
-    let len = last_script_content.len();
-    let tail = if len > 200 {
-        &last_script_content[len - 200..]
-    } else {
-        last_script_content
-    };
+    let tail = crate::services::truncate_tail_chars(last_script_content, 200);
     json!({
         "lastScriptTail": tail,
         "lastShotSummary": last_shot.title_bar,
@@ -438,11 +433,7 @@ async fn run_outline_generation(
     .await?;
 
     let parsed = extract_json(&completion).ok_or_else(|| {
-        let preview = if completion.len() > 200 {
-            &completion[..200]
-        } else {
-            &completion
-        };
+        let preview = crate::services::truncate_chars(&completion, 200);
         format!("大纲生成失败：无法解析 JSON。返回内容前200字：{}", preview)
     })?;
 
@@ -461,19 +452,7 @@ pub async fn generate_outline(
         return Err("taskId is required".into());
     }
 
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let (script_body, duration) = load_script_context(conn, task_id)?;
 
@@ -516,12 +495,11 @@ pub fn confirm_outline(conn: &Connection, input: &serde_json::Value) {
     if task_id.is_empty() {
         return;
     }
-    let outline = input.get("outline");
-    if outline.is_none() {
+    let Some(outline) = input.get("outline") else {
         return;
-    }
+    };
     // Re-index shots
-    let mut outline = outline.unwrap().clone();
+    let mut outline = outline.clone();
     if let Some(shots) = outline.get_mut("shots").and_then(|v| v.as_array_mut()) {
         for (i, shot) in shots.iter_mut().enumerate() {
             shot["index"] = json!(i);
@@ -615,19 +593,7 @@ pub async fn run_prompt_generation(
         return Err("taskId is required".into());
     }
 
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let assets_json = build_assets_json(conn, task_id);
     let outline = get_outline(conn, task_id).ok_or_else(|| {
@@ -731,19 +697,7 @@ pub async fn run_prompt_group_generation(
     }
     let scene_index = input["sceneIndex"].as_i64().unwrap_or(0) as usize;
 
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let assets_json = build_assets_json(conn, task_id);
     let outline = get_outline(conn, task_id).ok_or_else(|| {
@@ -876,4 +830,24 @@ pub async fn run_prompt_group_generation(
         "generatedAt": now_time,
         "generationModel": model,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_json_handles_fences_and_reversed_braces() {
+        assert!(extract_json("}oops{").is_none());
+        let val = extract_json("```json\n{\"shots\":[]}\n```").expect("valid json");
+        assert_eq!(val["shots"], json!([]));
+    }
+
+    #[test]
+    fn build_previous_context_is_utf8_safe_for_long_chinese_text() {
+        let shot = build_fallback_v2_shot(0);
+        let text = "雨夜古巷灯光昏黄主角缓步前行。".repeat(25);
+        let ctx = build_previous_context(&shot, &text, "写实");
+        assert_eq!(ctx["lastScriptTail"].as_str().unwrap().chars().count(), 200);
+    }
 }

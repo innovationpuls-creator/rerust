@@ -84,19 +84,7 @@ pub async fn run_script_generation(
     input: &ScriptGenerationInput,
     on_chunk: Option<&(dyn Fn(&str) + Send + Sync)>,
 ) -> Result<ScriptGenerationResult, String> {
-    let settings = crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let payload = build_generation_payload(&runtime_config, input, on_chunk).await?;
     let result = crud::save_script_generation(

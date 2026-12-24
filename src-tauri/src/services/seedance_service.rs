@@ -1,9 +1,124 @@
+use std::sync::OnceLock;
+
+use regex_lite::Regex;
 use rusqlite::{params, Connection};
 use serde_json::json;
 
 use crate::llm::config::RuntimeConfig;
 use crate::llm::server_proxy::{self, ContextualLlmParams};
+use crate::services::seedance_store::{self, UpsertUnitInput};
 use crate::utils::v5_parser::{self, NoteArea, V5Analysis, V5UnitPlan};
+
+fn paren_time_range_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[（(]\s*(\d+):(\d+)\s*[-–—~～]\s*(\d+):(\d+)\s*[)）]")
+            .expect("valid time range regex")
+    })
+}
+
+fn paren_min_sec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[（(]\s*约?\s*(\d+)\s*分\s*(\d+)\s*秒\s*[)）]")
+            .expect("valid min sec regex")
+    })
+}
+
+fn paren_min_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[（(]\s*约?\s*(\d+)\s*分钟?\s*[)）]").expect("valid min regex"))
+}
+
+fn paren_sec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[（(]\s*约?\s*(\d+)\s*秒\s*[)）]").expect("valid sec regex"))
+}
+
+fn bracket_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^【\s*(场景|场)\s*([一二三四五六七八九十百零\d]+)\s*[:：]\s*(.+?)\s*】")
+            .expect("valid bracket header regex")
+    })
+}
+
+fn md_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^#{1,4}\s+(?:(?:场|场景)\s*([一二三四五六七八九十百零\d]+)|第\s*([一二三四五六七八九十百零\d]+)\s*场)\s*[:：]?\s*(.+?)$",
+        )
+        .expect("valid md header regex")
+    })
+}
+
+fn plain_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:(?:场|场景)\s*([一二三四五六七八九十百零\d]+)|第\s*([一二三四五六七八九十百零\d]+)\s*场)\s*[:：]\s*(.+?)$",
+        )
+        .expect("valid plain header regex")
+    })
+}
+
+fn init_min_sec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\d+)\s*分\s*(\d+)\s*秒").expect("valid init min sec regex"))
+}
+
+fn init_min_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\d+)\s*分").expect("valid init min regex"))
+}
+
+fn init_sec_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\d+)\s*秒").expect("valid init sec regex"))
+}
+
+fn rhythm_meta_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^情节节奏[:：]|^情感节奏[:：]").expect("valid rhythm meta regex"))
+}
+
+fn split_sentences(text: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '.' | '?' | '!') {
+            let end = idx + ch.len_utf8();
+            let seg = text[start..end].trim();
+            if !seg.is_empty() {
+                sentences.push(seg);
+            }
+            start = end;
+        }
+    }
+    if start < text.len() {
+        let seg = text[start..].trim();
+        if !seg.is_empty() {
+            sentences.push(seg);
+        }
+    }
+    sentences
+}
+
+fn fence_start_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*```(?:json|JSON)?\s*").expect("valid fence start regex"))
+}
+
+fn fence_end_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"```\s*$").expect("valid fence end regex"))
+}
+
+fn trailing_comma_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r",(\s*[}\]])").expect("valid trailing comma regex"))
+}
 
 const TARGET_PARA_LEN: usize = 280;
 const MAX_PARA_LEN: usize = 600;
@@ -42,35 +157,39 @@ fn chinese_digit_to_number(s: &str) -> Option<usize> {
 }
 
 fn parse_scene_secs(text: &str) -> Option<usize> {
-    let re = regex_lite::Regex::new(r"[（(]\s*(\d+):(\d+)\s*[-–—~～]\s*(\d+):(\d+)\s*[)）]").unwrap();
-    if let Some(cap) = re.captures(text) {
+    if let Some(cap) = paren_time_range_re().captures(text) {
         let start = cap[1].parse::<usize>().unwrap_or(0) * 60 + cap[2].parse::<usize>().unwrap_or(0);
         let end = cap[3].parse::<usize>().unwrap_or(0) * 60 + cap[4].parse::<usize>().unwrap_or(0);
         if end > start {
             return Some(end - start);
         }
     }
-    let re = regex_lite::Regex::new(r"[（(]\s*约?\s*(\d+)\s*分\s*(\d+)\s*秒\s*[)）]").unwrap();
-    if let Some(cap) = re.captures(text) {
+    if let Some(cap) = paren_min_sec_re().captures(text) {
         return Some(cap[1].parse::<usize>().unwrap_or(0) * 60 + cap[2].parse::<usize>().unwrap_or(0));
     }
-    let re = regex_lite::Regex::new(r"[（(]\s*约?\s*(\d+)\s*分钟?\s*[)）]").unwrap();
-    if let Some(cap) = re.captures(text) {
+    if let Some(cap) = paren_min_re().captures(text) {
         return Some(cap[1].parse::<usize>().unwrap_or(0) * 60);
     }
-    let re = regex_lite::Regex::new(r"[（(]\s*约?\s*(\d+)\s*秒\s*[)）]").unwrap();
-    if let Some(cap) = re.captures(text) {
+    if let Some(cap) = paren_sec_re().captures(text) {
         return Some(cap[1].parse::<usize>().unwrap_or(0));
     }
     None
 }
 
 fn try_parse_scene_header(line: &str) -> Option<SceneHeader> {
-    let re_bracket =
-        regex_lite::Regex::new(r"^【\s*(场景|场)\s*([一二三四五六七八九十百零\d]+)\s*[:：]\s*(.+?)\s*】").unwrap();
-    if let Some(cap) = re_bracket.captures(line) {
-        let num_str = cap.get(2).unwrap().as_str();
-        let _title = cap.get(3).unwrap().as_str().trim().to_string();
+    if let Some(cap) = bracket_header_re().captures(line) {
+        if let Some(num_str) = cap.get(2).map(|m| m.as_str()) {
+            if let Some(secs) = parse_scene_secs(line) {
+                if let Some(scene_num) = chinese_digit_to_number(num_str) {
+                    if scene_num > 0 {
+                        return Some(SceneHeader { scene_num, secs });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cap) = md_header_re().captures(line) {
+        let num_str = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
         if let Some(secs) = parse_scene_secs(line) {
             if let Some(scene_num) = chinese_digit_to_number(num_str) {
                 if scene_num > 0 {
@@ -79,28 +198,8 @@ fn try_parse_scene_header(line: &str) -> Option<SceneHeader> {
             }
         }
     }
-    let re_md = regex_lite::Regex::new(
-        r"^#{1,4}\s+(?:(?:场|场景)\s*([一二三四五六七八九十百零\d]+)|第\s*([一二三四五六七八九十百零\d]+)\s*场)\s*[:：]?\s*(.+?)$",
-    )
-    .unwrap();
-    if let Some(cap) = re_md.captures(line) {
+    if let Some(cap) = plain_header_re().captures(line) {
         let num_str = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
-        let _title = cap.get(3).map(|m| m.as_str().trim()).unwrap_or("").to_string();
-        if let Some(secs) = parse_scene_secs(line) {
-            if let Some(scene_num) = chinese_digit_to_number(num_str) {
-                if scene_num > 0 {
-                    return Some(SceneHeader { scene_num, secs });
-                }
-            }
-        }
-    }
-    let re_plain = regex_lite::Regex::new(
-        r"^(?:(?:场|场景)\s*([一二三四五六七八九十百零\d]+)|第\s*([一二三四五六七八九十百零\d]+)\s*场)\s*[:：]\s*(.+?)$",
-    )
-    .unwrap();
-    if let Some(cap) = re_plain.captures(line) {
-        let num_str = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
-        let _title = cap.get(3).map(|m| m.as_str().trim()).unwrap_or("").to_string();
         if let Some(secs) = parse_scene_secs(line) {
             if let Some(scene_num) = chinese_digit_to_number(num_str) {
                 if scene_num > 0 {
@@ -113,16 +212,13 @@ fn try_parse_scene_header(line: &str) -> Option<SceneHeader> {
 }
 
 fn parse_init_duration_to_sec(duration: &str) -> usize {
-    let re = regex_lite::Regex::new(r"(\d+)\s*分\s*(\d+)\s*秒").unwrap();
-    if let Some(cap) = re.captures(duration) {
+    if let Some(cap) = init_min_sec_re().captures(duration) {
         return cap[1].parse::<usize>().unwrap_or(0) * 60 + cap[2].parse::<usize>().unwrap_or(0);
     }
-    let re = regex_lite::Regex::new(r"(\d+)\s*分").unwrap();
-    if let Some(cap) = re.captures(duration) {
+    if let Some(cap) = init_min_re().captures(duration) {
         return cap[1].parse::<usize>().unwrap_or(0) * 60;
     }
-    let re = regex_lite::Regex::new(r"(\d+)\s*秒").unwrap();
-    if let Some(cap) = re.captures(duration) {
+    if let Some(cap) = init_sec_re().captures(duration) {
         return cap[1].parse::<usize>().unwrap_or(0);
     }
     60
@@ -152,14 +248,11 @@ fn split_script_into_paragraphs(
     for para in &raw_initial {
         let first_line = para.lines().next().unwrap_or("");
         if try_parse_scene_header(first_line).is_some() {
-            let header_end = para.find('\n').unwrap_or(para.len());
-            let header_block = para[..header_end].trim().to_string();
-            raw_paras.push(header_block);
-            let remainder = if header_end < para.len() {
-                para[header_end + 1..].trim().to_string()
-            } else {
-                String::new()
+            let (header_block, remainder) = match para.split_once('\n') {
+                Some((h, r)) => (h.trim().to_string(), r.trim().to_string()),
+                None => (para.trim().to_string(), String::new()),
             };
+            raw_paras.push(header_block);
             if !remainder.is_empty() {
                 let mut body_lines: Vec<String> = Vec::new();
                 for line in remainder.lines() {
@@ -171,9 +264,7 @@ fn split_script_into_paragraphs(
                         }
                         continue;
                     }
-                    let is_meta = regex_lite::Regex::new(r"^情节节奏[:：]|^情感节奏[:：]")
-                        .unwrap()
-                        .is_match(&t);
+                    let is_meta = rhythm_meta_re().is_match(&t);
                     if is_meta {
                         if !body_lines.is_empty() {
                             raw_paras.push(body_lines.join("\n"));
@@ -209,9 +300,7 @@ fn split_script_into_paragraphs(
             });
             para_scene_ids.push(0);
         } else {
-            let is_metadata = regex_lite::Regex::new(r"^情节节奏[:：]|^情感节奏[:：]")
-                .unwrap()
-                .is_match(para);
+            let is_metadata = rhythm_meta_re().is_match(para);
             if is_metadata {
                 para_scene_ids.push(0);
             } else {
@@ -281,12 +370,7 @@ fn split_script_into_paragraphs(
         if agg.text.len() <= MAX_PARA_LEN * 3 / 2 {
             push_para(format!("§{}", p_idx), agg.text.clone(), agg.scene_id, &mut scene_refs_map);
         } else {
-            let re_sent = regex_lite::Regex::new(r"(?<=[。！？.?!])").unwrap();
-            let sentences: Vec<&str> = re_sent
-                .split(&agg.text)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
+            let sentences = split_sentences(&agg.text);
 
             if sentences.len() <= 1 {
                 push_para(format!("§{}", p_idx), agg.text.clone(), agg.scene_id, &mut scene_refs_map);
@@ -382,18 +466,16 @@ fn load_assets_json(conn: &Connection, task_id: &str) -> String {
 }
 
 fn strip_fences(s: &str) -> String {
-    let re_start = regex_lite::Regex::new(r"^\s*```(?:json|JSON)?\s*").unwrap();
-    let re_end = regex_lite::Regex::new(r"```\s*$").unwrap();
-    let s = re_start.replace(s, "");
-    let s = re_end.replace(&s, "");
+    let s = fence_start_re().replace(s, "");
+    let s = fence_end_re().replace(&s, "");
     s.trim().to_string()
 }
 
 fn repair_json(s: &str) -> String {
     let mut s = s.to_string();
     s = s.replace('\u{feff}', "").replace('\u{a0}', " ");
-    s = s.replace('\u{201c}', "\"").replace('\u{201d}', "\"");
-    s = s.replace('\u{2018}', "'").replace('\u{2019}', "'");
+    s = s.replace(['\u{201c}', '\u{201d}'], "\"");
+    s = s.replace(['\u{2018}', '\u{2019}'], "'");
     s = s.replace(['\u{ff3b}', '\u{3010}'], "[").replace(['\u{ff3d}', '\u{3011}'], "]");
     s = s.replace('\u{ff5b}', "{").replace('\u{ff5d}', "}");
 
@@ -415,7 +497,17 @@ fn repair_json(s: &str) -> String {
                     let mut j = i + 1;
                     while j < chars.len() && chars[j].is_whitespace() { j += 1; }
                     let nx = if j < chars.len() { chars[j] } else { '\0' };
-                    if nx == '\0' || nx == ',' || nx == ':' || nx == '}' || nx == ']' {
+                    if matches!(
+                        nx,
+                        '\0' | ','
+                            | ':'
+                            | '}'
+                            | ']'
+                            | '\u{ff0c}'
+                            | '\u{3001}'
+                            | '\u{ff1a}'
+                            | '\u{ff1b}'
+                    ) {
                         out.push('"');
                         in_str = false;
                     } else {
@@ -439,8 +531,7 @@ fn repair_json(s: &str) -> String {
         }
     }
 
-    let re_trailing = regex_lite::Regex::new(r",(\s*[}\]])").unwrap();
-    re_trailing.replace_all(&out, "$1").to_string()
+    trailing_comma_re().replace_all(&out, "$1").to_string()
 }
 
 #[allow(dead_code)]
@@ -493,19 +584,7 @@ pub async fn run_phase_ad(
     conn: &Connection,
     task_id: &str,
 ) -> Result<V5Analysis, String> {
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let script_body = load_script_body(conn, task_id)?;
     let duration = load_duration(conn, task_id);
@@ -553,7 +632,10 @@ pub async fn run_phase_ad(
             scenes.len(),
             total_units,
             if paragraphs.is_empty() {
-                format!("⚠ 切段为空! 检查剧本格式是否含场景头标注\n剧本前200字:\n{}", &script_body[..script_body.len().min(200)])
+                format!(
+                    "⚠ 切段为空! 检查剧本格式是否含场景头标注\n剧本前200字:\n{}",
+                    crate::services::truncate_chars(&script_body, 200)
+                )
             } else {
                 "切段正常但 LLM 返回 0 UNIT blocks".to_string()
             }
@@ -592,19 +674,7 @@ pub async fn run_unit_generation(
     task_id: &str,
     unit_index: usize,
 ) -> Result<serde_json::Value, String> {
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let analysis = crate::services::seedance_store::load_analysis(conn, task_id)
         .ok_or_else(|| "请先生成 Phase A-D 分析 (点击生成分镜).".to_string())?;
@@ -631,19 +701,21 @@ pub async fn run_unit_generation(
         .and_then(|r| r["retryCount"].as_i64())
         .unwrap_or(0) as i32;
 
-    crate::services::seedance_store::upsert_unit(
+    seedance_store::upsert_unit_record(
         conn,
-        task_id,
-        unit_index as i32,
-        Some(unit.duration_sec as i32),
-        &unit.scene_type,
-        Some(unit.sub_shot_count as i32),
-        "",
-        &NoteArea::default(),
-        "generating",
-        retry_count,
-        None,
-    );
+        &UpsertUnitInput {
+            task_id,
+            unit_index: unit_index as i32,
+            duration_sec: Some(unit.duration_sec as i32),
+            scene_type: &unit.scene_type,
+            sub_shot_count: Some(unit.sub_shot_count as i32),
+            copy_area: "",
+            note_area: &NoteArea::default(),
+            status: "generating",
+            retry_count,
+            error_message: None,
+        },
+    )?;
 
     let (paragraphs, _, _) = split_script_into_paragraphs(
         &load_script_body(conn, task_id).unwrap_or_default(),
@@ -685,38 +757,46 @@ pub async fn run_unit_generation(
     {
         Ok(t) => t,
         Err(e) => {
-            crate::services::seedance_store::upsert_unit(
+            if let Err(db_err) = seedance_store::upsert_unit_record(
                 conn,
-                task_id,
-                unit_index as i32,
-                Some(unit.duration_sec as i32),
-                &unit.scene_type,
-                Some(unit.sub_shot_count as i32),
-                "",
-                &NoteArea::default(),
-                "failed",
-                retry_count + 1,
-                Some(&e),
-            );
+                &UpsertUnitInput {
+                    task_id,
+                    unit_index: unit_index as i32,
+                    duration_sec: Some(unit.duration_sec as i32),
+                    scene_type: &unit.scene_type,
+                    sub_shot_count: Some(unit.sub_shot_count as i32),
+                    copy_area: "",
+                    note_area: &NoteArea::default(),
+                    status: "failed",
+                    retry_count: retry_count + 1,
+                    error_message: Some(&e),
+                },
+            ) {
+                log::error!("{}", db_err);
+            }
             return Err(e);
         }
     };
 
     if full_text.trim().is_empty() {
         let msg = "LLM 返回空, 请重试".to_string();
-        crate::services::seedance_store::upsert_unit(
+        if let Err(db_err) = seedance_store::upsert_unit_record(
             conn,
-            task_id,
-            unit_index as i32,
-            Some(unit.duration_sec as i32),
-            &unit.scene_type,
-            Some(unit.sub_shot_count as i32),
-            "",
-            &NoteArea::default(),
-            "failed",
-            retry_count + 1,
-            Some(&msg),
-        );
+            &UpsertUnitInput {
+                task_id,
+                unit_index: unit_index as i32,
+                duration_sec: Some(unit.duration_sec as i32),
+                scene_type: &unit.scene_type,
+                sub_shot_count: Some(unit.sub_shot_count as i32),
+                copy_area: "",
+                note_area: &NoteArea::default(),
+                status: "failed",
+                retry_count: retry_count + 1,
+                error_message: Some(&msg),
+            },
+        ) {
+            log::error!("{}", db_err);
+        }
         return Err(msg);
     }
 
@@ -724,42 +804,48 @@ pub async fn run_unit_generation(
     let copy_area = dual_region.copy_area;
     let note_area = dual_region.note_area;
 
-    if copy_area.len() < 200 {
-        let preview = if full_text.len() > 500 { &full_text[..500] } else { &full_text };
+    if copy_area.chars().count() < 200 {
+        let preview = crate::services::truncate_chars(&full_text, 500);
         let msg = format!(
             "LLM 产出异常: COPY 区字数 {} < 200. 原始前 500 字:\n{}",
-            copy_area.len(),
+            copy_area.chars().count(),
             preview
         );
-        crate::services::seedance_store::upsert_unit(
+        if let Err(db_err) = seedance_store::upsert_unit_record(
             conn,
-            task_id,
-            unit_index as i32,
-            Some(unit.duration_sec as i32),
-            &unit.scene_type,
-            Some(unit.sub_shot_count as i32),
-            &copy_area,
-            &note_area,
-            "failed",
-            retry_count + 1,
-            Some(&msg),
-        );
+            &UpsertUnitInput {
+                task_id,
+                unit_index: unit_index as i32,
+                duration_sec: Some(unit.duration_sec as i32),
+                scene_type: &unit.scene_type,
+                sub_shot_count: Some(unit.sub_shot_count as i32),
+                copy_area: &copy_area,
+                note_area: &note_area,
+                status: "failed",
+                retry_count: retry_count + 1,
+                error_message: Some(&msg),
+            },
+        ) {
+            log::error!("{}", db_err);
+        }
         return Err(msg);
     }
 
-    crate::services::seedance_store::upsert_unit(
+    seedance_store::upsert_unit_record(
         conn,
-        task_id,
-        unit_index as i32,
-        Some(unit.duration_sec as i32),
-        &unit.scene_type,
-        Some(unit.sub_shot_count as i32),
-        &copy_area,
-        &note_area,
-        "done",
-        retry_count,
-        None,
-    );
+        &UpsertUnitInput {
+            task_id,
+            unit_index: unit_index as i32,
+            duration_sec: Some(unit.duration_sec as i32),
+            scene_type: &unit.scene_type,
+            sub_shot_count: Some(unit.sub_shot_count as i32),
+            copy_area: &copy_area,
+            note_area: &note_area,
+            status: "done",
+            retry_count,
+            error_message: None,
+        },
+    )?;
 
     Ok(json!({
         "taskId": task_id,
@@ -787,14 +873,18 @@ pub async fn run_generate_all(
         .ok_or_else(|| "请先生成 Phase A-D 分析.".to_string())?;
 
     let units = analysis.units.clone();
-    let total = units.len();
-    let _effective = concurrency.unwrap_or(1).min(12).max(1).min(total);
+    if units.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Note: `&Connection` is `!Send`, so units run sequentially within this DB-backed call.
+    // Clamp `concurrency` cleanly for callers/telemetry without risking empty-range panics.
+    let _effective = concurrency.unwrap_or(1).clamp(1, 12).min(units.len());
 
     let mut results = Vec::new();
     for u in &units {
         match run_unit_generation(conn, task_id, u.index).await {
             Ok(rec) => results.push(rec),
-            Err(_) => {}
+            Err(e) => log::warn!("seedance unit {} failed for task {}: {}", u.index, task_id, e),
         }
     }
 
@@ -808,4 +898,52 @@ pub fn list_all_units(conn: &Connection, task_id: &str) -> Vec<serde_json::Value
 
 pub fn get_unit_record(conn: &Connection, task_id: &str, unit_index: i32) -> Option<serde_json::Value> {
     crate::services::seedance_store::get_unit(conn, task_id, unit_index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chinese_digit_and_scene_header_parsing() {
+        assert_eq!(chinese_digit_to_number("12"), Some(12));
+        assert_eq!(chinese_digit_to_number("十"), Some(10));
+        assert_eq!(chinese_digit_to_number("十五"), Some(15));
+        assert_eq!(chinese_digit_to_number("二十"), Some(20));
+        assert_eq!(chinese_digit_to_number("二十三"), Some(23));
+
+        let h = try_parse_scene_header("【场景一：雨夜码头】（00:00-00:30）").expect("bracket header");
+        assert_eq!(h.scene_num, 1);
+        assert_eq!(h.secs, 30);
+
+        let h2 = try_parse_scene_header("## 第2场：书房（约1分15秒）").expect("md header");
+        assert_eq!(h2.scene_num, 2);
+        assert_eq!(h2.secs, 75);
+    }
+
+    #[test]
+    fn repair_json_fixes_smart_quotes_and_trailing_commas() {
+        let raw = "```json\n{\u{201c}name\u{201d}\u{ff1a}\u{201c}林晚\u{201d}\u{ff0c}\u{201c}tags\u{201d}\u{ff1a}\u{ff3b}\u{201c}冷冽\u{201d}\u{ff0c}\u{ff3d}\u{ff0c}}\n```";
+        let cleaned = strip_fences(raw);
+        let repaired = repair_json(&cleaned);
+        let parsed: serde_json::Value = serde_json::from_str(&repaired).expect("valid repaired json");
+        assert_eq!(parsed["name"], "林晚");
+        assert_eq!(parsed["tags"][0], "冷冽");
+    }
+
+    #[test]
+    fn split_script_into_paragraphs_basic() {
+        let script = "【场景1：旧宅】（约30秒）\n情节节奏：紧\n林晚推门而入，雨声骤响。\n\n沈墨回头冷笑。";
+        let (paras, scenes, total_units) = split_script_into_paragraphs(script);
+        assert_eq!(scenes.len(), 1);
+        assert!(total_units >= 1);
+        assert!(!paras.is_empty());
+
+        // Long paragraph > MAX_PARA_LEN * 3 / 2 triggers split_sentences (no lookbehind panic)
+        let long_body = "林晚推门而入，雨声骤响！沈墨回头冷笑。".repeat(35);
+        let long_script = format!("【场景1：长戏】（约60秒）\n{}", long_body);
+        let (long_paras, long_scenes, _) = split_script_into_paragraphs(&long_script);
+        assert_eq!(long_scenes.len(), 1);
+        assert!(long_paras.len() >= 2);
+    }
 }

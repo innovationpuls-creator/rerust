@@ -1,9 +1,44 @@
+use std::sync::OnceLock;
+
+use regex_lite::Regex;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::llm::config::RuntimeConfig;
 use crate::llm::server_proxy::{self, ServerLlmParams};
+
+fn score_patterns() -> &'static [Regex; 3] {
+    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            Regex::new(r"(?i)(?:Total Score|总分|综合评分)[^\d]{0,10}(\d{1,3})(?:\s*\/\s*100)?")
+                .expect("valid total score regex"),
+            Regex::new(r"(\d{1,3})\s*/\s*100").expect("valid ratio score regex"),
+            Regex::new(r"评分[^\d]{0,10}(\d{1,3})").expect("valid cn score regex"),
+        ]
+    })
+}
+
+fn pass_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(审核通过|通过|passed)").expect("valid pass regex"))
+}
+
+fn fail_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(审核未通过|未通过|failed)").expect("valid fail regex"))
+}
+
+fn scene_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^※\s").expect("valid scene marker regex"))
+}
+
+fn dialogue_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^[^\n：]{1,20}：").expect("valid dialogue line regex"))
+}
 
 fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
@@ -14,7 +49,7 @@ fn uuid() -> String {
 }
 
 fn clamp_score(value: f64) -> i32 {
-    (value.round().max(0.0).min(100.0)) as i32
+    value.round().clamp(0.0, 100.0) as i32
 }
 
 fn extract_json_object(text: &str) -> Option<serde_json::Value> {
@@ -22,8 +57,8 @@ fn extract_json_object(text: &str) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
         return Some(v);
     }
-    if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end >= start {
             let slice = &trimmed[start..=end];
             if let Ok(v) = serde_json::from_str(slice) {
                 return Some(v);
@@ -34,18 +69,11 @@ fn extract_json_object(text: &str) -> Option<serde_json::Value> {
 }
 
 fn extract_score_from_text(text: &str) -> Option<i32> {
-    let patterns = [
-        regex_lite::Regex::new(r"(?i)(?:Total Score|总分|综合评分)[^\d]{0,10}(\d{1,3})(?:\s*\/\s*100)?"),
-        regex_lite::Regex::new(r"(\d{1,3})\s*/\s*100"),
-        regex_lite::Regex::new(r"评分[^\d]{0,10}(\d{1,3})"),
-    ];
-    for re in &patterns {
-        if let Ok(re) = re {
-            if let Some(cap) = re.captures(text) {
-                if let Some(score_str) = cap.get(1) {
-                    if let Ok(n) = score_str.as_str().parse::<i32>() {
-                        return Some(clamp_score(n as f64));
-                    }
+    for re in score_patterns() {
+        if let Some(cap) = re.captures(text) {
+            if let Some(score_str) = cap.get(1) {
+                if let Ok(n) = score_str.as_str().parse::<i32>() {
+                    return Some(clamp_score(n as f64));
                 }
             }
         }
@@ -54,8 +82,8 @@ fn extract_score_from_text(text: &str) -> Option<i32> {
 }
 
 fn extract_status_from_text(text: &str, score: Option<i32>) -> Option<&'static str> {
-    let has_pass = regex_lite::Regex::new(r"(?i)(审核通过|通过|passed)").unwrap().is_match(text);
-    let has_fail = regex_lite::Regex::new(r"(?i)(审核未通过|未通过|failed)").unwrap().is_match(text);
+    let has_pass = pass_re().is_match(text);
+    let has_fail = fail_re().is_match(text);
     if has_pass && !has_fail {
         return Some("passed");
     }
@@ -82,7 +110,7 @@ fn compute_weighted_score(dimensions: &[ReviewDimension]) -> i32 {
     let total: f64 = dimensions
         .iter()
         .enumerate()
-        .map(|(i, d)| d.score as f64 * SCRIPT_DIMENSIONS[i].1)
+        .map(|(i, d)| d.score as f64 * SCRIPT_DIMENSIONS.get(i).map(|(_, w)| *w).unwrap_or(0.0))
         .sum();
     clamp_score(total)
 }
@@ -112,14 +140,8 @@ pub struct ReviewResult {
 /// Build heuristic dimension scores from script text (local fallback).
 fn build_local_dimension_scores(script_body: &str) -> Vec<ReviewDimension> {
     let text_len = script_body.trim().len();
-    let scene_count = regex_lite::Regex::new(r"(?m)^※\s")
-        .unwrap()
-        .find_iter(script_body)
-        .count();
-    let dialogue_count = regex_lite::Regex::new(r"(?m)^[^\n：]{1,20}：")
-        .unwrap()
-        .find_iter(script_body)
-        .count();
+    let scene_count = scene_marker_re().find_iter(script_body).count();
+    let dialogue_count = dialogue_line_re().find_iter(script_body).count();
     let os_count = script_body.matches("OS").count();
     let hook_signals = ["重生", "背叛", "羞辱", "系统", "复仇", "反击", "打脸", "女帝", "阎罗", "危机"];
     let hook_hits = hook_signals.iter().filter(|k| script_body.contains(**k)).count();
@@ -251,9 +273,9 @@ fn normalize_review_payload(
     let surgery_table = payload.get("surgeryTable").and_then(|v| v.as_array()).map(|arr| {
         arr.iter()
             .filter(|e| {
-                e.get("original").and_then(|v| v.as_str()).unwrap_or("").len() > 0
-                    || e.get("diagnosis").and_then(|v| v.as_str()).unwrap_or("").len() > 0
-                    || e.get("rewrite").and_then(|v| v.as_str()).unwrap_or("").len() > 0
+                !e.get("original").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+                    || !e.get("diagnosis").and_then(|v| v.as_str()).unwrap_or("").is_empty()
+                    || !e.get("rewrite").and_then(|v| v.as_str()).unwrap_or("").is_empty()
             })
             .cloned()
             .collect::<Vec<_>>()
@@ -432,19 +454,7 @@ pub async fn run_script_review(
     task_id: &str,
 ) -> Result<serde_json::Value, String> {
     let review_time = now();
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let ctx = load_script_review_context(conn, task_id)?;
 
@@ -503,4 +513,52 @@ pub fn load_persisted_script_review(conn: &Connection, task_id: &str) -> Option<
         )
         .ok()?;
     Some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_score_bounds() {
+        assert_eq!(clamp_score(-5.0), 0);
+        assert_eq!(clamp_score(89.6), 90);
+        assert_eq!(clamp_score(120.4), 100);
+    }
+
+    #[test]
+    fn extract_json_object_handles_wrapped_and_reversed_braces() {
+        assert!(extract_json_object("").is_none());
+        assert!(extract_json_object("}invalid{").is_none());
+        let wrapped = "审查结果如下：{\"score\":91,\"overallVerdict\":\"通过\"} 结束";
+        let obj = extract_json_object(wrapped).expect("json object");
+        assert_eq!(obj["score"], 91);
+    }
+
+    #[test]
+    fn extract_score_and_status_chinese() {
+        assert_eq!(extract_score_from_text("综合评分：88 / 100"), Some(88));
+        assert_eq!(extract_score_from_text("评分：150"), Some(100));
+        assert_eq!(extract_status_from_text("结论：审核通过", Some(80)), Some("passed"));
+        assert_eq!(extract_status_from_text("结论：审核未通过", Some(95)), Some("failed"));
+        assert_eq!(extract_status_from_text("无明确结论", Some(91)), Some("passed"));
+        assert_eq!(extract_status_from_text("无明确结论", Some(89)), Some("failed"));
+    }
+
+    #[test]
+    fn normalize_review_payload_filters_empty_surgery_entries() {
+        let payload = json!({
+            "score": 92,
+            "overallVerdict": "可用",
+            "surgeryTable": [
+                {"original": "", "diagnosis": "", "rewrite": ""},
+                {"original": "旧台词", "diagnosis": "太平", "rewrite": "新台词"}
+            ]
+        });
+        let result = normalize_review_payload(&payload, "※ 场1\n林晚：走。", 90, "deepseek-reasoner");
+        assert_eq!(result.status, "passed");
+        let table = result.surgery_table.expect("non-empty surgery table");
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0]["rewrite"], "新台词");
+    }
 }

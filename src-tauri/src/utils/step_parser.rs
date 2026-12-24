@@ -1,4 +1,17 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use regex_lite::Regex;
+
+fn think_block_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<think>.*?</think>").expect("valid think block regex"))
+}
+
+fn markdown_fence_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*```(?:json|JSON)?\s*$").expect("valid fence regex"))
+}
 
 /// A parsed markdown block: `## TYPE [ID]` followed by `key: value` lines.
 #[derive(Debug, Clone)]
@@ -89,9 +102,13 @@ fn parse_single_block(segment: &str) -> Option<Block> {
 
 fn parse_header(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim_start_matches('#').trim();
-    let parts: Vec<&str> = trimmed.splitn(2, char::is_whitespace).collect();
-    let type_str = parts[0].to_string();
-    let id = parts.get(1).unwrap_or(&"").trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (type_str, id) = match trimmed.split_once(char::is_whitespace) {
+        Some((t, rest)) => (t.to_string(), rest.trim().to_string()),
+        None => (trimmed.to_string(), String::new()),
+    };
     Some((type_str, id))
 }
 
@@ -104,15 +121,11 @@ fn parse_kv_line(line: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let split = if let Some(pos) = trimmed.find(':') {
-        pos
-    } else if let Some(pos) = trimmed.find('：') {
-        pos
-    } else {
-        return None;
-    };
+    let (split, ch) = trimmed
+        .char_indices()
+        .find(|&(_, c)| c == ':' || c == '：')?;
     let key = trimmed[..split].trim();
-    let value = trimmed[split + 1..].trim();
+    let value = trimmed[split + ch.len_utf8()..].trim();
     if key.is_empty() {
         return None;
     }
@@ -450,8 +463,7 @@ pub fn parse_step_output(step_number: u8, text: &str) -> Option<serde_json::Valu
 
 /// Remove `<think>...</think>` chain-of-thought blocks from model output.
 fn strip_think_blocks(s: &str) -> String {
-    let re = regex_lite::Regex::new(r"(?s)<think>.*?</think>").unwrap();
-    re.replace_all(s, "").trim().to_string()
+    think_block_re().replace_all(s, "").trim().to_string()
 }
 
 // ── Helpers ──
@@ -528,30 +540,22 @@ fn parse_list(body: &str) -> Vec<String> {
     body.lines()
         .filter_map(|line| {
             let trimmed = line.trim();
-            if trimmed.starts_with('-')
-                || trimmed.starts_with('*')
-                || trimmed.starts_with('•')
-                || trimmed.starts_with('·')
-            {
-                Some(trimmed[1..].trim().to_string())
-            } else {
-                None
-            }
+            trimmed
+                .strip_prefix(['-', '*', '•', '·'])
+                .map(|rest| rest.trim().to_string())
         })
         .collect()
 }
 
 fn parse_csv(s: &str) -> Vec<String> {
-    s.split(|c: char| c == ',' || c == '，' || c == ';' || c == '；')
+    s.split([',', '，', ';', '；'])
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty())
         .collect()
 }
 
 fn strip_markdown_fences(s: &str) -> String {
-    let re = regex_lite::Regex::new(r"(?m)^\s*```(?:json|JSON)?\s*$").unwrap();
-    let result = re.replace_all(s, "");
-    result.trim().to_string()
+    markdown_fence_re().replace_all(s, "").trim().to_string()
 }
 
 fn looks_like_json(s: &str) -> bool {
@@ -566,5 +570,147 @@ fn create_empty() -> Block {
         fields: HashMap::new(),
         raw: String::new(),
         body: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_line_handles_chinese_and_ascii_colons() {
+        assert_eq!(
+            parse_kv_line("标题：黑夜里的剑"),
+            Some(("标题".into(), "黑夜里的剑".into()))
+        );
+        assert_eq!(
+            parse_kv_line("标题：时间:23:00"),
+            Some(("标题".into(), "时间:23:00".into()))
+        );
+        assert_eq!(
+            parse_kv_line("title: Shadow"),
+            Some(("title".into(), "Shadow".into()))
+        );
+        assert_eq!(parse_kv_line("：无键"), None);
+        assert_eq!(parse_kv_line("---"), None);
+        assert_eq!(parse_kv_line("==="), None);
+        assert_eq!(parse_kv_line("——"), None);
+        assert_eq!(parse_kv_line("   "), None);
+    }
+
+    #[test]
+    fn list_handles_multibyte_bullets() {
+        let input = "- 第一项\n* 第二项\n• 第三项\n· 第四项\n普通文本";
+        assert_eq!(
+            parse_list(input),
+            vec!["第一项", "第二项", "第三项", "第四项"]
+        );
+    }
+
+    #[test]
+    fn parse_header_handles_fullwidth_space_and_empty() {
+        assert_eq!(parse_header("##"), None);
+        assert_eq!(
+            parse_header("## PREMISE\u{3000}p1"),
+            Some(("PREMISE".into(), "p1".into()))
+        );
+        assert_eq!(parse_header("## SYNOPSIS"), Some(("SYNOPSIS".into(), String::new())));
+    }
+
+    #[test]
+    fn parse_step1_chinese_fields() {
+        let md = "\
+## META
+分支：复仇线
+引导：先定冲突
+
+## PREMISE p1
+标题：涅槃重生
+主角：林晚
+欲望：夺回家族
+阻碍：未婚夫背叛
+一句话：她从坟墓里爬了出来。
+";
+        let out = parse_step_output(1, md).expect("step1 output");
+        assert_eq!(out["branch"], "复仇线");
+        assert_eq!(out["guidance"], "先定冲突");
+        assert_eq!(out["options"][0]["id"], "p1");
+        assert_eq!(out["options"][0]["title"], "涅槃重生");
+    }
+
+    #[test]
+    fn parse_step3_and_step8_multibyte_lists() {
+        let s3 = "\
+## CHARACTER c1
+姓名：沈墨
+角色：主角
+想要：真相
+---
+• 算了
+· 别急
+";
+        let out3 = parse_step3(s3);
+        assert_eq!(out3["characters"][0]["role"], "主角");
+        assert_eq!(
+            out3["characters"][0]["linguistics"]["freqWords"],
+            serde_json::json!(["算了", "别急"])
+        );
+
+        let s8 = "\
+## DOCTOR
+总分：88
+结论：接近通过
+---
+• 开头太慢
+· 对白略平
+
+## DIMENSION
+维度名：节奏
+分数：85
+评语：中段略松
+
+## REVISION_PATH
+---
+• 压缩第一场
+";
+        let out8 = parse_step8(s8);
+        assert_eq!(out8["totalScore"], 88);
+        assert_eq!(out8["issues"], serde_json::json!(["开头太慢", "对白略平"]));
+        assert_eq!(out8["revisionPath"], serde_json::json!(["压缩第一场"]));
+    }
+
+    #[test]
+    fn parse_step_output_strips_think_and_fences_and_handles_malformed() {
+        let wrapped = "<think>深度思考中文内容</think>\n```json\n{\"branch\":\"A\",\"options\":[]}\n```";
+        let parsed = parse_step_output(1, wrapped).expect("json step");
+        assert_eq!(parsed["branch"], "A");
+
+        let malformed_json = "{not valid json}\n## SYNOPSIS\n---\n雨夜独行。";
+        let fallback = parse_step_output(2, malformed_json).expect("markdown fallback");
+        assert_eq!(fallback["text"], "雨夜独行。");
+        assert_eq!(fallback["charCount"], 5);
+
+        assert!(parse_step_output(99, "").is_none());
+        assert_eq!(parse_step1("")["options"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn parse_selfcheck_chinese_status() {
+        let md = "\
+## CHECK 1
+检查点：钩子强度
+状态：warn
+问题：前三秒不够狠
+建议：前置危机
+";
+        let items = parse_selfcheck(md);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], "warn");
+        assert_eq!(items[0]["issue"], "前三秒不够狠");
+    }
+
+    #[test]
+    fn parse_csv_chinese_delimiters() {
+        assert_eq!(parse_csv("甲，乙;丙；丁, "), vec!["甲", "乙", "丙", "丁"]);
     }
 }

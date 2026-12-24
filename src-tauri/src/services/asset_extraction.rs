@@ -1,9 +1,30 @@
+use std::sync::OnceLock;
+
+use regex_lite::Regex;
 use rusqlite::{params, Connection};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::llm::config::RuntimeConfig;
 use crate::llm::server_proxy::{self, ServerLlmParams};
+
+fn character_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\*\*(.{1,8})\*\*(?:\s*(?:（[^）]*）))?\s*[：:]")
+            .expect("valid character regex")
+    })
+}
+
+fn scene_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\*\*场景[：:]\*\*\s*([^\n]+)").expect("valid scene regex"))
+}
+
+fn time_of_day_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[·・]\s*(日|夜|晨|黄昏|傍晚|午|晚)").expect("valid time regex"))
+}
 
 fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
@@ -29,8 +50,8 @@ fn extract_json_array(text: &str) -> Option<Vec<serde_json::Value>> {
             }
         }
     }
-    if let Some(start) = trimmed.find('[') {
-        if let Some(end) = trimmed.rfind(']') {
+    if let (Some(start), Some(end)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if end >= start {
             let slice = &trimmed[start..=end];
             if let Ok(v) = serde_json::from_str::<Vec<serde_json::Value>>(slice) {
                 return Some(v);
@@ -86,9 +107,8 @@ fn normalize_prop(raw: &serde_json::Value) -> serde_json::Value {
 
 /// Regex-based character extraction from script text (local fallback).
 fn extract_characters_from_script(script_body: &str) -> Vec<serde_json::Value> {
-    let re = regex_lite::Regex::new(r"\*\*(.{1,8})\*\*(?:\s*(?:（[^）]*）))?\s*[：:]").unwrap();
     let mut names: Vec<(String, String)> = Vec::new();
-    for cap in re.captures_iter(script_body) {
+    for cap in character_re().captures_iter(script_body) {
         let name = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("").to_string();
         if name.is_empty() || name.starts_with("场景") || name.starts_with("出场") {
             continue;
@@ -97,8 +117,17 @@ fn extract_characters_from_script(script_body: &str) -> Vec<serde_json::Value> {
             continue;
         }
         let pos = cap.get(0).map(|m| m.start()).unwrap_or(0);
-        let before = &script_body[if pos > 100 { pos - 100 } else { 0 }..pos];
-        let role = if before.contains("女主") { "女主" } else if before.contains("男主") { "男主" } else if before.contains("反派") { "反派" } else { "" };
+        let start = crate::services::ceil_char_boundary(script_body, pos.saturating_sub(100));
+        let before = script_body.get(start..pos).unwrap_or("");
+        let role = if before.contains("女主") {
+            "女主"
+        } else if before.contains("男主") {
+            "男主"
+        } else if before.contains("反派") {
+            "反派"
+        } else {
+            ""
+        };
         names.push((name, role.to_string()));
     }
     names
@@ -122,17 +151,15 @@ fn extract_characters_from_script(script_body: &str) -> Vec<serde_json::Value> {
 
 /// Regex-based scene extraction from script text (local fallback).
 fn extract_scenes_from_script(script_body: &str) -> Vec<serde_json::Value> {
-    let re = regex_lite::Regex::new(r"\*\*场景[：:]\*\*\s*([^\n]+)").unwrap();
     let mut scenes = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for cap in re.captures_iter(script_body) {
+    for cap in scene_re().captures_iter(script_body) {
         let raw = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         if raw.is_empty() || seen.contains(raw) {
             continue;
         }
         seen.insert(raw.to_string());
-        let time_re = regex_lite::Regex::new(r"[·・]\s*(日|夜|晨|黄昏|傍晚|午|晚)").unwrap();
-        let time_of_day = time_re
+        let time_of_day = time_of_day_re()
             .captures(raw)
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_string())
@@ -238,19 +265,7 @@ pub async fn run_asset_extraction(
     task_id: &str,
 ) -> Result<serde_json::Value, String> {
     let time = now();
-    let settings = crate::db::crud::get_app_settings(conn);
-    let runtime_config = RuntimeConfig {
-        api_key: settings.text_key,
-        api_base_url: settings.text_endpoint,
-        default_model: settings.text_model,
-        text_mode: settings.text_mode,
-        mode: "remote-configured".into(),
-        image_endpoint: String::new(),
-        image_key: String::new(),
-        image_model: String::new(),
-        review_threshold: settings.review_threshold as u8,
-        enable_local_save: settings.enable_local_save,
-    };
+    let runtime_config = crate::services::runtime_config_from_conn(conn);
 
     let script_body = load_script_body(conn, task_id)?;
     let mut fallback_used = false;
@@ -321,4 +336,52 @@ pub async fn run_asset_extraction(
 /// Update assets directly (from user edit).
 pub fn update_assets(conn: &Connection, task_id: &str, characters: &str, scenes: &str, props: &str) {
     crate::db::crud::update_assets(conn, task_id, characters, scenes, props);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_json_array_variants_and_reversed_brackets() {
+        assert!(extract_json_array("").is_none());
+        assert!(extract_json_array("]broken[").is_none());
+        assert!(extract_json_array(r#"结果：{"characters":[broken}"#).is_none());
+        let wrapped = r#"结果：{"characters":[{"name":"林晚"}]}"#;
+        assert_eq!(extract_json_array(wrapped).unwrap()[0]["name"], "林晚");
+        let pure_obj = r#"{"characters":[{"name":"林晚"}]}"#;
+        assert_eq!(extract_json_array(pure_obj).unwrap().len(), 1);
+        let prose_arr = r#"以下是角色：[{"name":"沈墨"}] 完成"#;
+        assert_eq!(extract_json_array(prose_arr).unwrap()[0]["name"], "沈墨");
+    }
+
+    #[test]
+    fn extract_characters_utf8_boundary_safe_with_roles() {
+        // Long Chinese prefix guarantees pos - 100 lands inside a 3-byte UTF-8 character
+        let prefix = "女主林晚静静地站在廊下看着窗外细雨飘落，心中早已下定决心今晚一定要揭开真相。";
+        let script = format!(
+            "{}**场景：** 旧宅·夜\n**出场：** 若干\n**林晚**（冷笑）：来了吗？\n**林晚**：再说一遍。\n**沈墨**：嗯。",
+            prefix
+        );
+        let chars = extract_characters_from_script(&script);
+        assert_eq!(chars.len(), 2);
+        assert_eq!(chars[0]["name"], "林晚");
+        assert_eq!(chars[1]["name"], "沈墨");
+    }
+
+    #[test]
+    fn extract_scenes_dedup_and_time_of_day() {
+        let script = "**场景：** 码头·夜\n**场景：** 码头·夜\n**场景：** 书房・晨";
+        let scenes = extract_scenes_from_script(script);
+        assert_eq!(scenes.len(), 2);
+        assert_eq!(scenes[0]["timeOfDay"], "夜");
+        assert_eq!(scenes[1]["timeOfDay"], "晨");
+    }
+
+    #[test]
+    fn normalize_defaults() {
+        assert_eq!(normalize_character(&json!({}))["name"], "Unknown");
+        assert_eq!(normalize_scene(&json!({}))["name"], "Unknown");
+        assert_eq!(normalize_prop(&json!({}))["name"], "Unknown");
+    }
 }

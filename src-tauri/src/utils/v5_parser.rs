@@ -1,5 +1,58 @@
+use std::sync::OnceLock;
+
+use regex_lite::Regex;
 use serde::Deserialize;
 use serde::Serialize;
+
+fn typed_block_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^(##+\s+\S+)").expect("valid typed block header regex"))
+}
+
+fn copy_start_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)═{3,}.*?📋?\s*COPY\s*区\s*START").expect("valid copy start regex"))
+}
+
+fn copy_end_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)═{3,}.*?📋?\s*COPY\s*区\s*END").expect("valid copy end regex"))
+}
+
+fn note_start_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)═{3,}.*?📝?\s*NOTE\s*区\s*START").expect("valid note start regex"))
+}
+
+fn note_end_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)═{3,}.*?📝?\s*NOTE\s*区\s*END").expect("valid note end regex"))
+}
+
+fn sep_line_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^═+\s*$").expect("valid separator line regex"))
+}
+
+fn traceback_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^##\s*(段号溯源|溯源)").expect("valid traceback header regex"))
+}
+
+fn next_hint_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^##\s*(下一单元衔接参考|衔接参考|nextUnitHint|next)").expect("valid next hint header regex"))
+}
+
+fn selfcheck_header_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^##\s*(自检报告|自检)").expect("valid selfcheck header regex"))
+}
+
+fn selfcheck_item_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(G-?\d+(?:\.\d+)?)[:\s：]+(.+)$").expect("valid selfcheck item regex"))
+}
 
 // ── Data types ──
 
@@ -79,37 +132,29 @@ struct TypedBlock {
 
 /// Split markdown by `## TYPE [ID]` headers into typed blocks.
 fn parse_typed_blocks(markdown: &str) -> Vec<TypedBlock> {
-    // Split on lines starting with ## (lookahead via positions)
-    let re = regex_lite::Regex::new(r"(?m)^(##+\s+\S+)").unwrap();
-    let mut headers: Vec<(usize, String)> = Vec::new();
+    let re = typed_block_header_re();
+    let mut headers: Vec<(usize, &str)> = Vec::new();
     for cap in re.find_iter(markdown) {
-        headers.push((cap.start(), cap.as_str().to_string()));
+        headers.push((cap.start(), cap.as_str()));
     }
 
     let mut blocks = Vec::new();
     for i in 0..headers.len() {
-        let start = headers[i].0;
-        let header_line = &headers[i].1;
+        let (start, header_line) = headers[i];
         let end = if i + 1 < headers.len() {
             headers[i + 1].0
         } else {
             markdown.len()
         };
 
-        let body = markdown[start + header_line.len()..end].trim();
+        let body_start = start + header_line.len();
+        let body = markdown.get(body_start..end).unwrap_or("").trim();
 
         // Parse header: "## TYPE [ID]"
         let header_trimmed = header_line.trim_start_matches('#').trim();
-        let (type_name, id) = if let Some(space) = header_trimmed.find(char::is_whitespace) {
-            let tn = header_trimmed[..space].trim();
-            let rest = header_trimmed[space..].trim();
-            if rest.is_empty() {
-                (tn.to_string(), String::new())
-            } else {
-                (tn.to_string(), rest.to_string())
-            }
-        } else {
-            (header_trimmed.to_string(), String::new())
+        let (type_name, id) = match header_trimmed.split_once(char::is_whitespace) {
+            Some((tn, rest)) => (tn.trim().to_string(), rest.trim().to_string()),
+            None => (header_trimmed.to_string(), String::new()),
         };
 
         // Parse KV fields from body
@@ -119,10 +164,10 @@ fn parse_typed_blocks(markdown: &str) -> Vec<TypedBlock> {
             if trimmed.is_empty() || trimmed.starts_with("---") {
                 continue;
             }
-            // Match "key: value" or "key：value"
-            if let Some(idx) = trimmed.find(|c: char| c == ':' || c == '：') {
+            // Match "key: value" or "key：value" safely across UTF-8 boundaries
+            if let Some((idx, ch)) = trimmed.char_indices().find(|&(_, c)| c == ':' || c == '：') {
                 let key = trimmed[..idx].trim();
-                let value = trimmed[idx + 1..].trim();
+                let value = trimmed[idx + ch.len_utf8()..].trim();
                 if !key.is_empty() {
                     fields.insert(key.to_string(), value.to_string());
                 }
@@ -293,7 +338,7 @@ pub fn parse_v5_analysis(markdown: &str) -> V5Analysis {
     if para_blocks.is_empty() {
         warnings.push("0 PARA blocks · 异常 (段落标注为空)".to_string());
     }
-    if units.len() > 0 && total_units > 0 && total_units != units.len() {
+    if !units.is_empty() && total_units > 0 && total_units != units.len() {
         warnings.push(format!("totalUnits={} 但实际 {} 个 UNIT · 用实际数", total_units, units.len()));
     }
     let resolved_total_units = if units.is_empty() { total_units } else { units.len() };
@@ -348,6 +393,20 @@ pub struct DualRegion {
     pub note_area: NoteArea,
 }
 
+fn extract_between_markers(text: &str, start_pos: usize, end_pos: usize) -> String {
+    if end_pos <= start_pos {
+        return String::new();
+    }
+    let Some(slice) = text.get(start_pos..end_pos) else {
+        return String::new();
+    };
+    let body = match slice.find('\n') {
+        Some(nl) => &slice[nl + 1..],
+        None => "",
+    };
+    sep_line_re().replace_all(body.trim(), "").trim().to_string()
+}
+
 /// Parse V5 F1 dual-region markdown:
 ///   ═══ COPY 区 START ═══
 ///   ...
@@ -355,39 +414,30 @@ pub struct DualRegion {
 ///   ...
 ///   ═══ NOTE 区 END ═══
 pub fn parse_dual_region(text: &str) -> DualRegion {
-    // Loose matching for various separator formats
-    let copy_start_re = regex_lite::Regex::new(r"(?i)═{3,}.*?📋?\s*COPY\s*区\s*START").unwrap();
-    let copy_end_re = regex_lite::Regex::new(r"(?i)═{3,}.*?📋?\s*COPY\s*区\s*END").unwrap();
-    let note_start_re = regex_lite::Regex::new(r"(?i)═{3,}.*?📝?\s*NOTE\s*区\s*START").unwrap();
-    let note_end_re = regex_lite::Regex::new(r"(?i)═{3,}.*?📝?\s*NOTE\s*区\s*END").unwrap();
+    let copy_start = copy_start_re().find(text).map(|m| m.start());
+    let copy_end = copy_end_re().find(text).map(|m| m.start());
+    let note_start = note_start_re().find(text).map(|m| m.start());
+    let note_end = note_end_re().find(text).map(|m| m.start());
 
-    let copy_start = copy_start_re.find(text).map(|m| m.start());
-    let copy_end = copy_end_re.find(text).map(|m| m.start());
-    let note_start = note_start_re.find(text).map(|m| m.start());
-    let note_end = note_end_re.find(text).map(|m| m.start());
-
-    let mut copy_area = String::new();
-    let mut note_raw = String::new();
-
-    if let (Some(cs), Some(ce)) = (copy_start, copy_end) {
+    let copy_area = if let (Some(cs), Some(ce)) = (copy_start, copy_end) {
         if ce > cs {
-            let after_start = text[cs..].find('\n').unwrap_or(0);
-            copy_area = text[cs + after_start + 1..ce].trim().to_string();
-            let sep_re = regex_lite::Regex::new(r"(?m)^═+\s*$").unwrap();
-            copy_area = sep_re.replace_all(&copy_area, "").trim().to_string();
+            extract_between_markers(text, cs, ce)
+        } else {
+            String::new()
         }
     } else {
-        copy_area = text.trim().to_string();
-    }
+        text.trim().to_string()
+    };
 
-    if let (Some(ns), Some(ne)) = (note_start, note_end) {
+    let note_raw = if let (Some(ns), Some(ne)) = (note_start, note_end) {
         if ne > ns {
-            let after_start = text[ns..].find('\n').unwrap_or(0);
-            note_raw = text[ns + after_start + 1..ne].trim().to_string();
-            let sep_re = regex_lite::Regex::new(r"(?m)^═+\s*$").unwrap();
-            note_raw = sep_re.replace_all(&note_raw, "").trim().to_string();
+            extract_between_markers(text, ns, ne)
+        } else {
+            String::new()
         }
-    }
+    } else {
+        String::new()
+    };
 
     // Parse NOTE area
     let mut self_check_report: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -396,41 +446,38 @@ pub fn parse_dual_region(text: &str) -> DualRegion {
     let mut traceback_lines: Vec<String> = Vec::new();
     let mut next_hint_lines: Vec<String> = Vec::new();
 
-    let traceback_header_re = regex_lite::Regex::new(r"(?i)^##\s*(段号溯源|溯源)").unwrap();
-    let next_hint_header_re = regex_lite::Regex::new(r"(?i)^##\s*(下一单元衔接参考|衔接参考|nextUnitHint|next)").unwrap();
-    let selfcheck_header_re = regex_lite::Regex::new(r"(?i)^##\s*(自检报告|自检)").unwrap();
-    let selfcheck_item_re = regex_lite::Regex::new(r"^(G-?\d+(?:\.\d+)?)[:\s：]+(.+)$").unwrap();
-
     for line in note_raw.lines() {
         let trimmed = line.trim();
-        if traceback_header_re.is_match(trimmed) {
+        if traceback_header_re().is_match(trimmed) {
             in_traceback = true;
             in_next_hint = false;
             continue;
         }
-        if next_hint_header_re.is_match(trimmed) {
+        if next_hint_header_re().is_match(trimmed) {
             in_next_hint = true;
             in_traceback = false;
             continue;
         }
-        if selfcheck_header_re.is_match(trimmed) {
+        if selfcheck_header_re().is_match(trimmed) {
             in_traceback = false;
             in_next_hint = false;
             continue;
         }
 
-        if let Some(cap) = selfcheck_item_re.captures(trimmed) {
-            let key = cap.get(1).unwrap().as_str().replace(' ', "");
-            let val = cap.get(2).unwrap().as_str().trim().to_string();
-            let status = if val.contains('❌') || val.contains("fail") || val.contains("失败") || val.contains("违反") {
-                "fail"
-            } else if val.contains('⚠') || val.contains("warn") || val.contains("警告") {
-                "warn"
-            } else {
-                "pass"
-            };
-            self_check_report.insert(key, status.to_string());
-            continue;
+        if let Some(cap) = selfcheck_item_re().captures(trimmed) {
+            if let (Some(k), Some(v)) = (cap.get(1), cap.get(2)) {
+                let key = k.as_str().replace(' ', "");
+                let val = v.as_str().trim();
+                let status = if val.contains('❌') || val.contains("fail") || val.contains("失败") || val.contains("违反") {
+                    "fail"
+                } else if val.contains('⚠') || val.contains("warn") || val.contains("警告") {
+                    "warn"
+                } else {
+                    "pass"
+                };
+                self_check_report.insert(key, status.to_string());
+                continue;
+            }
         }
 
         if in_traceback && !trimmed.is_empty() {
@@ -451,5 +498,91 @@ pub fn parse_dual_region(text: &str) -> DualRegion {
             self_check_report,
             next_unit_hint: if next_unit_hint.is_empty() { None } else { Some(next_unit_hint) },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_v5_analysis_chinese_colons_and_warnings() {
+        let md = "\
+## META
+结构类型：multi-thread
+总时长：60
+总单元数：2
+
+## PARA §1
+人物：林晚
+动作：推门而入
+台词：我回来了：现在。
+情绪：冷冽
+
+## PEAK §1
+类型：冲突爆点
+原文引用：推门而入
+
+## UNIT 1
+段号引用：§1，§2
+时长秒：14
+场景类型：快节奏文戏
+分镜数：3
+摘要：主角回归
+起幅锚点：手按门把
+落幅锚点：眼神定格
+场号：1
+";
+        let analysis = parse_v5_analysis(md);
+        assert_eq!(analysis.structure_type, "multi-thread");
+        assert_eq!(analysis.total_sec, 60);
+        assert_eq!(analysis.total_units, 1);
+        assert_eq!(analysis.paragraph_facts.len(), 1);
+        assert_eq!(analysis.paragraph_facts[0].facts["dialogue"], "我回来了：现在。");
+        assert_eq!(analysis.units[0].section_refs, vec!["§1", "§2"]);
+        assert_eq!(analysis.units[0].scene_id, Some(1));
+        assert!(analysis.warnings.iter().any(|w| w.contains("totalUnits=2")));
+    }
+
+    #[test]
+    fn parse_v5_analysis_empty_input() {
+        let analysis = parse_v5_analysis("");
+        assert!(analysis.units.is_empty());
+        assert_eq!(analysis.warnings.len(), 3);
+    }
+
+    #[test]
+    fn parse_dual_region_full_and_malformed_same_line() {
+        let text = "\
+═══ 📋 COPY 区 START ═══
+镜头一：雨夜长街，主角缓步前行。
+═══ 📋 COPY 区 END · 📝 NOTE 区 START ═══
+## 段号溯源
+§1 雨夜开场
+## 下一单元衔接参考
+保持冷蓝光影
+## 自检报告
+G-1：通过
+G-2: ❌ 违反构图
+G-3：⚠ 警告节奏偏慢
+═══ 📝 NOTE 区 END ═══
+";
+        let dual = parse_dual_region(text);
+        assert_eq!(dual.copy_area, "镜头一：雨夜长街，主角缓步前行。");
+        assert_eq!(dual.note_area.traceback, "§1 雨夜开场");
+        assert_eq!(dual.note_area.next_unit_hint.as_deref(), Some("保持冷蓝光影"));
+        assert_eq!(dual.note_area.self_check_report.get("G-1").map(String::as_str), Some("pass"));
+        assert_eq!(dual.note_area.self_check_report.get("G-2").map(String::as_str), Some("fail"));
+        assert_eq!(dual.note_area.self_check_report.get("G-3").map(String::as_str), Some("warn"));
+
+        // Markers on the same line without newline must not panic on UTF-8 '═'
+        let same_line = "═══ COPY 区 START ═══ COPY 区 END ═══ NOTE 区 START ═══ NOTE 区 END";
+        let dual_same = parse_dual_region(same_line);
+        assert_eq!(dual_same.copy_area, "");
+        assert_eq!(dual_same.note_area.traceback, "");
+
+        let empty = parse_dual_region("");
+        assert_eq!(empty.copy_area, "");
+        assert!(empty.note_area.next_unit_hint.is_none());
     }
 }
