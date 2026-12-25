@@ -100,12 +100,176 @@ interface ToastState {
 }
 
 type PiModalSection = 'model' | 'auth' | 'media';
+type PreviewMode = 'start' | 'script' | 'desk' | null;
+
+interface PrefillProjectState {
+  projectId: string;
+  title: string;
+  concept: string;
+}
 
 const EMPTY_BIBLE: AssetBibleState = {
   characters: [],
   scenes: [],
   props: [],
 };
+
+const PREVIEW_MODEL = 'gpt-6-luna';
+const PREVIEW_PROVIDER = 'openai-codex';
+
+const PREVIEW_SAMPLE_SCRIPT = `第一场 · 末班地铁站失物招领处 · 夜 · 内
+
+凌晨零点十七分，末班车驶离后，站台迅速沉入低沉的电流嗡鸣。荧光灯管在头顶轻轻发颤，投下一圈微黄的光晕。
+
+周宁穿着洗得发白的深灰站务外套，坐在玻璃隔窗后的木桌前，低头核对当晚的登记簿。桌角摆着一只停在十一点五十八分的银色老式怀表，表盖内侧刻着一行极细的小字。
+
+脚步声在空旷的通道里由远及近。陈暮停在窗前，袖口还沾着雨水，呼吸微微发促。
+
+陈暮
+（压低声音）
+刚才九号线末班车上，有没有人交来一只银色怀表？
+
+周宁抬起头，目光穿过玻璃反光，在陈暮脸上停顿两秒，缓缓将怀表推到递物口。
+
+周宁
+登记时间是三分钟前。你跑得很快。
+
+陈暮盯着表盘，指尖刚触到冰凉的金属边缘，广播突然发出一声短促的电流爆响，整条通道的灯光暗了一瞬。
+
+第二场 · 站台换乘通道 · 夜 · 内
+
+冷蓝色的应急灯依次亮起，湿漉漉的地砖映出两人拉长的影子。周宁锁好招领处卷帘门，提着钥匙串走到陈暮身旁。
+
+银色老式怀表在陈暮掌心悄然重新走动，秒针发出清脆而规律的滴答声。
+
+周宁
+表盖里面写着明天的日期。这已经不是这个星期第一次有人来找它了。
+
+陈暮怔住，抬头望向空无一人的扶梯尽头。那里，一双湿透的帆布鞋正安静地朝下走来。`;
+
+const PREVIEW_RECENT_PROJECTS: ScreenplayProjectSummary[] = [
+  {
+    projectId: 'preview-empty-1',
+    name: '一个程序员发现代码库被删除了',
+    concept:
+      '凌晨两点，值班工程师林远收到线上告警，打开终端却发现公司核心代码库和所有备份分支在同一分钟内被彻底清空。',
+    updatedAt: '2026-12-25T05:40:00.000Z',
+  },
+  {
+    projectId: 'preview-script-1',
+    name: '末班地铁的失物招领',
+    concept:
+      '午夜停运后的地铁站失物招领处，站务员周宁收到一只刻着明天日期的银色老式怀表。',
+    updatedAt: '2026-12-24T21:15:00.000Z',
+  },
+];
+
+const PREVIEW_BIBLE: AssetBibleState = {
+  characters: [
+    {
+      id: 'preview-char-1',
+      name: '周宁',
+      subtitle: '夜班站务员',
+      description: '三十出头，沉静克制，穿着洗得发白的深灰站务外套，对时间细节极度敏锐。',
+      visualPrompt:
+        '32岁中国男性夜班地铁站务员，穿着微旧深灰色制服外套，神情冷静克制，低对比度电影人像光影，暖黄顶光与冷蓝环境反光',
+    },
+  ],
+  scenes: [
+    {
+      id: 'preview-scene-1',
+      name: '末班地铁站失物招领处',
+      subtitle: '内景 · 深夜',
+      description: '空旷站台尽头的玻璃值班室，荧光灯微黄发颤，木桌整洁却透着岁月磨损。',
+      visualPrompt:
+        '深夜停运的中国城市地铁站失物招领处，旧玻璃隔窗，木质登记台，微颤暖黄荧光灯，湿润地砖冷蓝反光，35mm电影胶片质感',
+    },
+  ],
+  props: [
+    {
+      id: 'preview-prop-1',
+      name: '银色老式怀表',
+      subtitle: '核心线索道具',
+      description: '表盖磨出细微划痕，指针停在十一点五十八分，内盖刻着明天日期。',
+      visualPrompt:
+        '特写镜头下的银色老式机械怀表，拉丝金属质感与轻微划痕，表盘停在11:58，微弱暖光反射，浅景深电影摄影',
+    },
+  ],
+};
+
+const PREVIEW_SHOTS: ShotCardData[] = [
+  {
+    unitIndex: 0,
+    title: '空旷站台与招领处灯光',
+    durationSec: 10,
+    subShotCount: 3,
+    sceneType: '建立镜头',
+    summary: '末班车驶离后站台陷入安静，镜头缓缓推向亮着暖光的失物招领处玻璃窗。',
+    copyArea:
+      '中远景缓慢推进，深夜空旷地铁站台，末班车尾灯消失在隧道深处，头顶荧光灯发出微弱暖黄光晕，冷蓝地砖倒影清晰；玻璃隔窗内周宁低头核对登记簿，35mm 胶片质感，低沉地铁电流环境音。',
+    noteArea: '冷暖色温对照建立夜班孤独感，节奏克制缓慢。',
+    status: 'done',
+    sceneIndexHint: 0,
+  },
+  {
+    unitIndex: 1,
+    title: '桌角停摆的银色老式怀表',
+    durationSec: 8,
+    subShotCount: 2,
+    sceneType: '特写',
+    summary: '微距特写桌面上的银色老式怀表，时针与分针凝固在十一点五十八分。',
+    copyArea:
+      '微距浅景深特写，旧木桌角静放一只银色老式机械怀表，拉丝金属表面有细微划痕，表盘指针停在 11:58；一束暖黄灯影缓缓扫过玻璃表镜，背景虚化处传来渐近的潮湿脚步声。',
+    noteArea: '为第二场怀表重新走动埋下视觉与声音伏笔。',
+    status: 'done',
+    sceneIndexHint: 0,
+  },
+  {
+    unitIndex: 2,
+    title: '隔窗对视与递出怀表',
+    durationSec: 12,
+    subShotCount: 3,
+    sceneType: '叙事',
+    summary: '陈暮带着雨水停在玻璃窗前低声询问，周宁沉默两秒后将怀表缓缓推过递物口。',
+    copyArea:
+      '过肩中近景，隔着带细微反光的招领处玻璃窗，衣袖微湿的陈暮屏息望向窗内；切周宁正面近景，目光克制停顿两秒，手指轻推银色怀表滑过递物槽，窗灯突然闪烁一下并伴随短促广播电流声。',
+    noteArea: '闪烁时刻精确卡在陈暮指尖触表边缘，衔接换乘通道冷蓝应急灯。',
+    status: 'done',
+    sceneIndexHint: 0,
+  },
+];
+
+function detectPreviewMode(): PreviewMode {
+  if (isTauri() || typeof window === 'undefined') return null;
+  try {
+    const raw = new URLSearchParams(window.location.search).get('preview');
+    if (raw === 'start' || raw === 'script' || raw === 'desk') return raw;
+  } catch {
+    // Ignore URL parsing errors
+  }
+  return null;
+}
+
+function cleanExtractedScriptText(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.content === 'string' &&
+        Object.keys(parsed).length <= 2
+      ) {
+        return parsed.content.trim() ? parsed.content : '';
+      }
+    } catch {
+      // Keep raw text if not valid JSON
+    }
+  }
+  return raw;
+}
 
 function initialAgentStageStatuses(): Record<AgentStageId, AgentStageStatus> {
   return {
@@ -300,7 +464,7 @@ function buildArchiveFromAgentArtifacts(params: {
   const totalSec = seedanceUnits.reduce((sum, u) => sum + (Number(u.durationSec) || 0), 0);
 
   return {
-    version: '3.2.0',
+    version: '3.3.0',
     exportedAt: now,
     project: {
       name: title,
@@ -356,7 +520,7 @@ function computeLocalQualityReview(shots: ShotCardData[]): MediaReviewResult {
       issues.push({
         severity: 'high',
         message: `镜 ${String(shot.unitIndex + 1).padStart(2, '0')}（${shot.title}）提示词为空`,
-        suggestion: '点击右上角重写图标或 AI 拆镜补齐提示词。',
+        suggestion: '点击右上角重写图标或生成分镜补齐提示词。',
       });
       continue;
     }
@@ -410,42 +574,91 @@ function sleep(ms: number): Promise<void> {
 
 export function App() {
   const isMacTauri = useMemo(() => detectMacTauri(), []);
+  const previewMode = useMemo(() => detectPreviewMode(), []);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('slate');
-  const [appVersion, setAppVersion] = useState<string>('3.2.0');
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
+    if (previewMode === 'script' || previewMode === 'desk') return 'table';
+    return 'slate';
+  });
+  const [appVersion, setAppVersion] = useState<string>('3.3.0');
 
   // Active project & linked data
-  const [recentProjects, setRecentProjects] = useState<ScreenplayProjectSummary[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [recentProjects, setRecentProjects] = useState<ScreenplayProjectSummary[]>(() =>
+    previewMode ? PREVIEW_RECENT_PROJECTS : []
+  );
+  const [prefillProject, setPrefillProject] = useState<PrefillProjectState | null>(() => {
+    if (previewMode === 'start') {
+      return {
+        projectId: 'preview-empty-1',
+        title: '一个程序员发现代码库被删除了',
+        concept:
+          '凌晨两点，值班工程师林远收到线上告警，打开终端却发现公司核心代码库和所有备份分支在同一分钟内被彻底清空。监控日志显示最后一次提交来自他自己的工号……',
+      };
+    }
+    return null;
+  });
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    if (previewMode === 'script') return 'preview-script-1';
+    if (previewMode === 'desk') return 'preview-desk-1';
+    return null;
+  });
   const [activeProject, setActiveProject] = useState<ScreenplayProject | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeTask, setActiveTask] = useState<ScriptTaskDetail | null>(null);
-  const [activeProjectTitle, setActiveProjectTitle] = useState<string | null>(null);
+  const [activeProjectTitle, setActiveProjectTitle] = useState<string | null>(() => {
+    if (previewMode === 'script' || previewMode === 'desk') return '末班地铁的失物招领';
+    return null;
+  });
 
   // Scene-first manuscript editing
-  const [scriptText, setScriptText] = useState<string>('');
+  const [scriptText, setScriptText] = useState<string>(() => {
+    if (previewMode === 'script' || previewMode === 'desk') return PREVIEW_SAMPLE_SCRIPT;
+    return '';
+  });
   const [sourceStep, setSourceStep] = useState<number | null>(5);
   const [activeSceneIndex, setActiveSceneIndex] = useState<number>(0);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  // Visual bible, shots, quality review & media generations
-  const [assetBible, setAssetBible] = useState<AssetBibleState>(EMPTY_BIBLE);
-  const [shots, setShots] = useState<ShotCardData[]>([]);
+  // Visual assets, shots, quality review & media generations
+  const [assetBible, setAssetBible] = useState<AssetBibleState>(() =>
+    previewMode === 'desk' ? PREVIEW_BIBLE : EMPTY_BIBLE
+  );
+  const [shots, setShots] = useState<ShotCardData[]>(() =>
+    previewMode === 'desk' ? PREVIEW_SHOTS : []
+  );
   const [mediaGenerations, setMediaGenerations] = useState<MediaGenerationRecord[]>([]);
   const [freshMediaIds, setFreshMediaIds] = useState<Set<string>>(() => new Set());
   const [generatingImageUnits, setGeneratingImageUnits] = useState<Set<number>>(() => new Set());
   const [generatingVideoUnits, setGeneratingVideoUnits] = useState<Set<number>>(() => new Set());
   const [reviewResult, setReviewResult] = useState<MediaReviewResult | null>(null);
+  const [isGeneratingScript, setIsGeneratingScript] = useState(false);
   const [isExtractingAssets, setIsExtractingAssets] = useState(false);
   const [isGeneratingShots, setIsGeneratingShots] = useState(false);
 
   // Pi SDK & media config state
   const [sidecarStatus, setSidecarStatus] = useState<PiSidecarStatus | null>(null);
   const [authStatus, setAuthStatus] = useState<PiAuthStatus | null>(null);
-  const [providers, setProviders] = useState<PiProviderInfo[]>([]);
+  const [providers, setProviders] = useState<PiProviderInfo[]>(() =>
+    previewMode
+      ? [
+          {
+            id: PREVIEW_PROVIDER,
+            name: 'OpenAI Codex',
+            supportsOAuth: true,
+            connected: true,
+            authType: 'oauth',
+            defaultModel: PREVIEW_MODEL,
+          },
+        ]
+      : []
+  );
   const [models, setModels] = useState<PiModelInfo[]>([]);
-  const [activeProvider, setActiveProvider] = useState<string | null>(null);
-  const [activeModel, setActiveModel] = useState<string | null>(null);
+  const [activeProvider, setActiveProvider] = useState<string | null>(() =>
+    previewMode ? PREVIEW_PROVIDER : null
+  );
+  const [activeModel, setActiveModel] = useState<string | null>(() =>
+    previewMode ? PREVIEW_MODEL : null
+  );
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('medium');
   const [temperature, setTemperature] = useState<number>(0.7);
   const [usageSummary, setUsageSummary] = useState<PiUsageSummary | null>(null);
@@ -644,7 +857,14 @@ export function App() {
   }, []);
 
   const openProject = useCallback(
-    async (projectId: string, options?: { switchToTable?: boolean; fallbackTaskId?: string | null }) => {
+    async (
+      projectId: string,
+      options?: {
+        switchToTable?: boolean;
+        fallbackTaskId?: string | null;
+        redirectEmptyToSlate?: boolean;
+      }
+    ) => {
       if (!isTauri()) {
         setActiveProjectId(projectId);
         if (options?.switchToTable !== false) setWorkspaceMode('table');
@@ -657,21 +877,36 @@ export function App() {
           showToast('未找到该项目数据', 'warn');
           return;
         }
+        const resolvedTitle =
+          proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本';
+        const linkedId = proj.linkedScriptTaskId || options?.fallbackTaskId || null;
+
         setActiveProjectId(proj.projectId);
         setActiveProject(proj);
-        setActiveProjectTitle(proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本');
+        setActiveProjectTitle(resolvedTitle);
         setReviewResult(null);
         setActiveSceneIndex(0);
         setSaveStatus('idle');
-
-        const linkedId = proj.linkedScriptTaskId || options?.fallbackTaskId || null;
         setActiveTaskId(linkedId);
 
         const taskRes = await loadTaskRelatedData(linkedId);
         const extracted = extractBestScriptText(proj, taskRes ?? null);
-        setScriptText(extracted.text);
+        const cleanedText = cleanExtractedScriptText(extracted.text);
+        setScriptText(cleanedText);
         setSourceStep(extracted.sourceStep ?? 5);
 
+        const isEmpty = cleanedText.trim().length === 0;
+        if (options?.redirectEmptyToSlate && isEmpty) {
+          setPrefillProject({
+            projectId: proj.projectId,
+            title: proj.init?.name || '',
+            concept: proj.init?.concept || '',
+          });
+          setWorkspaceMode('slate');
+          return;
+        }
+
+        setPrefillProject(null);
         if (options?.switchToTable !== false) {
           setWorkspaceMode('table');
         }
@@ -693,7 +928,7 @@ export function App() {
       setActiveProject(proj);
       setActiveProjectTitle(proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本');
       const extracted = extractBestScriptText(proj, activeTask);
-      setScriptText(extracted.text);
+      setScriptText(cleanExtractedScriptText(extracted.text));
       setSourceStep(extracted.sourceStep ?? 5);
       await refreshRecentProjects();
     } catch {
@@ -701,7 +936,7 @@ export function App() {
     }
   }, [activeProjectId, activeTask, refreshRecentProjects]);
 
-  // Initial mount bootstrap
+  // Initial mount bootstrap — smart startup landing
   useEffect(() => {
     if (!isTauri()) return;
     void (async () => {
@@ -709,16 +944,20 @@ export function App() {
         refreshPiState(),
         screenplayListRecentProjects(20).catch(() => []),
         getRecentScriptTasks().catch(() => []),
-        getVersion().catch(() => '3.2.0'),
+        getVersion().catch(() => '3.3.0'),
       ]);
 
-      setAppVersion(ver || '3.2.0');
+      setAppVersion(ver || '3.3.0');
       setRecentProjects(spList);
 
       if (spList.length > 0) {
         const firstProj = spList[0];
-        await openProject(firstProj.projectId, { switchToTable: true });
+        await openProject(firstProj.projectId, {
+          switchToTable: true,
+          redirectEmptyToSlate: true,
+        });
       } else {
+        setPrefillProject(null);
         setWorkspaceMode('slate');
         if (tasks.length > 0) {
           setActiveTaskId(tasks[0].taskId);
@@ -873,39 +1112,219 @@ export function App() {
 
   // Opening slate actions
   const handleStartManualProject = useCallback(
-    async (input: { title: string; duration: string; genres: string[]; concept: string }) => {
+    async (input: {
+      projectId?: string;
+      title: string;
+      duration: string;
+      genres: string[];
+      concept: string;
+    }) => {
       if (!isTauri()) {
-        setActiveProjectId(`preview-${Date.now()}`);
+        setPrefillProject(null);
+        setActiveProjectId(input.projectId || `preview-${Date.now()}`);
         setActiveProjectTitle(input.title);
         setScriptText(`第一场 · ${input.title} · 夜 · 内\n\n${input.concept}`);
+        setAssetBible(EMPTY_BIBLE);
+        setShots([]);
         setWorkspaceMode('table');
         return;
       }
       try {
-        const created = await screenplayCreateProject({
-          name: input.title,
-          concept: input.concept,
-          duration: input.duration,
-          genres: input.genres,
-          chinese: true,
-        });
+        let projectId = input.projectId;
+        if (!projectId) {
+          const created = await screenplayCreateProject({
+            name: input.title,
+            concept: input.concept,
+            duration: input.duration,
+            genres: input.genres,
+            chinese: true,
+          });
+          projectId = created.projectId;
+        }
         const initialDraft = `第一场 · 开场 · 夜 · 内\n\n${input.concept}`;
         await screenplayUpdateStepStructured({
-          projectId: created.projectId,
+          projectId,
           stepNumber: 5,
           structured: { content: initialDraft },
         }).catch(() => {});
+        setPrefillProject(null);
         await refreshRecentProjects();
-        await openProject(created.projectId, { switchToTable: true });
-        showToast(`已立项《${input.title}》`, 'ok');
+        await openProject(projectId, { switchToTable: true });
+        showToast(`已打开《${input.title}》`, 'ok');
       } catch (err) {
         showToast(
-          `立项失败：${err instanceof Error ? err.message : String(err)}`,
+          `创建故事失败：${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
       }
     },
     [openProject, refreshRecentProjects, showToast]
+  );
+
+  // One-click screenplay generation from Slate opening page
+  const handleGenerateScriptFromSlate = useCallback(
+    async (input: {
+      projectId?: string;
+      title: string;
+      duration: string;
+      genres: string[];
+      concept: string;
+    }) => {
+      if (!isTauri()) {
+        setPrefillProject(null);
+        setActiveProjectId(input.projectId || `preview-${Date.now()}`);
+        setActiveProjectTitle(input.title || '未命名故事');
+        setScriptText(PREVIEW_SAMPLE_SCRIPT);
+        setAssetBible(EMPTY_BIBLE);
+        setShots([]);
+        setWorkspaceMode('table');
+        return;
+      }
+
+      if (!activeProvider || !activeModel || !anyConnected) {
+        setPiModalSection('auth');
+        setPiModalOpen(true);
+        showToast('请先连接模型服务商后再生成剧本', 'warn');
+        return;
+      }
+
+      setIsGeneratingScript(true);
+      try {
+        let targetProjectId = input.projectId || null;
+        let targetTaskId: string | null = null;
+
+        if (targetProjectId) {
+          const existing = await screenplayGetProject(targetProjectId).catch(() => null);
+          if (existing) {
+            setActiveProject(existing);
+            targetTaskId = existing.linkedScriptTaskId || null;
+          } else {
+            targetProjectId = null;
+          }
+        }
+
+        if (!targetProjectId) {
+          const created = await screenplayCreateProject({
+            name: input.title,
+            concept: input.concept,
+            duration: input.duration,
+            genres: input.genres,
+            chinese: true,
+          });
+          targetProjectId = created.projectId;
+          setActiveProject(created);
+          targetTaskId = created.linkedScriptTaskId || null;
+        }
+
+        setPrefillProject(null);
+        setActiveProjectId(targetProjectId);
+        setActiveTaskId(targetTaskId);
+        setActiveProjectTitle(input.title || '未命名剧本');
+        setSourceStep(5);
+        setActiveSceneIndex(0);
+        setAssetBible(EMPTY_BIBLE);
+        setShots([]);
+        setMediaGenerations([]);
+        setReviewResult(null);
+        setScriptText('');
+        setWorkspaceMode('table');
+
+        void refreshRecentProjects();
+
+        setComposerStreaming(true);
+        setIsGlobalStreaming(true);
+        setComposerThinking('');
+        setComposerPreviewText('');
+        setComposerLabel('正在起草完整中文剧本');
+
+        const genreLabel = input.genres.length > 0 ? input.genres.join('、') : '剧情';
+        let streamedText = '';
+        const handle = streamPiGeneration({
+          sessionKey: `slate-script:${targetProjectId}`,
+          provider: activeProvider,
+          modelId: activeModel,
+          thinkingLevel,
+          temperature,
+          systemPrompt:
+            '你是资深华语电影编剧。请直接创作一部画面感鲜明、对白自然克制的完整多场次中文短片剧本。必须使用规范中文场次标题（例如：第一场 · 地点 · 夜 · 内、第二场 · 地点 · 夜 · 外、第三场 · 地点 · 黎明 · 内），每场包含简洁的动作描写与人物对白。不要输出多余解释、大纲标题或 markdown 代码块。',
+          messages: [
+            {
+              role: 'user',
+              content: [
+                `片名：《${input.title}》`,
+                `预计时长：${input.duration}`,
+                `类型氛围：${genreLabel}`,
+                `故事想法：${input.concept}`,
+                '请直接写出完整剧本（建议 3–4 场，起承转合清晰，结尾有余韵）：',
+              ].join('\n'),
+              timestamp: Date.now(),
+            },
+          ],
+          onThinkingDelta: (_d, acc) => setComposerThinking(acc),
+          onTextDelta: (_d, acc) => {
+            streamedText = acc;
+            setComposerPreviewText(acc);
+            setScriptText(acc);
+          },
+        });
+        composerHandleRef.current = handle;
+
+        const res = await handle.promise;
+        await refreshUsage();
+
+        const finalScript = res.text.trim();
+        if (res.status === 'done' && finalScript) {
+          setScriptText(finalScript);
+          await screenplayUpdateStepStructured({
+            projectId: targetProjectId,
+            stepNumber: 5,
+            structured: { content: finalScript },
+          }).catch(() => {});
+          if (targetTaskId) {
+            await updateScriptBody(targetTaskId, finalScript).catch(() => {});
+          }
+          setSaveStatus('saved');
+          if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
+          saveSavedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 1800);
+          showToast(`《${input.title}》初稿已完成`, 'ok');
+        } else if (res.status === 'aborted') {
+          const partial = finalScript || streamedText.trim();
+          if (partial) {
+            setScriptText(partial);
+            await screenplayUpdateStepStructured({
+              projectId: targetProjectId,
+              stepNumber: 5,
+              structured: { content: partial },
+            }).catch(() => {});
+          }
+          showToast('已停止生成剧本', 'info');
+        } else {
+          showToast('未能生成剧本内容，请重试', 'warn');
+        }
+      } catch (err) {
+        showToast(
+          `生成剧本失败：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      } finally {
+        composerHandleRef.current = null;
+        setComposerStreaming(false);
+        setIsGlobalStreaming(false);
+        setComposerPreviewText('');
+        setComposerThinking('');
+        setIsGeneratingScript(false);
+      }
+    },
+    [
+      activeModel,
+      activeProvider,
+      anyConnected,
+      refreshRecentProjects,
+      refreshUsage,
+      showToast,
+      temperature,
+      thinkingLevel,
+    ]
   );
 
   const handleDeleteProject = useCallback(
@@ -916,12 +1335,16 @@ export function App() {
         const list = await refreshRecentProjects();
         if (activeProjectId === projectId) {
           if (list.length > 0) {
-            await openProject(list[0].projectId, { switchToTable: workspaceMode !== 'slate' });
+            await openProject(list[0].projectId, {
+              switchToTable: workspaceMode !== 'slate',
+              redirectEmptyToSlate: true,
+            });
           } else {
             setActiveProjectId(null);
             setActiveProject(null);
             setActiveTaskId(null);
             setActiveProjectTitle(null);
+            setPrefillProject(null);
             setScriptText('');
             setShots([]);
             setAssetBible(EMPTY_BIBLE);
@@ -1017,7 +1440,7 @@ export function App() {
                   fallbackTaskId: imported.taskId ?? null,
                 });
               }
-              setAgentStatusMessage('已完成并载入导演联排桌');
+              setAgentStatusMessage('已完成并载入创作工作台');
               showToast(
                 `制片完成，已打开《${imported.projectName || agentMetaRef.current.title || '新项目'}》`,
                 'ok'
@@ -1242,10 +1665,10 @@ export function App() {
           JSON.stringify(nextBible.scenes),
           JSON.stringify(nextBible.props)
         );
-        showToast('视觉圣经已保存', 'ok');
+        showToast('角色与场景已保存', 'ok');
       } catch (err) {
         showToast(
-          `保存视觉圣经失败：${err instanceof Error ? err.message : String(err)}`,
+          `保存角色与场景失败：${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
       }
@@ -1256,7 +1679,7 @@ export function App() {
   // Extract assets from script
   const handleExtractAssets = useCallback(async () => {
     if (!scriptText.trim()) {
-      showToast('请先写下剧本内容再提取视觉资产', 'warn');
+      showToast('请先写下剧本内容再提取角色与场景', 'warn');
       return;
     }
     if (!activeProvider || !activeModel || !anyConnected) {
@@ -1421,12 +1844,12 @@ export function App() {
         showToast(
           targetScene
             ? `已为${targetScene.label}生成 ${generated.length} 个分镜`
-            : `已完成全片拆镜，共 ${generated.length} 个分镜`,
+            : `已完成全片分镜生成，共 ${generated.length} 个分镜`,
           'ok'
         );
       } catch (err) {
         showToast(
-          `拆镜失败：${err instanceof Error ? err.message : String(err)}`,
+          `生成分镜失败：${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
       } finally {
@@ -1448,6 +1871,170 @@ export function App() {
       thinkingLevel,
     ]
   );
+
+  // Unified one-click action: extract characters/scenes/props, then generate Seedance storyboard shots
+  const handleBuildVisuals = useCallback(async () => {
+    if (!scriptText.trim()) {
+      showToast('请先写下剧本内容再生成角色与分镜', 'warn');
+      return;
+    }
+    if (!activeProvider || !activeModel || !anyConnected) {
+      setPiModalSection('auth');
+      setPiModalOpen(true);
+      showToast('请先连接模型服务商', 'warn');
+      return;
+    }
+
+    setIsExtractingAssets(true);
+    setIsGeneratingShots(true);
+    setIsGlobalStreaming(true);
+
+    try {
+      const tid = await resolveTaskId();
+      let extractedBible: AssetBibleState = assetBible;
+
+      // Step 1: Extract characters, scenes & props
+      const assetHandle = streamPiGeneration({
+        sessionKey: `assets:${tid || activeProjectId || 'draft'}`,
+        provider: activeProvider,
+        modelId: activeModel,
+        thinkingLevel,
+        temperature,
+        systemPrompt:
+          '你是影视美术指导与制片统筹。请从剧本中精准提取角色、场景与关键道具，严格输出 JSON 对象，不要包含额外解释文字。',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              '请提取以下剧本的角色、场景与关键道具，返回严格 JSON：',
+              '{"characters":[{"name":"","role":"","description":"","visualPrompt":""}],"scenes":[{"name":"","category":"","description":"","visualPrompt":""}],"props":[{"name":"","category":"","description":"","visualPrompt":""}]}',
+              `【剧本正文】\n${scriptText.slice(0, 14000)}`,
+            ].join('\n\n'),
+            timestamp: Date.now(),
+          },
+        ],
+      });
+
+      const assetRes = await assetHandle.promise;
+      await refreshUsage();
+      if (assetRes.status === 'aborted') return;
+
+      const parsedAssets = extractJsonFromAiText(assetRes.text);
+      if (parsedAssets) {
+        extractedBible = {
+          characters: normalizeAssetArray(parsedAssets.characters),
+          scenes: normalizeAssetArray(parsedAssets.scenes),
+          props: normalizeAssetArray(parsedAssets.props),
+        };
+        setAssetBible(extractedBible);
+        if (tid && isTauri()) {
+          await updateAssets(
+            tid,
+            JSON.stringify(extractedBible.characters),
+            JSON.stringify(extractedBible.scenes),
+            JSON.stringify(extractedBible.props)
+          ).catch(() => {});
+        }
+        showToast(
+          `已整理 ${extractedBible.characters.length} 角色 · ${extractedBible.scenes.length} 场景 · ${extractedBible.props.length} 道具，正在生成分镜…`,
+          'info'
+        );
+      }
+      setIsExtractingAssets(false);
+
+      // Step 2: Generate Seedance storyboard shots grounded in the extracted assets
+      const assetSummary = [
+        extractedBible.characters.length > 0
+          ? `角色：${extractedBible.characters.map((c) => c.name).join('、')}`
+          : '',
+        extractedBible.scenes.length > 0
+          ? `场景：${extractedBible.scenes.map((s) => s.name).join('、')}`
+          : '',
+        extractedBible.props.length > 0
+          ? `道具：${extractedBible.props.map((p) => p.name).join('、')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const shotHandle = streamPiGeneration({
+        sessionKey: `shots:${tid || activeProjectId || 'draft'}:all`,
+        provider: activeProvider,
+        modelId: activeModel,
+        thinkingLevel,
+        temperature,
+        systemPrompt:
+          '你是电影分镜导演与 Seedance 视频提示词设计师。请将剧本拆分为可直接生成的连续镜头单元，严格输出 JSON，不附带额外文字。',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              '请为以下完整剧本生成 4–8 个 Seedance 分镜单元，并尽可能保持角色、场景和道具描述一致：',
+              '返回严格 JSON：{"units":[{"title":"","durationSec":10,"subShotCount":3,"sceneType":"叙事/特写/情绪","summary":"镜头内容摘要","copyArea":"完整可投喂视频/生图模型的电影感提示词（含景别、运镜、主体动作、光线色温、声音）","noteArea":"剪辑与光影衔接备注","sceneIndex":0}]}',
+              assetSummary ? `【角色与场景】\n${assetSummary}` : '',
+              `【剧本正文】\n${scriptText.slice(0, 12000)}`,
+            ]
+              .filter(Boolean)
+              .join('\n\n'),
+            timestamp: Date.now(),
+          },
+        ],
+      });
+
+      const shotRes = await shotHandle.promise;
+      await refreshUsage();
+      if (shotRes.status === 'aborted') return;
+
+      const parsedShots = extractJsonFromAiText(shotRes.text);
+      const rawUnits = Array.isArray(parsedShots?.units) ? parsedShots.units : [];
+      if (rawUnits.length === 0) {
+        showToast('未能解析分镜 JSON，请点击重新生成重试', 'warn');
+        return;
+      }
+
+      const generated: ShotCardData[] = rawUnits.map((raw, idx) => {
+        const obj = (raw ?? {}) as Record<string, unknown>;
+        return {
+          unitIndex: idx,
+          title: String(obj.title || `镜头 ${idx + 1}`),
+          durationSec: Number(obj.durationSec) || 10,
+          subShotCount: Number(obj.subShotCount) || 3,
+          sceneType: String(obj.sceneType || '叙事'),
+          summary: String(obj.summary || ''),
+          copyArea: String(obj.copyArea || obj.prompt || ''),
+          noteArea: String(obj.noteArea || ''),
+          status: 'done',
+          sceneIndexHint:
+            typeof obj.sceneIndex === 'number' ? obj.sceneIndex : null,
+        };
+      });
+
+      setShots(generated);
+      if (tid) saveShotsToLocal(tid, generated);
+      showToast(`已生成 ${generated.length} 个分镜`, 'ok');
+    } catch (err) {
+      showToast(
+        `生成角色与分镜失败：${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    } finally {
+      setIsExtractingAssets(false);
+      setIsGeneratingShots(false);
+      setIsGlobalStreaming(false);
+    }
+  }, [
+    activeModel,
+    activeProjectId,
+    activeProvider,
+    anyConnected,
+    assetBible,
+    refreshUsage,
+    resolveTaskId,
+    scriptText,
+    showToast,
+    temperature,
+    thinkingLevel,
+  ]);
 
   const handleUpdateShotCopy = useCallback(
     (unitIndex: number, nextCopy: string) => {
@@ -1878,13 +2465,21 @@ export function App() {
           activeProjectId={activeProjectId}
           activeProjectTitle={activeProjectTitle}
           recentProjects={recentProjects}
-          onSelectProject={(pid) => void openProject(pid, { switchToTable: true })}
-          onNewSlate={() => setWorkspaceMode('slate')}
-          onImportArchive={() => void handleImportArchive()}
+          onSelectProject={(pid) =>
+            void openProject(pid, { switchToTable: true, redirectEmptyToSlate: true })
+          }
+          onNewSlate={() => {
+            setPrefillProject(null);
+            setWorkspaceMode('slate');
+          }}
           onOpenArchiveDrawer={() => setArchiveDrawerOpen(true)}
-          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-          onTriggerAgentRun={handleTriggerAgentFromBar}
+          onExportFountain={() => void handleExportFountain()}
+          onExportPdf={handleExportPdf}
+          onExportCsv={() => void handleExportCsv()}
+          onExportArchive={() => void handleExportArchive()}
+          onImportArchive={() => void handleImportArchive()}
           agentRunning={agentRunning}
+          onFocusAgentBar={() => setAgentVisible(true)}
           theme={theme}
           onToggleTheme={handleToggleTheme}
           activeModel={activeModel}
@@ -1948,10 +2543,15 @@ export function App() {
               <SlateOpeningView
                 key="mode-slate"
                 recentProjects={recentProjects}
+                prefillProject={prefillProject}
                 providerConnected={anyConnected}
+                isGeneratingScript={isGeneratingScript}
+                onGenerateScript={handleGenerateScriptFromSlate}
                 onStartAgent={handleStartAgentRun}
                 onStartManual={handleStartManualProject}
-                onOpenProject={(pid) => void openProject(pid, { switchToTable: true })}
+                onOpenProject={(pid) =>
+                  void openProject(pid, { switchToTable: true, redirectEmptyToSlate: true })
+                }
                 onDeleteProject={handleDeleteProject}
                 onImportArchive={() => void handleImportArchive()}
                 onOpenPiModal={() => {
@@ -1962,7 +2562,7 @@ export function App() {
             ) : workspaceMode === 'contact_sheet' ? (
               <FilmContactSheetView
                 key="mode-contact-sheet"
-                projectTitle={activeProjectTitle || '全片胶片墙'}
+                projectTitle={activeProjectTitle || '全片总览'}
                 scenes={scenes}
                 shots={shots}
                 assetBible={assetBible}
@@ -1993,6 +2593,7 @@ export function App() {
                 generatingImageUnits={generatingImageUnits}
                 generatingVideoUnits={generatingVideoUnits}
                 reviewResult={reviewResult}
+                onBuildVisuals={() => void handleBuildVisuals()}
                 onExtractAssets={() => void handleExtractAssets()}
                 isExtractingAssets={isExtractingAssets}
                 onGenerateShotsForScene={(scene) => void handleGenerateShots(scene)}
@@ -2100,8 +2701,13 @@ export function App() {
             setActiveSceneIndex(idx);
             setWorkspaceMode('table');
           }}
-          onSelectProject={(pid) => void openProject(pid, { switchToTable: true })}
-          onNewSlate={() => setWorkspaceMode('slate')}
+          onSelectProject={(pid) =>
+            void openProject(pid, { switchToTable: true, redirectEmptyToSlate: true })
+          }
+          onNewSlate={() => {
+            setPrefillProject(null);
+            setWorkspaceMode('slate');
+          }}
           onChangeMode={setWorkspaceMode}
           onOpenArchiveDrawer={() => setArchiveDrawerOpen(true)}
           onOpenVisualBible={handleOpenVisualBible}

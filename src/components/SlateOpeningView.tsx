@@ -1,16 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   ArrowRight,
-  Clapperboard,
-  Clock,
-  Film,
-  PenLine,
-  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { DIRECTOR_EASE, SLATE_UNFOLD_VARIANTS } from '../lib/motion';
+import {
+  DIRECTOR_EASE,
+  FilmSprocketPulse,
+  SLATE_UNFOLD_VARIANTS,
+} from '../lib/motion';
 import type { ScreenplayProjectSummary } from '../types/cineforge';
 
 const DURATION_OPTIONS = ['3分钟', '5分钟', '8分钟', '15分钟'];
@@ -26,7 +25,16 @@ const SAMPLE_SLATE = {
 
 export interface SlateOpeningViewProps {
   recentProjects: ScreenplayProjectSummary[];
+  prefillProject?: { projectId: string; title: string; concept: string } | null;
   providerConnected: boolean;
+  isGeneratingScript: boolean;
+  onGenerateScript: (input: {
+    projectId?: string;
+    title: string;
+    duration: string;
+    genres: string[];
+    concept: string;
+  }) => Promise<void>;
   onStartAgent: (input: {
     title: string;
     duration: string;
@@ -34,6 +42,7 @@ export interface SlateOpeningViewProps {
     concept: string;
   }) => void;
   onStartManual: (input: {
+    projectId?: string;
     title: string;
     duration: string;
     genres: string[];
@@ -59,7 +68,10 @@ function formatRelativeDate(iso: string): string {
 
 export function SlateOpeningView({
   recentProjects,
+  prefillProject = null,
   providerConnected,
+  isGeneratingScript,
+  onGenerateScript,
   onStartAgent,
   onStartManual,
   onOpenProject,
@@ -67,11 +79,25 @@ export function SlateOpeningView({
   onImportArchive,
   onOpenPiModal,
 }: SlateOpeningViewProps) {
-  const [title, setTitle] = useState('');
+  const [title, setTitle] = useState(prefillProject?.title ?? '');
   const [duration, setDuration] = useState('8分钟');
   const [genres, setGenres] = useState<string[]>(['温情']);
-  const [concept, setConcept] = useState('');
-  const [creating, setCreating] = useState(false);
+  const [concept, setConcept] = useState(prefillProject?.concept ?? '');
+  const [creatingManual, setCreatingManual] = useState(false);
+
+  const prefillId = prefillProject?.projectId ?? null;
+  const prefillTitle = prefillProject?.title ?? '';
+  const prefillConcept = prefillProject?.concept ?? '';
+
+  useEffect(() => {
+    if (prefillId) {
+      setTitle(prefillTitle);
+      setConcept(prefillConcept);
+    } else {
+      setTitle('');
+      setConcept('');
+    }
+  }, [prefillId, prefillTitle, prefillConcept]);
 
   const toggleGenre = (g: string) => {
     setGenres((prev) =>
@@ -80,6 +106,14 @@ export function SlateOpeningView({
   };
 
   const canSubmit = concept.trim().length > 0 || title.trim().length > 0;
+  const busy = isGeneratingScript || creatingManual;
+
+  const buildPayload = () => ({
+    title: title.trim() || concept.trim().slice(0, 16) || '未命名故事',
+    duration,
+    genres,
+    concept: concept.trim() || title.trim(),
+  });
 
   const handleFillSample = () => {
     setTitle(SAMPLE_SLATE.title);
@@ -88,22 +122,8 @@ export function SlateOpeningView({
     setConcept(SAMPLE_SLATE.concept);
   };
 
-  const handleManual = async () => {
-    if (!canSubmit || creating) return;
-    setCreating(true);
-    try {
-      await onStartManual({
-        title: title.trim() || concept.trim().slice(0, 16) || '未命名短片',
-        duration,
-        genres,
-        concept: concept.trim() || title.trim(),
-      });
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const handleAgent = () => {
+  const handleGenerate = async () => {
+    if (busy) return;
     if (!providerConnected) {
       onOpenPiModal();
       return;
@@ -112,12 +132,36 @@ export function SlateOpeningView({
       handleFillSample();
       return;
     }
-    onStartAgent({
-      title: title.trim() || concept.trim().slice(0, 16) || '未命名短片',
-      duration,
-      genres,
-      concept: concept.trim() || title.trim(),
+    await onGenerateScript({
+      ...(prefillId ? { projectId: prefillId } : {}),
+      ...buildPayload(),
     });
+  };
+
+  const handleAgent = () => {
+    if (busy) return;
+    if (!providerConnected) {
+      onOpenPiModal();
+      return;
+    }
+    if (!canSubmit) {
+      handleFillSample();
+      return;
+    }
+    onStartAgent(buildPayload());
+  };
+
+  const handleManual = async () => {
+    if (busy || !canSubmit) return;
+    setCreatingManual(true);
+    try {
+      await onStartManual({
+        ...(prefillId ? { projectId: prefillId } : {}),
+        ...buildPayload(),
+      });
+    } finally {
+      setCreatingManual(false);
+    }
   };
 
   return (
@@ -126,62 +170,76 @@ export function SlateOpeningView({
       initial="initial"
       animate="animate"
       exit="exit"
-      className="paper-grain relative flex-1 overflow-y-auto px-6 py-10 sm:py-14"
+      className="paper-grain relative flex-1 overflow-y-auto px-6 py-12 sm:py-16"
     >
-      <div className="mx-auto flex w-full max-w-[780px] flex-col items-center">
-        {/* Quiet editorial heading */}
-        <div className="mb-8 text-center">
-          <h1 className="font-display text-[32px] font-semibold tracking-tight text-[var(--color-ink)] sm:text-[36px]">
-            立项开拍
+      <div className="mx-auto flex w-full max-w-[680px] flex-col items-center">
+        {/* Serene centered heading */}
+        <div className="mb-9 text-center">
+          <h1 className="font-display text-[30px] font-semibold tracking-tight text-[var(--color-ink)] sm:text-[36px]">
+            你想拍一个什么故事？
           </h1>
-          <p className="mt-2 text-[14px] text-[var(--color-ink-muted)]">
-            写下一句话故事，让剧本、角色设定与镜头画幅在同一张导演联排桌上自然生长。
+          <p className="mt-2.5 text-[14px] leading-relaxed text-[var(--color-ink-muted)]">
+            写下一句话灵感，先生成剧本，再慢慢打磨角色与分镜。
           </p>
         </div>
 
-        {/* Clapperboard-inspired Opening Slate Card */}
-        <section className="editorial-sheet w-full overflow-hidden rounded-[10px]">
-          {/* Subtle top slate strip */}
-          <div className="flex items-center justify-between border-b border-[var(--color-border)] bg-[var(--color-paper-muted)]/60 px-6 py-3">
-            <div className="flex items-center gap-2 text-[12px] text-[var(--color-ink-muted)]">
-              <Clapperboard className="h-3.5 w-3.5 text-[var(--color-accent)]" />
-              <span>场记单 · 新项目</span>
-            </div>
-            <button
-              type="button"
-              onClick={handleFillSample}
-              className="text-[12px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-accent)]"
-            >
-              填入示例故事
-            </button>
-          </div>
-
-          <div className="space-y-6 p-6 sm:p-8">
-            {/* Film Title */}
+        {/* Calm writing sheet */}
+        <section className="editorial-sheet w-full rounded-[12px] p-6 sm:p-8">
+          <div className="space-y-6">
+            {/* Title */}
             <div>
-              <label
-                htmlFor="slate-title"
-                className="block text-[12px] font-medium text-[var(--color-ink-muted)]"
-              >
-                片名
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="slate-title"
+                  className="text-[12px] font-medium text-[var(--color-ink-muted)]"
+                >
+                  片名（可选）
+                </label>
+                <button
+                  type="button"
+                  onClick={handleFillSample}
+                  className="text-[12px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-accent)]"
+                >
+                  填入示例故事
+                </button>
+              </div>
               <input
                 id="slate-title"
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="例如：末班地铁的失物招领"
-                className="mt-1.5 w-full border-b border-[var(--color-border)] bg-transparent pb-2 font-display text-[22px] font-medium text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)]/45 focus:border-[var(--color-accent)] focus:outline-none"
+                className="mt-1.5 w-full border-b border-[var(--color-border)] bg-transparent pb-2 font-display text-[21px] font-medium text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)]/40 transition-colors focus:border-[var(--color-border-strong)]"
               />
             </div>
 
-            {/* Duration & Genre row */}
-            <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
+            {/* Concept textarea */}
+            <div>
+              <label
+                htmlFor="slate-concept"
+                className="block text-[12px] font-medium text-[var(--color-ink-muted)]"
+              >
+                故事梗概或一句话灵感
+              </label>
+              <textarea
+                id="slate-concept"
+                rows={4}
+                value={concept}
+                onChange={(e) => setConcept(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleGenerate();
+                  }
+                }}
+                placeholder="深夜的末班地铁站台，两个陌生人因为一只没有贴签的旧饭盒停住了脚步……"
+                className="script-body mt-2 w-full resize-none rounded-[8px] border border-[var(--color-border)] bg-[var(--color-paper)]/65 px-4 py-3 text-[15px] leading-[1.75] text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)]/45 transition-colors focus:border-[var(--color-border-strong)] focus:bg-[var(--color-paper)]"
+              />
+            </div>
+
+            {/* Duration pills & subtle genre chips */}
+            <div className="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 inline-flex items-center gap-1 text-[12px] text-[var(--color-ink-muted)]">
-                  <Clock className="h-3.5 w-3.5" />
-                  时长
-                </span>
                 {DURATION_OPTIONS.map((opt) => {
                   const active = duration === opt;
                   return (
@@ -211,8 +269,8 @@ export function SlateOpeningView({
                       onClick={() => toggleGenre(g)}
                       className={`rounded-full border px-2.5 py-0.5 text-[11.5px] transition-colors ${
                         active
-                          ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent)]'
-                          : 'border-[var(--color-border)] text-[var(--color-ink-muted)] hover:border-[var(--color-border-strong)] hover:text-[var(--color-ink)]'
+                          ? 'border-[var(--color-accent)]/60 bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent)]'
+                          : 'border-transparent bg-[var(--color-paper-muted)]/60 text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
                       }`}
                     >
                       {g}
@@ -222,133 +280,132 @@ export function SlateOpeningView({
               </div>
             </div>
 
-            {/* One-line / Concept Story */}
-            <div>
-              <label
-                htmlFor="slate-concept"
-                className="block text-[12px] font-medium text-[var(--color-ink-muted)]"
-              >
-                一句话故事或核心灵感
-              </label>
-              <textarea
-                id="slate-concept"
-                rows={4}
-                value={concept}
-                onChange={(e) => setConcept(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    handleAgent();
-                  }
-                }}
-                placeholder="深夜的地铁末班站台，两个陌生人因为一只没有贴签的旧饭盒停住了脚步…"
-                className="script-body mt-2 w-full resize-none rounded-[6px] border border-[var(--color-border)] bg-[var(--color-paper)]/60 p-3.5 text-[14.5px] leading-[1.75] text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)]/50 focus:border-[var(--color-accent)] focus:outline-none"
-              />
-            </div>
-
-            {/* Actions */}
-            <div className="flex flex-col-reverse items-stretch justify-between gap-3 pt-1 sm:flex-row sm:items-center">
-              <button
+            {/* Single clear hierarchy actions */}
+            <div className="flex flex-col items-center gap-3.5 pt-2">
+              <motion.button
                 type="button"
-                onClick={onImportArchive}
-                className="inline-flex items-center justify-center gap-1.5 rounded-[6px] px-2 py-2 text-[12.5px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-ink)]"
+                whileTap={{ scale: 0.985 }}
+                disabled={busy}
+                onClick={() => void handleGenerate()}
+                className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-[8px] bg-[var(--color-accent)] px-6 text-[14px] font-medium text-white transition-colors hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-65 sm:w-auto sm:min-w-[200px]"
               >
-                <Upload className="h-3.5 w-3.5" />
-                导入已有工程归档
-              </button>
+                {isGeneratingScript ? (
+                  <>
+                    <FilmSprocketPulse className="[&>span]:!bg-white" />
+                    <span>生成中…</span>
+                  </>
+                ) : (
+                  <>
+                    <span>{providerConnected ? '开始生成剧本' : '连接模型并开始'}</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
+              </motion.button>
 
-              <div className="flex flex-wrap items-center justify-end gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-[12.5px] text-[var(--color-ink-muted)]">
                 <button
                   type="button"
-                  onClick={() => void handleManual()}
-                  disabled={!canSubmit || creating}
-                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-[6px] border border-[var(--color-border-strong)] bg-[var(--color-surface)] px-4 text-[13px] font-medium text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)] disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  <PenLine className="h-3.5 w-3.5" />
-                  {creating ? '立项中…' : '先写第一场'}
-                </button>
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.985 }}
+                  disabled={busy}
                   onClick={handleAgent}
-                  className="inline-flex h-10 items-center justify-center gap-2 rounded-[6px] bg-[var(--color-accent)] px-5 text-[13px] font-medium text-white shadow-sm transition-colors hover:bg-[var(--color-accent-hover)]"
+                  className="transition-colors hover:text-[var(--color-ink)] disabled:opacity-45"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>{providerConnected ? '一键制片 · 开拍' : '连接模型并开拍'}</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </motion.button>
+                  一步生成全片（剧本 + 角色 + 分镜）
+                </button>
+                <span className="h-3 w-px bg-[var(--color-border-strong)]/70" aria-hidden />
+                <button
+                  type="button"
+                  disabled={busy || !canSubmit}
+                  onClick={() => void handleManual()}
+                  className="transition-colors hover:text-[var(--color-ink)] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {creatingManual ? '正在打开…' : '自己直接写'}
+                </button>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Recent Works Folio Strip */}
-        {recentProjects.length > 0 && (
-          <section className="mt-10 w-full">
-            <div className="mb-3 flex items-center justify-between px-1">
-              <h2 className="text-[12.5px] font-medium text-[var(--color-ink-muted)]">
-                近期作品
-              </h2>
-              <span className="font-mono-tabular text-[11.5px] text-[var(--color-ink-muted)]">
-                {recentProjects.length} 部
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
-              {recentProjects.map((proj, idx) => {
-                const displayTitle =
-                  proj.name || proj.concept?.slice(0, 18) || '未命名剧本';
-                return (
-                  <motion.div
-                    key={proj.projectId}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{
-                      duration: 0.34,
-                      delay: Math.min(idx * 0.05, 0.25),
-                      ease: DIRECTOR_EASE,
-                    }}
-                    className="group relative flex flex-col justify-between rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 text-left transition-colors hover:border-[var(--color-border-strong)]"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onOpenProject(proj.projectId)}
-                      className="flex flex-1 flex-col text-left"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-ink-muted)]">
-                        <span className="inline-flex items-center gap-1">
-                          <Film className="h-3 w-3 text-[var(--color-accent)] opacity-80" />
-                          手稿
-                        </span>
-                        <span className="font-mono-tabular">
-                          {formatRelativeDate(proj.updatedAt)}
-                        </span>
-                      </div>
-                      <h3 className="mt-2.5 line-clamp-1 font-display text-[16px] font-semibold text-[var(--color-ink)]">
-                        {displayTitle}
-                      </h3>
-                      <p className="mt-1.5 line-clamp-2 text-[12px] leading-relaxed text-[var(--color-ink-muted)]">
-                        {proj.concept || '点击进入导演联排桌继续创作'}
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void onDeleteProject(proj.projectId, displayTitle);
+        {/* Quiet recent works strip */}
+        <section className="mt-12 w-full">
+          {recentProjects.length > 0 ? (
+            <>
+              <div className="mb-3 flex items-center justify-between px-1">
+                <h2 className="text-[12.5px] font-medium text-[var(--color-ink-muted)]">
+                  近期作品
+                </h2>
+                <button
+                  type="button"
+                  onClick={onImportArchive}
+                  className="inline-flex items-center gap-1 text-[12px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-ink)]"
+                >
+                  <Upload className="h-3 w-3" />
+                  导入归档
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {recentProjects.map((proj, idx) => {
+                  const displayTitle =
+                    proj.name || proj.concept?.slice(0, 18) || '未命名故事';
+                  return (
+                    <motion.div
+                      key={proj.projectId}
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{
+                        duration: 0.3,
+                        delay: Math.min(idx * 0.04, 0.2),
+                        ease: DIRECTOR_EASE,
                       }}
-                      className="absolute bottom-3 right-3 rounded-[4px] p-1 text-[var(--color-ink-muted)] opacity-0 transition-opacity hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)] group-hover:opacity-100"
-                      title="删除项目"
-                      aria-label={`删除 ${displayTitle}`}
+                      className="group relative flex flex-col justify-between rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)]/90 p-4 text-left transition-colors hover:border-[var(--color-border-strong)]"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </motion.div>
-                );
-              })}
+                      <button
+                        type="button"
+                        onClick={() => onOpenProject(proj.projectId)}
+                        className="flex flex-1 flex-col text-left"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="line-clamp-1 font-display text-[15.5px] font-medium text-[var(--color-ink)]">
+                            {displayTitle}
+                          </h3>
+                          <span className="font-mono-tabular shrink-0 text-[11px] text-[var(--color-ink-muted)] transition-opacity group-hover:opacity-0">
+                            {formatRelativeDate(proj.updatedAt)}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-[var(--color-ink-muted)]">
+                          {proj.concept || '继续写作或生成剧本'}
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onDeleteProject(proj.projectId, displayTitle);
+                        }}
+                        className="absolute right-3 top-3.5 rounded-[4px] p-1 text-[var(--color-ink-muted)] opacity-0 transition-opacity hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)] group-hover:opacity-100 focus-visible:opacity-100"
+                        title="删除作品"
+                        aria-label={`删除 ${displayTitle}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </motion.div>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={onImportArchive}
+                className="inline-flex items-center gap-1.5 text-[12.5px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-ink)]"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                导入已有工程归档
+              </button>
             </div>
-          </section>
-        )}
+          )}
+        </section>
       </div>
     </motion.main>
   );

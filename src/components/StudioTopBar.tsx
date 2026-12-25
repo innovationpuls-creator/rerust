@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
-  BookOpen,
   ChevronDown,
+  Download,
+  FileText,
   FolderOpen,
+  History,
   Moon,
   Plus,
-  Search,
-  Sparkles,
+  Printer,
   Sun,
+  Table2,
   Upload,
 } from 'lucide-react';
 import { DIRECTOR_EASE, FilmSprocketPulse } from '../lib/motion';
@@ -35,11 +37,14 @@ export interface StudioTopBarProps {
   recentProjects: ScreenplayProjectSummary[];
   onSelectProject: (projectId: string) => void;
   onNewSlate: () => void;
-  onImportArchive: () => void;
   onOpenArchiveDrawer: () => void;
-  onOpenCommandPalette: () => void;
-  onTriggerAgentRun: () => void;
+  onExportFountain: () => void;
+  onExportPdf: () => void;
+  onExportCsv: () => void;
+  onExportArchive: () => void;
+  onImportArchive: () => void;
   agentRunning: boolean;
+  onFocusAgentBar: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
   activeModel: string | null;
@@ -67,11 +72,14 @@ export function StudioTopBar({
   recentProjects,
   onSelectProject,
   onNewSlate,
-  onImportArchive,
   onOpenArchiveDrawer,
-  onOpenCommandPalette,
-  onTriggerAgentRun,
+  onExportFountain,
+  onExportPdf,
+  onExportCsv,
+  onExportArchive,
+  onImportArchive,
   agentRunning,
+  onFocusAgentBar,
   theme,
   onToggleTheme,
   activeModel,
@@ -101,22 +109,27 @@ export function StudioTopBar({
     };
   }, [menuOpen]);
 
-  const showProjectTabs = workspaceMode !== 'slate' && Boolean(activeProjectId);
+  const showProjectChrome = workspaceMode !== 'slate' && Boolean(activeProjectId);
+
+  const runMenuAction = (action: () => void) => {
+    setMenuOpen(false);
+    action();
+  };
 
   return (
     <header
       data-tauri-drag-region
-      className={`glass-bar no-print relative z-40 flex h-12 shrink-0 select-none items-center justify-between border-b border-[var(--color-border)] pr-4 ${
+      className={`glass-bar no-print relative z-40 flex h-12 shrink-0 select-none items-center justify-between border-b border-[var(--color-border)]/80 pr-4 ${
         isMacTauri ? 'pl-[84px]' : 'pl-4'
       }`}
     >
-      {/* Left: Brand & Project Switcher */}
-      <div className="flex min-w-0 items-center gap-2.5" ref={menuRef}>
+      {/* Left: Brand mark & Project dropdown */}
+      <div className="flex min-w-0 items-center gap-2" ref={menuRef}>
         <button
           type="button"
           onClick={onNewSlate}
           className="flex shrink-0 items-center gap-1.5 rounded-[5px] px-1.5 py-1 text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
-          title="创剧 CineForge — 立项开拍页"
+          title="返回开始页"
         >
           <span className="inline-flex h-5 w-5 items-center justify-center rounded-[4px] bg-[var(--color-ink)] font-display text-[11px] font-semibold text-[var(--color-paper)]">
             创
@@ -126,17 +139,17 @@ export function StudioTopBar({
           </span>
         </button>
 
-        {showProjectTabs && (
+        {showProjectChrome && (
           <>
-            <span className="h-3.5 w-px bg-[var(--color-border-strong)]" aria-hidden />
+            <span className="h-3.5 w-px bg-[var(--color-border-strong)]/80" aria-hidden />
             <div className="relative min-w-0">
               <button
                 type="button"
                 onClick={() => setMenuOpen((prev) => !prev)}
-                className="flex max-w-[230px] items-center gap-1 rounded-[5px] px-2 py-1 text-[13px] font-medium text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
+                className="flex max-w-[260px] items-center gap-1 rounded-[5px] px-2 py-1 text-[13px] font-medium text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
               >
                 <span className="truncate font-display">
-                  {activeProjectTitle || '未命名剧本'}
+                  {activeProjectTitle || '未命名故事'}
                 </span>
                 <ChevronDown
                   className={`h-3.5 w-3.5 shrink-0 text-[var(--color-ink-muted)] transition-transform duration-200 ${
@@ -148,19 +161,19 @@ export function StudioTopBar({
               <AnimatePresence>
                 {menuOpen && (
                   <motion.div
-                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                    initial={{ opacity: 0, y: 6, scale: 0.985 }}
                     animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                    exit={{ opacity: 0, y: 4, scale: 0.985 }}
                     transition={{ duration: 0.16, ease: DIRECTOR_EASE }}
                     className="glass-panel absolute left-0 top-[calc(100%+6px)] z-50 w-72 rounded-[8px] border border-[var(--color-border)] p-1.5 shadow-lg"
                   >
                     <div className="px-2.5 py-1.5 text-[11.5px] text-[var(--color-ink-muted)]">
-                      近期作品
+                      切换作品
                     </div>
-                    <div className="max-h-56 overflow-y-auto">
+                    <div className="max-h-48 overflow-y-auto">
                       {recentProjects.length === 0 ? (
-                        <div className="px-2.5 py-3 text-[12px] text-[var(--color-ink-muted)]">
-                          暂无更多项目
+                        <div className="px-2.5 py-2.5 text-[12px] text-[var(--color-ink-muted)]">
+                          暂无其他作品
                         </div>
                       ) : (
                         recentProjects.map((proj) => {
@@ -169,20 +182,17 @@ export function StudioTopBar({
                             <button
                               key={proj.projectId}
                               type="button"
-                              onClick={() => {
-                                setMenuOpen(false);
-                                onSelectProject(proj.projectId);
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded-[5px] px-2.5 py-2 text-left text-[12.5px] transition-colors ${
+                              onClick={() => runMenuAction(() => onSelectProject(proj.projectId))}
+                              className={`flex w-full items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
                                 isCurrent
                                   ? 'bg-[var(--color-accent-soft)] font-medium text-[var(--color-accent)]'
                                   : 'text-[var(--color-ink)] hover:bg-[var(--color-paper-muted)]'
                               }`}
                             >
                               <span className="flex min-w-0 items-center gap-2">
-                                <FolderOpen className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                                <FolderOpen className="h-3.5 w-3.5 shrink-0 opacity-65" />
                                 <span className="truncate font-display">
-                                  {proj.name || proj.concept?.slice(0, 18) || '未命名剧本'}
+                                  {proj.name || proj.concept?.slice(0, 18) || '未命名故事'}
                                 </span>
                               </span>
                               {isCurrent && (
@@ -193,28 +203,73 @@ export function StudioTopBar({
                         })
                       )}
                     </div>
-                    <div className="my-1 h-px bg-[var(--color-border)]" />
+
+                    <div className="my-1.5 h-px bg-[var(--color-border)]" />
+
                     <button
                       type="button"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onNewSlate();
-                      }}
+                      onClick={() => runMenuAction(onNewSlate)}
                       className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
                     >
                       <Plus className="h-3.5 w-3.5 text-[var(--color-accent)]" />
-                      新建立项
+                      新建故事
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onImportArchive();
-                      }}
+                      onClick={() => runMenuAction(onOpenArchiveDrawer)}
+                      className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
+                    >
+                      <History className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                      8 步草稿与历史版本
+                    </button>
+
+                    <div className="my-1.5 h-px bg-[var(--color-border)]" />
+
+                    <div className="px-2.5 py-1 text-[11.5px] text-[var(--color-ink-muted)]">
+                      导出
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => runMenuAction(onExportFountain)}
+                      className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                      导出 Fountain
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runMenuAction(onExportPdf)}
+                      className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
+                    >
+                      <Printer className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                      打印或 PDF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runMenuAction(onExportCsv)}
+                      className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
+                    >
+                      <Table2 className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                      导出分镜 CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runMenuAction(onExportArchive)}
+                      className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)]"
+                    >
+                      <Download className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />
+                      导出工程归档
+                    </button>
+
+                    <div className="my-1.5 h-px bg-[var(--color-border)]" />
+
+                    <button
+                      type="button"
+                      onClick={() => runMenuAction(onImportArchive)}
                       className="flex w-full items-center gap-2 rounded-[5px] px-2.5 py-1.5 text-[12.5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)]"
                     >
                       <Upload className="h-3.5 w-3.5" />
-                      导入归档 (.cineforge.json)
+                      导入归档
                     </button>
                   </motion.div>
                 )}
@@ -224,97 +279,65 @@ export function StudioTopBar({
         )}
       </div>
 
-      {/* Center: Whisper-quiet 2-mode toggle + Script Archive trigger */}
-      {showProjectTabs ? (
-        <nav
-          className="flex items-center gap-1 rounded-[7px] bg-[var(--color-paper-muted)]/85 p-0.5"
-          aria-label="工作空间视图"
-        >
-          {(
-            [
-              { id: 'table', label: '联排桌' },
-              { id: 'contact_sheet', label: '全片胶片墙' },
-            ] as Array<{ id: WorkspaceMode; label: string }>
-          ).map((item) => {
-            const active = workspaceMode === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onChangeMode(item.id)}
-                className={`relative rounded-[5px] px-3 py-1 text-[12.5px] transition-colors ${
-                  active
-                    ? 'font-medium text-[var(--color-ink)]'
-                    : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
-                }`}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="studio-mode-pill"
-                    transition={{ type: 'spring', stiffness: 440, damping: 34 }}
-                    className="absolute inset-0 rounded-[5px] bg-[var(--color-surface)] shadow-[0_1px_2px_rgba(28,25,23,0.08)]"
-                  />
-                )}
-                <span className="relative z-10">{item.label}</span>
-              </button>
-            );
-          })}
-          <span className="mx-0.5 h-3.5 w-px bg-[var(--color-border-strong)]/70" aria-hidden />
-          <button
-            type="button"
-            onClick={onOpenArchiveDrawer}
-            className="flex items-center gap-1 rounded-[5px] px-2.5 py-1 text-[12.5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-surface)]/70 hover:text-[var(--color-ink)]"
-            title="打开 8 步剧作档案、历史版本与导出 (⌘\)"
+      {/* Center: Calm 2-tab pill (only inside a project) */}
+      {showProjectChrome && (
+        <div className="flex items-center gap-2">
+          <nav
+            className="flex items-center gap-0.5 rounded-full bg-[var(--color-paper-muted)]/90 p-0.5"
+            aria-label="视图切换"
           >
-            <BookOpen className="h-3.5 w-3.5" />
-            <span>剧作档案</span>
-          </button>
-        </nav>
-      ) : (
-        <div className="hidden text-[12px] text-[var(--color-ink-muted)] sm:block">
-          {recentProjects.length > 0 ? '选择一部作品继续，或立项开拍' : '胶片手稿室'}
+            {(
+              [
+                { id: 'table', label: '工作台' },
+                { id: 'contact_sheet', label: '全片总览' },
+              ] as Array<{ id: WorkspaceMode; label: string }>
+            ).map((item) => {
+              const active = workspaceMode === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onChangeMode(item.id)}
+                  className={`relative rounded-full px-3.5 py-1 text-[12.5px] transition-colors ${
+                    active
+                      ? 'font-medium text-[var(--color-ink)]'
+                      : 'text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="studio-mode-pill"
+                      transition={{ type: 'spring', stiffness: 440, damping: 34 }}
+                      className="absolute inset-0 rounded-full bg-[var(--color-surface)] shadow-[0_1px_2px_rgba(28,25,23,0.08)]"
+                    />
+                  )}
+                  <span className="relative z-10">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {agentRunning && (
+            <button
+              type="button"
+              onClick={onFocusAgentBar}
+              className="inline-flex h-6 items-center gap-1.5 rounded-full bg-[var(--color-accent-soft)] px-2.5 text-[11.5px] font-medium text-[var(--color-accent)] transition-opacity hover:opacity-85"
+              title="查看生成进度"
+            >
+              <FilmSprocketPulse />
+              <span>生成中</span>
+            </button>
+          )}
         </div>
       )}
 
-      {/* Right: Quick search, Agent run, Theme toggle, Pi Model Pill */}
+      {/* Right: Theme toggle & quiet model pill */}
       <div className="flex shrink-0 items-center gap-1.5">
-        {showProjectTabs && (
-          <>
-            <button
-              type="button"
-              onClick={onOpenCommandPalette}
-              className="hidden h-7 items-center gap-1.5 rounded-[5px] border border-[var(--color-border)] bg-[var(--color-surface)]/70 px-2 text-[11.5px] text-[var(--color-ink-muted)] transition-colors hover:border-[var(--color-border-strong)] hover:text-[var(--color-ink)] md:inline-flex"
-              title="指令面板 (⌘K)"
-            >
-              <Search className="h-3 w-3" />
-              <span className="font-mono-tabular text-[10.5px] opacity-80">⌘K</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onTriggerAgentRun}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-[5px] px-2.5 text-[12px] font-medium transition-colors ${
-                agentRunning
-                  ? 'bg-[var(--color-accent-soft)] text-[var(--color-accent)]'
-                  : 'text-[var(--color-ink)] hover:bg-[var(--color-paper-muted)]'
-              }`}
-              title="启动或查看 Pi 一键制片流水线"
-            >
-              {agentRunning ? (
-                <FilmSprocketPulse />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5 text-[var(--color-accent)]" />
-              )}
-              <span>{agentRunning ? '制片中' : '一键制片'}</span>
-            </button>
-          </>
-        )}
-
         <button
           type="button"
           onClick={onToggleTheme}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)]"
-          title={theme === 'dark' ? '切换至白昼手稿室' : '切换至暗房审片室'}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)]"
+          title={theme === 'dark' ? '切换为浅色纸面' : '切换为深色暗房'}
           aria-label="切换主题"
         >
           {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
@@ -323,24 +346,24 @@ export function StudioTopBar({
         <button
           type="button"
           onClick={onOpenPiModal}
-          className="inline-flex h-7 items-center gap-2 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-[12px] text-[var(--color-ink)] transition-colors hover:border-[var(--color-border-strong)]"
-          title="模型、思考深度与账号鉴权 (⌘,)"
+          className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)]/90 px-3 text-[12px] text-[var(--color-ink)] transition-colors hover:border-[var(--color-border-strong)]"
+          title="模型与账号设置 (⌘,)"
         >
           {isStreaming ? (
             <FilmSprocketPulse />
           ) : (
             <span
-              className={`h-1.5 w-1.5 rounded-full ${
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                 providerConnected ? 'bg-[var(--color-ok)]' : 'bg-[var(--color-warn)]'
               }`}
             />
           )}
-          <span className="max-w-[120px] truncate font-medium">
+          <span className="max-w-[130px] truncate font-medium">
             {shortModelName(activeModel, activeProvider)}
           </span>
           {providerConnected && (
-            <span className="hidden text-[11px] text-[var(--color-ink-muted)] lg:inline">
-              {THINKING_LABEL_CN[thinkingLevel]}
+            <span className="hidden text-[11px] text-[var(--color-ink-muted)] sm:inline">
+              · {THINKING_LABEL_CN[thinkingLevel]}
             </span>
           )}
         </button>

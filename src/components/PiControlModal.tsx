@@ -1324,7 +1324,7 @@ export function PiControlModal({
                         外部图像与视频生成接口
                       </h3>
                       <p className="mt-0.5 text-[12px] text-[var(--color-ink-muted)]">
-                        配置后可在联排桌分镜卡与视觉圣经抽屉中直接生成参考图与样片镜头。
+                        配置后可在工作台分镜卡与角色抽屉中直接生成参考图与样片镜头。
                       </p>
                     </div>
                     {loadingMedia ? (

@@ -112,7 +112,7 @@ export function formatDurationLabel(sec: number): string {
 }
 
 const SCENE_HEADING_RE =
-  /^(?:#{1,3}\s*)?(?:\*{1,2})?((?:第[一二三四五六七八九十百千万0-9]+[场幕]|场次\s*[0-9]+|Scene\s*[0-9]+|(?:INT|EXT|INT\/EXT|I\/E)\.?\s+.+|内景\s*[·・\-\s]?.+|外景\s*[·・\-\s]?.+))(?:\*{1,2})?\s*$/i;
+  /^(?:#{1,3}\s*)?(?:\*{1,2})?((?:第[一二三四五六七八九十百千万0-9]+[场幕](?:[\s·・|｜\-—:：].+)?|场次\s*[0-9]+(?:[\s·・|｜\-—:：].+)?|Scene\s*[0-9]+(?:[\s·・|｜\-—:：].+)?|(?:INT|EXT|INT\/EXT|I\/E)\.?\s+.+|内景\s*[·・\-\s]?.+|外景\s*[·・\-\s]?.+))(?:\*{1,2})?\s*$/i;
 
 function parseHeadingMeta(rawHeading: string, fallbackIndex: number): {
   label: string;

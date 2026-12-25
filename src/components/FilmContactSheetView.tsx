@@ -89,7 +89,7 @@ export function FilmContactSheetView({
         <div className="flex flex-col justify-between gap-4 border-b border-[var(--color-border)] pb-5 md:flex-row md:items-end">
           <div>
             <h1 className="font-display text-[28px] font-semibold tracking-tight text-[var(--color-ink)]">
-              {projectTitle || '全片胶片墙'}
+              {projectTitle || '全片总览'}
             </h1>
             <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[12.5px] text-[var(--color-ink-muted)]">
               <span className="font-mono-tabular">{scenes.length} 场戏</span>
@@ -162,7 +162,7 @@ export function FilmContactSheetView({
                     onClick={() => onJumpToScene(scene.index)}
                     className="text-[12px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-accent)]"
                   >
-                    回到此场联排
+                    编辑此场
                   </button>
                 </div>
 
@@ -170,13 +170,13 @@ export function FilmContactSheetView({
                   <button
                     type="button"
                     onClick={() => onJumpToScene(scene.index)}
-                    className="flex w-full items-center justify-between rounded-[8px] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-surface)]/50 px-5 py-4 text-left transition-colors hover:border-[var(--color-accent)]"
+                    className="flex w-full items-center justify-between rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)]/65 px-5 py-4 text-left transition-colors hover:border-[var(--color-accent)]/50"
                   >
                     <span className="line-clamp-1 max-w-[75%] font-display text-[13.5px] text-[var(--color-ink-muted)]">
                       {scene.body.trim().slice(0, 80) || '尚无剧本正文与镜头'}
                     </span>
                     <span className="shrink-0 text-[12px] text-[var(--color-accent)]">
-                      去拆镜
+                      生成分镜
                     </span>
                   </button>
                 ) : (
@@ -206,7 +206,7 @@ export function FilmContactSheetView({
                                 className="h-full w-full object-cover"
                               />
                             ) : (
-                              <div className="viewfinder-frame flex h-full w-full items-center justify-center">
+                              <div className="flex h-full w-full items-center justify-center bg-[var(--color-paper-muted)]/75">
                                 <Film className="h-4 w-4 text-[var(--color-ink-muted)]/45" />
                               </div>
                             )}
@@ -219,7 +219,7 @@ export function FilmContactSheetView({
                               {shot.title}
                             </div>
                             <p className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--color-ink-muted)]">
-                              {shot.copyArea || shot.summary || '点击回到联排桌编辑'}
+                              {shot.copyArea || shot.summary || '点击编辑此场'}
                             </p>
                           </div>
                         </motion.button>
@@ -236,14 +236,14 @@ export function FilmContactSheetView({
         <section className="space-y-4 border-t border-[var(--color-border)] pt-8">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-[19px] font-semibold text-[var(--color-ink)]">
-              视觉圣经
+              角色与场景
             </h2>
             <button
               type="button"
               onClick={() => onOpenVisualBible('characters')}
               className="text-[12px] text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-accent)]"
             >
-              打开编辑抽屉
+              管理角色与场景
             </button>
           </div>
 
@@ -262,7 +262,7 @@ export function FilmContactSheetView({
                   <span className="font-mono-tabular opacity-75">{items.length}</span>
                 </div>
                 {items.length === 0 ? (
-                  <p className="rounded-[6px] border border-dashed border-[var(--color-border)] px-3 py-4 text-[12px] text-[var(--color-ink-muted)]">
+                  <p className="rounded-[6px] border border-[var(--color-border)] bg-[var(--color-surface)]/55 px-3 py-4 text-[12px] text-[var(--color-ink-muted)]">
                     尚未设定{label}
                   </p>
                 ) : (

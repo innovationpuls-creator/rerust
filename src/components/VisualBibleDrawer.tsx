@@ -221,7 +221,7 @@ export function VisualBibleDrawer({
       setDirty(false);
     } catch (err) {
       onToast(
-        `保存视觉圣经失败：${err instanceof Error ? err.message : String(err)}`,
+        `保存角色与场景失败：${err instanceof Error ? err.message : String(err)}`,
         'error'
       );
     } finally {
@@ -279,7 +279,7 @@ export function VisualBibleDrawer({
           className="no-print fixed inset-0 z-50 flex justify-end"
           role="dialog"
           aria-modal="true"
-          aria-label="视觉圣经"
+          aria-label="角色与场景"
         >
           {/* Backdrop */}
           <motion.div
@@ -304,13 +304,13 @@ export function VisualBibleDrawer({
               <div className="min-w-0">
                 <div className="flex items-center gap-2.5">
                   <h2 className="font-display text-[20px] font-semibold leading-tight text-[var(--color-ink)]">
-                    视觉圣经
+                    角色与场景
                   </h2>
-                  <StatusPill tone="neutral">{totalCount} 项锚点</StatusPill>
+                  <StatusPill tone="neutral">{totalCount} 项设定</StatusPill>
                   {dirty ? <StatusPill tone="warn">有未保存修改</StatusPill> : null}
                 </div>
                 <p className="mt-1 text-[12px] text-[var(--color-ink-muted)]">
-                  维护角色造型、场景美术与关键道具，统一分镜与图/视生成视觉锚点
+                  维护角色造型、场景美术与关键道具，统一分镜与画面生成设定
                 </p>
               </div>
 
@@ -343,7 +343,7 @@ export function VisualBibleDrawer({
                 <button
                   type="button"
                   onClick={onClose}
-                  aria-label="关闭视觉圣经"
+                  aria-label="关闭角色与场景"
                   className="ml-1 inline-flex h-8 w-8 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] cursor-pointer"
                 >
                   <X className="h-4 w-4" />
@@ -392,7 +392,7 @@ export function VisualBibleDrawer({
             {/* Cards List */}
             <div className="flex-1 overflow-y-auto px-6 py-5">
               {currentItems.length === 0 ? (
-                <div className="rounded-[6px] border border-dashed border-[var(--color-border-strong)] bg-[var(--color-surface)]/70 px-6 py-12 text-center">
+                <div className="rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)]/75 px-6 py-12 text-center">
                   <p className="text-[13px] text-[var(--color-ink-muted)]">
                     {currentMeta.emptyText}
                   </p>

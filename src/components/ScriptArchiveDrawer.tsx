@@ -121,7 +121,7 @@ const SCREENPLAY_STEPS: StepDef[] = [
     label: '视觉风格基调',
     subtitle: '确立影调色彩、美术质感与参考气质',
     promptHint:
-      '请梳理本片视觉风格圣经：主色调与辅助色、自然与人工布光原则、服化道质感、镜头焦段偏好、画面颗粒与声音氛围。',
+      '请梳理本片视觉风格设定：主色调与辅助色、自然与人工布光原则、服化道质感、镜头焦段偏好、画面颗粒与声音氛围。',
   },
   {
     number: 8,
@@ -670,7 +670,7 @@ export function ScriptArchiveDrawer({
           className="no-print fixed inset-0 z-50 flex justify-end"
           role="dialog"
           aria-modal="true"
-          aria-label="剧作档案"
+          aria-label="历史与草稿"
         >
           {/* Backdrop */}
           <motion.div
@@ -695,7 +695,7 @@ export function ScriptArchiveDrawer({
               <div className="min-w-0">
                 <div className="flex items-center gap-2.5">
                   <h2 className="font-display text-[20px] font-semibold leading-tight text-[var(--color-ink)]">
-                    剧作档案
+                    历史与草稿
                   </h2>
                   {project?.init?.duration ? (
                     <StatusPill tone="neutral">{project.init.duration}</StatusPill>
@@ -711,14 +711,14 @@ export function ScriptArchiveDrawer({
                 <p className="mt-1 truncate text-[12px] text-[var(--color-ink-muted)]">
                   {project
                     ? `《${project.init?.name || '未命名剧本'}》 · 八步结构稿件、版本回溯与导出`
-                    : '查看八步剧作档案、历史版本或导入导出工程文件'}
+                    : '查看八步草稿、历史版本或导入导出工程文件'}
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="关闭剧作档案"
+                aria-label="关闭历史与草稿"
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] cursor-pointer"
               >
                 <X className="h-4 w-4" />
@@ -778,7 +778,7 @@ export function ScriptArchiveDrawer({
                   尚未打开剧本项目
                 </p>
                 <p className="mt-1.5 max-w-[340px] text-[13px] text-[var(--color-ink-muted)]">
-                  请先在立项开拍页创建项目，或点击上方「导入归档」载入已有剧作工程。
+                  请先在开始页创建项目，或点击上方「导入归档」载入已有剧本工程。
                 </p>
                 <EditorialButton
                   variant="secondary"

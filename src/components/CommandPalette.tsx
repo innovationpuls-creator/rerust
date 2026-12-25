@@ -67,8 +67,8 @@ interface CommandItem {
 
 const GROUP_ORDER: Array<{ id: CommandGroupId; label: string }> = [
   { id: 'scenes', label: '场次跳转' },
-  { id: 'actions', label: '导演动作' },
-  { id: 'views', label: '视图与抽屉' },
+  { id: 'actions', label: '快捷操作' },
+  { id: 'views', label: '视图与面板' },
   { id: 'projects', label: '切换项目' },
 ];
 
@@ -138,42 +138,42 @@ export function CommandPalette({
       });
     });
 
-    // 2. 导演动作
+    // 2. 快捷操作
     items.push(
       {
         id: 'action-agent-run',
         group: 'actions',
-        groupLabel: '导演动作',
-        title: '一键制片',
-        subtitle: '启动 Pi 多阶段自动编剧、审稿、拆资产与分镜流程',
-        keywords: '一键制片 agent pipeline 自动 生成 流水线',
+        groupLabel: '快捷操作',
+        title: '一步生成全片',
+        subtitle: '自动完成剧本、角色、场景与分镜',
+        keywords: '一步生成 agent pipeline 自动 生成 流水线',
         icon: <Sparkles className="h-3.5 w-3.5" />,
         run: onTriggerAgentRun,
       },
       {
         id: 'action-extract-assets',
         group: 'actions',
-        groupLabel: '导演动作',
-        title: '提取视觉资产',
+        groupLabel: '快捷操作',
+        title: '提取角色与场景',
         subtitle: '从当前剧本自动识别角色、场景与关键道具',
-        keywords: '提取 视觉 资产 角色 场景 道具 visual bible extract',
+        keywords: '提取 角色 场景 道具 资产 visual extract',
         icon: <Users className="h-3.5 w-3.5" />,
         run: onExtractAssets,
       },
       {
         id: 'action-generate-shots',
         group: 'actions',
-        groupLabel: '导演动作',
-        title: 'AI 拆解镜头',
+        groupLabel: '快捷操作',
+        title: '生成分镜',
         subtitle: '围绕当前场次生成可拍分镜单元与提示词',
-        keywords: 'ai 拆解 镜头 分镜 seedance shot storyboard',
+        keywords: '生成 分镜 镜头 seedance shot storyboard',
         icon: <Wand2 className="h-3.5 w-3.5" />,
         run: onGenerateShots,
       },
       {
         id: 'action-export-fountain',
         group: 'actions',
-        groupLabel: '导演动作',
+        groupLabel: '快捷操作',
         title: '导出 Fountain',
         subtitle: '将当前剧本导出为标准 .fountain 文本',
         keywords: '导出 export fountain 剧本 文件',
@@ -183,7 +183,7 @@ export function CommandPalette({
       {
         id: 'action-toggle-theme',
         group: 'actions',
-        groupLabel: '导演动作',
+        groupLabel: '快捷操作',
         title: '切换昼夜主题',
         subtitle: theme === 'dark' ? '当前：暗房剪辑室 → 切换为暖纸白昼' : '当前：暖纸白昼 → 切换为暗房剪辑室',
         keywords: '切换 昼夜 主题 深色 浅色 暗房 白昼 theme dark light',
@@ -197,55 +197,55 @@ export function CommandPalette({
       }
     );
 
-    // 3. 视图与抽屉
+    // 3. 视图与面板
     items.push(
       {
         id: 'view-table',
         group: 'views',
-        groupLabel: '视图与抽屉',
-        title: '联排桌',
-        subtitle: '左稿右镜的场次导演主工作台',
+        groupLabel: '视图与面板',
+        title: '工作台',
+        subtitle: '剧本与分镜的创作工作台',
         shortcut: '⌘1',
-        keywords: '联排桌 主视图 导演台 table workspace',
+        keywords: '工作台 创作 主视图 table workspace',
         icon: <Layers className="h-3.5 w-3.5" />,
         run: () => onChangeMode('table'),
       },
       {
         id: 'view-contact-sheet',
         group: 'views',
-        groupLabel: '视图与抽屉',
-        title: '全片胶片墙',
-        subtitle: '横向巡检全片所有场次与已生成镜头画幅',
+        groupLabel: '视图与面板',
+        title: '全片总览',
+        subtitle: '横向查看全片所有场次与已生成镜头画幅',
         shortcut: '⌘2',
-        keywords: '全片 胶片墙 缩略图 contact sheet gallery',
+        keywords: '全片 总览 缩略图 contact sheet gallery',
         icon: <Film className="h-3.5 w-3.5" />,
         run: () => onChangeMode('contact_sheet'),
       },
       {
         id: 'drawer-archive',
         group: 'views',
-        groupLabel: '视图与抽屉',
-        title: '剧作档案',
-        subtitle: '打开 8 步版本历史、导出与归档抽屉',
+        groupLabel: '视图与面板',
+        title: '历史与草稿',
+        subtitle: '打开 8 步版本历史、导出与归档面板',
         shortcut: '⌘\\',
-        keywords: '剧作 档案 版本 历史 导出 archive drawer',
+        keywords: '历史 草稿 版本 导出 archive drawer',
         icon: <BookOpen className="h-3.5 w-3.5" />,
         run: onOpenArchiveDrawer,
       },
       {
         id: 'drawer-visual-bible',
         group: 'views',
-        groupLabel: '视图与抽屉',
-        title: '视觉圣经',
+        groupLabel: '视图与面板',
+        title: '角色与场景',
         subtitle: '管理全片角色、场景与道具参考设定',
-        keywords: '视觉 圣经 资产 角色 场景 道具 visual bible',
+        keywords: '角色 场景 道具 资产 visual',
         icon: <Users className="h-3.5 w-3.5" />,
         run: onOpenVisualBible,
       },
       {
         id: 'modal-pi-auth',
         group: 'views',
-        groupLabel: '视图与抽屉',
+        groupLabel: '视图与面板',
         title: '模型与鉴权',
         subtitle: '切换模型、思考深度、OAuth 登录与 API Key',
         shortcut: '⌘,',
@@ -256,7 +256,7 @@ export function CommandPalette({
       {
         id: 'modal-pi-media',
         group: 'views',
-        groupLabel: '视图与抽屉',
+        groupLabel: '视图与面板',
         title: '生图与视频引擎',
         subtitle: '配置外部图像生成与视频生成接口密钥',
         keywords: '生图 视频 引擎 图像 接口 media config image video',
@@ -266,10 +266,10 @@ export function CommandPalette({
       {
         id: 'view-new-slate',
         group: 'views',
-        groupLabel: '视图与抽屉',
-        title: '新建立项',
-        subtitle: '返回开拍打板页创建新剧本或导入旧稿',
-        keywords: '新建 立项 开拍 项目 new slate create',
+        groupLabel: '视图与面板',
+        title: '新建故事',
+        subtitle: '返回开始页创建新剧本或导入旧稿',
+        keywords: '新建 故事 开始 创建 项目 new slate create',
         icon: <Plus className="h-3.5 w-3.5" />,
         run: onNewSlate,
       }
@@ -396,7 +396,7 @@ export function CommandPalette({
           className="no-print fixed inset-0 z-50 flex items-start justify-center bg-black/40 px-4 pt-[12vh] backdrop-blur-[3px]"
           role="dialog"
           aria-modal="true"
-          aria-label="导演快捷指令面板"
+          aria-label="快捷指令面板"
         >
           <motion.div
             key="command-palette-panel"
@@ -419,7 +419,7 @@ export function CommandPalette({
                   setQuery(e.target.value);
                   setActiveIndex(0);
                 }}
-                placeholder="搜索场次、导演动作、抽屉或近期项目…"
+                placeholder="搜索场次、操作、面板或近期项目…"
                 className="h-7 min-w-0 flex-1 bg-transparent text-[14px] text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:outline-none"
                 aria-label="搜索指令"
               />

@@ -121,19 +121,19 @@ export function ShotCard({
             )}
           </DarkroomMediaFrame>
         ) : (
-          <div className="viewfinder-frame flex h-full w-full flex-col items-center justify-center gap-3 px-4 text-center">
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-b from-[var(--color-paper-muted)]/60 to-[var(--color-paper-muted)]/95 px-4 text-center">
             {generatingImage || generatingVideo ? (
               <div className="flex flex-col items-center gap-2">
-                <FilmSprocketPulse label="暗房显影中" />
+                <FilmSprocketPulse label="画面生成中" />
                 <span className="text-[12px] text-[var(--color-ink-muted)]">
-                  {generatingVideo ? '正在生成动态镜头…' : '正在显影首帧画面…'}
+                  {generatingVideo ? '正在生成视频…' : '正在生成首帧…'}
                 </span>
               </div>
             ) : (
               <>
-                <Film className="h-5 w-5 text-[var(--color-ink-muted)]/50" />
-                <p className="max-w-[260px] text-[12px] text-[var(--color-ink-muted)]">
-                  {shot.summary || '尚未出片，可直接生成本镜首帧或动态视频'}
+                <Film className="h-5 w-5 text-[var(--color-ink-muted)]/45" />
+                <p className="max-w-[260px] text-[12px] leading-relaxed text-[var(--color-ink-muted)]">
+                  {shot.summary || '尚未生成画面，可直接生成首帧或视频'}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
@@ -144,17 +144,17 @@ export function ShotCard({
                     className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--color-border-strong)] bg-[var(--color-surface)] px-3 text-[11.5px] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]"
                   >
                     <ImageIcon className="h-3 w-3" />
-                    {hasImageConfig ? '生成首帧图' : '配置生图引擎'}
+                    {hasImageConfig ? '生成首帧' : '配置生图'}
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       hasVideoConfig ? onGenerateVideo(shot) : onOpenEngineConfig()
                     }
-                    className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)]/80 px-3 text-[11.5px] text-[var(--color-ink-muted)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]"
+                    className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--color-border)] bg-[var(--color-surface)]/85 px-3 text-[11.5px] text-[var(--color-ink-muted)] transition-colors hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]"
                   >
                     <Video className="h-3 w-3" />
-                    {hasVideoConfig ? '生成动态视频' : '配置视频引擎'}
+                    {hasVideoConfig ? '生成视频' : '配置视频'}
                   </button>
                 </div>
               </>
@@ -202,7 +202,7 @@ export function ShotCard({
                   }
                   disabled={generatingImage}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] disabled:opacity-40"
-                  title="重新生成首帧图"
+                  title="生成首帧"
                 >
                   <ImageIcon className="h-3.5 w-3.5" />
                 </button>
@@ -213,7 +213,7 @@ export function ShotCard({
                   }
                   disabled={generatingVideo}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] disabled:opacity-40"
-                  title="生成动态视频"
+                  title="生成视频"
                 >
                   <Video className="h-3.5 w-3.5" />
                 </button>
@@ -224,7 +224,7 @@ export function ShotCard({
               onClick={() => onRewriteShot(shot)}
               disabled={shot.status === 'running'}
               className="inline-flex h-7 w-7 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] disabled:opacity-40"
-              title="让 Pi 重写此镜提示词"
+              title="重写此镜提示词"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${shot.status === 'running' ? 'animate-spin' : ''}`} />
             </button>
@@ -236,10 +236,10 @@ export function ShotCard({
                   ? 'bg-[var(--color-ok-soft)] text-[var(--color-ok)]'
                   : 'text-[var(--color-ink-muted)] hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)]'
               }`}
-              title="复制 Seedance 提示词"
+              title="复制提示词"
             >
               {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-              <span>{copied ? '已复制' : '复制'}</span>
+              <span>{copied ? '已复制' : '复制提示词'}</span>
             </button>
           </div>
         </div>
@@ -254,12 +254,14 @@ export function ShotCard({
               className="w-full resize-y rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)]/70 p-2.5 text-[12.5px] leading-relaxed text-[var(--color-ink)] focus:border-[var(--color-accent)] focus:outline-none"
             />
           ) : (
-            <p
+            <div
               onClick={() => setExpanded(true)}
-              className="line-clamp-2 cursor-text rounded-[5px] bg-[var(--color-paper-muted)]/55 px-2.5 py-2 text-[12px] leading-relaxed text-[var(--color-ink-muted)] transition-colors hover:text-[var(--color-ink)]"
+              className="group/prompt cursor-text rounded-[5px] bg-[var(--color-paper-muted)]/55 px-2.5 py-2 transition-colors hover:bg-[var(--color-paper-muted)]/80"
             >
-              {shot.copyArea || '点击输入或使用 AI 生成本镜头提示词…'}
-            </p>
+              <p className="line-clamp-2 text-[12px] leading-relaxed text-[var(--color-ink-muted)] transition-colors group-hover/prompt:text-[var(--color-ink)]">
+                {shot.copyArea || '点击输入或使用 AI 生成本镜头提示词…'}
+              </p>
+            </div>
           )}
           <button
             type="button"
