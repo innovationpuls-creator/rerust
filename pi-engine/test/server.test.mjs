@@ -886,27 +886,35 @@ test("POST /api/agent/run composes the brief from title, concept, duration and g
       }),
     });
 
-    const runRes = await apiFetch("/api/agent/run", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        provider: "custom",
-        modelId: "mock-model",
-        title: "末班地铁",
-        concept: "夜班站务员捡到一块倒走的怀表",
-        duration: "5分钟",
-        genres: ["悬疑", "温情"],
-        stages: ["script", "review"],
-      }),
-    });
-    await runRes.text();
+    const run = async (overrides) => {
+      const res = await apiFetch("/api/agent/run", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          provider: "custom",
+          modelId: "mock-model",
+          title: "末班地铁",
+          concept: "夜班站务员捡到一块倒走的怀表",
+          duration: "5分钟",
+          genres: ["悬疑", "温情"],
+          ...overrides,
+        }),
+      });
+      assert.equal(res.status, 200);
+      await res.text();
+    };
 
+    await run({ stages: ["script", "review"] });
     assert.equal(userPrompts.length, 2);
     for (const prompt of userPrompts) {
       for (const field of ["末班地铁", "夜班站务员捡到一块倒走的怀表", "5分钟", "悬疑、温情"]) {
         assert.ok(prompt.includes(field), `expected "${field}" in ${prompt}`);
       }
     }
+
+    await run({ stages: ["script"], brief: "写一部公路喜剧" });
+    assert.ok(userPrompts[2].includes("写一部公路喜剧"));
+    assert.ok(!userPrompts[2].includes("末班地铁"));
   } finally {
     await new Promise((resolve) => mockServer.close(resolve));
   }

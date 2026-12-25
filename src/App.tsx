@@ -593,10 +593,16 @@ export function App() {
   const lastSlateInputRef = useRef<SlateGenerateInput | null>(null);
   const composerHandleRef = useRef<StreamPiHandle | null>(null);
   const activeAgentRunIdRef = useRef<string | null>(null);
-  const agentMetaRef = useRef<{ title: string; concept: string; duration: string }>({
+  const agentMetaRef = useRef<{
+    title: string;
+    concept: string;
+    duration: string;
+    genres: string[];
+  }>({
     title: '',
     concept: '',
     duration: '8分钟',
+    genres: [],
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1445,6 +1451,7 @@ export function App() {
                   '制片 Agent 项目',
                 concept: agentMetaRef.current.concept,
                 duration: agentMetaRef.current.duration,
+                genres: agentMetaRef.current.genres,
                 artifacts: evt.artifacts,
               });
               const imported = await importProjectArchive(JSON.stringify(archive));
@@ -1520,6 +1527,7 @@ export function App() {
         title: input.title,
         concept: input.concept,
         duration: input.duration,
+        genres: input.genres,
       };
       setAgentRunId(clientRunId);
       setAgentVisible(true);

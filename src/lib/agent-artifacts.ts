@@ -23,22 +23,30 @@ function joinText(parts: unknown[], separator: string): string {
 
 // Any stage artifact can also be a raw string: the pipeline keeps the model's text when it is not valid JSON.
 
+/** Build a single-line heading short enough for parseScreenplayScenes to recognize. */
+function toSceneHeading(scene: JsonRecord, idx: number): string {
+  const oneLine = (value: unknown) => text(value).replace(/\s+/g, ' ');
+  const meta = parseHeadingMeta(oneLine(scene.heading), idx);
+  const location = oneLine(scene.location);
+  // Without a location, the heading text itself carries place, time and INT/EXT
+  const parts = location
+    ? [location, oneLine(scene.timeOfDay) || meta.timeOfDay, meta.intExt]
+    : [meta.heading.replace(meta.label, '').replace(/^[\s·・\-:：]+/, '')];
+  return joinText([formatChineseSceneLabel(idx + 1), ...parts], ' · ').slice(0, 72);
+}
+
 /** Render the script stage as screenplay text that parseScreenplayScenes splits back into scenes. */
 function toScriptBody(script: AgentRunArtifacts['script']): string {
+  if (!script) return '';
   if (typeof script === 'string') return script;
-  return asRecords(script?.scenes)
-    .map((scene, idx) => {
-      const heading = joinText(
-        [
-          formatChineseSceneLabel(idx + 1),
-          text(scene.location) || text(scene.heading),
-          scene.timeOfDay,
-          parseHeadingMeta(text(scene.heading), idx).intExt,
-        ],
-        ' · '
-      );
-      return joinText([heading, scene.action, scene.dialogue], '\n\n');
-    })
+  const scenes = asRecords(script.scenes);
+  if (!scenes.some((s) => text(s.action) || text(s.dialogue))) {
+    return text(script.content) || text(script.script) || JSON.stringify(script, null, 2);
+  }
+  return scenes
+    .map((scene, idx) =>
+      joinText([toSceneHeading(scene, idx), scene.action, scene.dialogue], '\n\n')
+    )
     .join('\n\n\n');
 }
 
@@ -79,13 +87,17 @@ function toSeedanceUnits(artifacts: AgentRunArtifacts): SeedanceUnit[] {
       ? [{ unitIndex: 0, durationSec: 10, copyArea: storyboard, status: 'completed' }]
       : [];
   }
-  const sceneNumbers = asRecords(asRecord(script).scenes).map((s) => s.sceneNumber);
+  // Missing numbers parse to NaN, which indexOf never matches
+  const toNumber = (value: unknown) => parseInt(String(value), 10);
+  const sceneNumbers = asRecords(asRecord(script).scenes).map((s) => toNumber(s.sceneNumber));
 
   return asRecords(asRecord(storyboard).shots).map((shot, idx) => {
     const visual = text(shot.visual);
     const dialogue = text(shot.dialogue);
     const sound = text(shot.sound);
-    const sceneIndex = sceneNumbers.indexOf(shot.sceneNumber);
+    const sceneNumber = toNumber(shot.sceneNumber);
+    const sceneIndex =
+      sceneNumbers.length > 0 ? sceneNumbers.indexOf(sceneNumber) : sceneNumber - 1;
     return {
       unitIndex: idx,
       durationSec: Number(shot.durationSec) || 10,
@@ -111,6 +123,7 @@ export function buildArchiveFromAgentArtifacts(params: {
   title: string;
   concept: string;
   duration: string;
+  genres: string[];
   artifacts: AgentRunArtifacts;
 }): JsonRecord {
   const { artifacts } = params;
@@ -129,6 +142,7 @@ export function buildArchiveFromAgentArtifacts(params: {
     scriptTask: {
       mode: 'agentic',
       inputSummary: params.concept || title,
+      genre: params.genres.join('、'),
       duration: params.duration || '8分钟',
       stage: 'finalized',
       reviewScore: typeof review?.score === 'number' ? review.score : null,
