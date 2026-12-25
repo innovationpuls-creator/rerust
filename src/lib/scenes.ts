@@ -460,7 +460,7 @@ export function mapSeedanceDbUnits(units: SeedanceUnit[]): ShotCardData[] {
     if (u.noteAreaJson) {
       try {
         const parsed = JSON.parse(u.noteAreaJson) as Record<string, unknown>;
-        noteArea = String(parsed.note || parsed.notes || parsed.summary || '');
+        noteArea = String(parsed.note ?? parsed.notes ?? parsed.summary ?? '');
         if (parsed.title) title = String(parsed.title);
         if (parsed.summary) summary = String(parsed.summary);
         if (typeof parsed.sceneIndex === 'number') sceneIndexHint = parsed.sceneIndex;
@@ -491,6 +491,27 @@ export function mapSeedanceDbUnits(units: SeedanceUnit[]): ShotCardData[] {
       sceneIndexHint,
     };
   });
+}
+
+/** Serialize shots for SQLite and exports; mapSeedanceDbUnits reads them back. */
+export function toSeedanceUnits(shots: ShotCardData[], taskId: string | null): SeedanceUnit[] {
+  return shots.map((s) => ({
+    taskId,
+    unitIndex: s.unitIndex,
+    durationSec: Math.round(s.durationSec),
+    sceneType: s.sceneType,
+    subShotCount: Math.round(s.subShotCount),
+    copyArea: s.copyArea,
+    noteAreaJson: JSON.stringify({
+      title: s.title,
+      summary: s.summary,
+      note: s.noteArea,
+      sceneIndex: s.sceneIndexHint ?? undefined,
+    }),
+    // `running` only means a rewrite is in flight in this window
+    status: s.status === 'pending' || s.status === 'failed' ? s.status : 'completed',
+    errorMessage: s.errorMessage ?? null,
+  }));
 }
 
 export function extractJsonFromAiText(text: string): Record<string, unknown> | null {
@@ -527,7 +548,7 @@ export async function ensureLinkedTaskId(
   if (!projectId) return null;
   try {
     const res = await screenplayFinalizeToScriptTask({ projectId });
-    return res?.taskId || null;
+    return res?.scriptTaskId || null;
   } catch {
     return null;
   }

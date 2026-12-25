@@ -36,12 +36,21 @@ import {
   ensureLinkedTaskId,
   extractJsonFromAiText,
   extractBestScriptText,
-  mapSeedanceDbUnits,
   parseAssetRecordsToBible,
   parseScreenplayScenes,
   rebuildScriptFromScenes,
   replaceSceneContent,
+  toSeedanceUnits,
 } from './lib/scenes';
+import {
+  flushShots,
+  loadShots,
+  migrateAllLocalShots,
+  readLocalShots,
+  saveAllShots,
+  saveShot,
+  saveShotSoon,
+} from './lib/storyboard-store';
 import {
   exportProjectArchive,
   getAssetsByTask,
@@ -71,7 +80,6 @@ import {
   screenplayGetProject,
   screenplayListRecentProjects,
   screenplayUpdateStepStructured,
-  seedanceListUnits,
   selectTextFile,
   updateAssets,
   updateScriptBody,
@@ -94,7 +102,6 @@ import type {
   ScreenplayProject,
   ScreenplayProjectSummary,
   ScriptTaskDetail,
-  SeedanceUnit,
   ShotCardData,
   ThemeMode,
   ThinkingLevel,
@@ -315,40 +322,6 @@ function detectMacTauri(): boolean {
   return /mac/i.test(navigator.platform || navigator.userAgent || '');
 }
 
-function seedanceStorageKey(taskId: string): string {
-  return `cineforge:seedance:${taskId}`;
-}
-
-function loadShotsFromLocal(taskId: string): ShotCardData[] {
-  try {
-    const raw = window.localStorage.getItem(seedanceStorageKey(taskId));
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (Array.isArray(parsed)) return parsed as ShotCardData[];
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      Array.isArray((parsed as Record<string, unknown>).units)
-    ) {
-      return (parsed as Record<string, unknown>).units as ShotCardData[];
-    }
-    return [];
-  } catch {
-    return [];
-  }
-}
-
-function saveShotsToLocal(taskId: string, shots: ShotCardData[]): void {
-  try {
-    window.localStorage.setItem(
-      seedanceStorageKey(taskId),
-      JSON.stringify({ units: shots, updatedAt: new Date().toISOString() })
-    );
-  } catch {
-    // Ignore quota errors
-  }
-}
-
 function uid(prefix = 'item'): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -423,25 +396,6 @@ function computeLocalQualityReview(shots: ShotCardData[]): MediaReviewResult {
         : `检测到 ${issues.length} 项可优化提示词细节。`,
     issues,
   };
-}
-
-function toSeedanceUnits(shots: ShotCardData[], taskId: string | null): SeedanceUnit[] {
-  return shots.map((s) => ({
-    taskId,
-    unitIndex: s.unitIndex,
-    durationSec: s.durationSec,
-    sceneType: s.sceneType,
-    subShotCount: s.subShotCount,
-    copyArea: s.copyArea,
-    noteAreaJson: JSON.stringify({
-      title: s.title,
-      summary: s.summary,
-      note: s.noteArea,
-      sceneIndex: s.sceneIndexHint ?? undefined,
-    }),
-    status: s.status === 'done' ? 'completed' : s.status,
-    errorMessage: s.errorMessage ?? null,
-  }));
 }
 
 function sleep(ms: number): Promise<void> {
@@ -658,6 +612,38 @@ export function App() {
     []
   );
 
+  const reportShotSaveError = useCallback(
+    (err: unknown) => {
+      showToast(
+        `分镜没有保存成功，改动暂时只在界面上：${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    },
+    [showToast]
+  );
+
+  /** Save a full storyboard; on failure the user is told and false is returned. */
+  const persistAllShots = useCallback(
+    async (taskId: string | null, nextShots: ShotCardData[]): Promise<boolean> => {
+      if (!isTauri()) return true;
+      try {
+        if (!taskId) throw new Error('未能关联剧本任务');
+        await saveAllShots(taskId, nextShots);
+        return true;
+      } catch (err) {
+        reportShotSaveError(err);
+        return false;
+      }
+    },
+    [reportShotSaveError]
+  );
+
+  // Save pending text edits when the project changes or the app unmounts
+  useEffect(() => {
+    if (!activeTaskId) return;
+    return () => void flushShots(activeTaskId).catch(reportShotSaveError);
+  }, [activeTaskId, reportShotSaveError]);
+
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
@@ -778,34 +764,37 @@ export function App() {
     }
   }, [refreshMediaConfig, refreshUsage]);
 
-  const loadTaskRelatedData = useCallback(async (taskId: string | null) => {
+  const loadTaskRelatedData = useCallback(async (projectId: string, taskId: string | null) => {
     if (!taskId || !isTauri()) {
       setActiveTask(null);
       setAssetBible(EMPTY_BIBLE);
       setShots([]);
       setMediaGenerations([]);
-      return;
+      return null;
     }
 
-    const [taskRes, assetRes, unitRes, mediaRes] = await Promise.all([
+    const [taskRes, assetRes, shotRes, mediaRes] = await Promise.all([
       loadScriptTask(taskId).catch(() => null),
       getAssetsByTask(taskId).catch(() => []),
-      seedanceListUnits(taskId).catch(() => []),
+      loadShots(taskId).catch((err) => {
+        showToast(
+          `分镜读取失败，已保存的内容没有改动：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+        return readLocalShots(taskId);
+      }),
       listMediaGenerations(undefined, taskId).catch(() => []),
     ]);
 
+    // Another project was opened meanwhile
+    if (activeProjectIdRef.current !== projectId) return null;
+
     setActiveTask(taskRes);
     setAssetBible(parseAssetRecordsToBible(assetRes));
-
-    const dbShots = mapSeedanceDbUnits(unitRes);
-    if (dbShots.length > 0) {
-      setShots(dbShots);
-    } else {
-      setShots(loadShotsFromLocal(taskId));
-    }
+    setShots(shotRes);
     setMediaGenerations(mediaRes);
     return taskRes;
-  }, []);
+  }, [showToast]);
 
   const openProject = useCallback(
     async (
@@ -844,9 +833,11 @@ export function App() {
         cancelPendingSave();
         setSaveStatus('idle');
         setActiveTaskId(linkedId);
+        setShots([]);
 
-        const taskRes = await loadTaskRelatedData(linkedId);
-        const extracted = extractBestScriptText(proj, taskRes ?? null);
+        const taskRes = await loadTaskRelatedData(proj.projectId, linkedId);
+        if (activeProjectIdRef.current !== proj.projectId) return;
+        const extracted = extractBestScriptText(proj, taskRes);
         const cleanedText = cleanExtractedScriptText(extracted.text);
         setScriptText(cleanedText);
         setSourceStep(extracted.sourceStep ?? 5);
@@ -895,6 +886,11 @@ export function App() {
   // Initial mount bootstrap — smart startup landing
   useEffect(() => {
     if (!isTauri()) return;
+    void migrateAllLocalShots().then((failed) => {
+      if (failed > 0) {
+        showToast(`${failed} 个项目的旧分镜没能搬进数据库，原数据已保留，下次启动会重试`, 'error');
+      }
+    });
     void (async () => {
       const [, spList, tasks, ver] = await Promise.all([
         refreshPiState(),
@@ -920,7 +916,7 @@ export function App() {
         }
       }
     })();
-  }, [openProject, refreshPiState]);
+  }, [openProject, refreshPiState, showToast]);
 
   // Global keyboard shortcuts: ⌘K, ⌘1, ⌘2, ⌘,, ⌘\, Esc
   useEffect(() => {
@@ -1025,14 +1021,18 @@ export function App() {
     if (!activeProjectId || !isTauri()) return null;
     const id = await ensureLinkedTaskId(activeProjectId, activeTaskId);
     if (id) {
-      setActiveTaskId(id);
       if (scriptText.trim()) {
         await updateScriptBody(id, scriptText).catch(() => {});
       }
-      setActiveProject((prev) => (prev ? { ...prev, linkedScriptTaskId: id } : prev));
+      if (activeProjectIdRef.current === activeProjectId) {
+        setActiveTaskId(id);
+        setActiveProject((prev) => (prev ? { ...prev, linkedScriptTaskId: id } : prev));
+      }
+      // Shots generated while the project had no task could not be saved until now
+      if (shots.length > 0) await persistAllShots(id, shots);
     }
     return id;
-  }, [activeProjectId, activeTaskId, scriptText]);
+  }, [activeProjectId, activeTaskId, persistAllShots, scriptText, shots]);
 
   // Change Pi defaults
   const handleChangeDefaults = useCallback(
@@ -1891,18 +1891,16 @@ export function App() {
           };
         });
 
-        if (activeProjectIdRef.current === targetProjectId) {
-          setShots((prev) => {
-            const nextShots = targetScene
-              ? [
-                  ...prev.filter((s) => s.sceneIndexHint !== targetScene.index),
-                  ...generated,
-                ].map((s, idx) => ({ ...s, unitIndex: idx }))
-              : generated;
-            if (tid) saveShotsToLocal(tid, nextShots);
-            return nextShots;
-          });
+        let nextShots = generated;
+        if (targetScene) {
+          const currentShots = tid ? await loadShots(tid) : shots;
+          nextShots = [
+            ...currentShots.filter((s) => s.sceneIndexHint !== targetScene.index),
+            ...generated,
+          ].map((s, idx) => ({ ...s, unitIndex: idx }));
         }
+        if (activeProjectIdRef.current === targetProjectId) setShots(nextShots);
+        if (!(await persistAllShots(tid, nextShots))) return;
         showToast(
           targetScene
             ? `已为${targetScene.label}生成 ${generated.length} 个分镜`
@@ -1924,10 +1922,11 @@ export function App() {
       activeProvider,
       anyConnected,
       assetBible,
+      persistAllShots,
       refreshUsage,
       resolveTaskId,
       scriptText,
-      shots.length,
+      shots,
       showToast,
       temperature,
       thinkingLevel,
@@ -2064,7 +2063,7 @@ export function App() {
       if (activeProjectIdRef.current === targetProjectId) {
         setShots(generated);
       }
-      if (tid) saveShotsToLocal(tid, generated);
+      if (!(await persistAllShots(tid, generated))) return;
       showToast(`已生成 ${generated.length} 个分镜`, 'ok');
     } catch (err) {
       const msg = `生成角色与分镜失败：${err instanceof Error ? err.message : String(err)}`;
@@ -2081,6 +2080,7 @@ export function App() {
     activeProvider,
     anyConnected,
     assetBible,
+    persistAllShots,
     refreshUsage,
     resolveTaskId,
     scriptText,
@@ -2091,15 +2091,16 @@ export function App() {
 
   const handleUpdateShotCopy = useCallback(
     (unitIndex: number, nextCopy: string) => {
-      setShots((prev) => {
-        const next = prev.map((s) =>
-          s.unitIndex === unitIndex ? { ...s, copyArea: nextCopy } : s
-        );
-        if (activeTaskId) saveShotsToLocal(activeTaskId, next);
-        return next;
-      });
+      const shot = shots.find((s) => s.unitIndex === unitIndex);
+      if (!shot) return;
+      setShots((prev) =>
+        prev.map((s) => (s.unitIndex === unitIndex ? { ...s, copyArea: nextCopy } : s))
+      );
+      if (activeTaskId) {
+        saveShotSoon(activeTaskId, { ...shot, copyArea: nextCopy }, reportShotSaveError);
+      }
     },
-    [activeTaskId]
+    [activeTaskId, reportShotSaveError, shots]
   );
 
   const handleRewriteShot = useCallback(
@@ -2110,11 +2111,16 @@ export function App() {
         return;
       }
 
-      setShots((prev) =>
-        prev.map((s) =>
-          s.unitIndex === shot.unitIndex ? { ...s, status: 'running' } : s
-        )
-      );
+      const targetProjectId = activeProjectId;
+      const targetTaskId = activeTaskId;
+      const updateShot = (patch: Partial<ShotCardData>) => {
+        if (activeProjectIdRef.current !== targetProjectId) return;
+        setShots((prev) =>
+          prev.map((s) => (s.unitIndex === shot.unitIndex ? { ...s, ...patch } : s))
+        );
+      };
+
+      updateShot({ status: 'running' });
       setIsGlobalStreaming(true);
 
       const parentScene =
@@ -2149,11 +2155,7 @@ export function App() {
         const res = await handle.promise;
         await refreshUsage();
         if (res.status === 'aborted') {
-          setShots((prev) =>
-            prev.map((s) =>
-              s.unitIndex === shot.unitIndex ? { ...s, status: 'done' } : s
-            )
-          );
+          updateShot({ status: 'done' });
           showToast('已中止镜头重写', 'info');
           return;
         }
@@ -2163,33 +2165,26 @@ export function App() {
             ? parsed.copyArea.trim()
             : res.text.trim();
         if (!nextCopy) {
-          setShots((prev) =>
-            prev.map((s) =>
-              s.unitIndex === shot.unitIndex ? { ...s, status: 'failed' } : s
-            )
-          );
+          updateShot({ status: 'failed' });
           showToast('重写返回了空内容，已保留原提示词', 'warn');
           return;
         }
         const nextNote =
           typeof parsed?.noteArea === 'string' ? parsed.noteArea : shot.noteArea;
 
-        setShots((prev) => {
-          const next = prev.map((s) =>
-            s.unitIndex === shot.unitIndex
-              ? { ...s, copyArea: nextCopy, noteArea: nextNote, status: 'done' as const }
-              : s
-          );
-          if (activeTaskId) saveShotsToLocal(activeTaskId, next);
-          return next;
-        });
+        const patch = { copyArea: nextCopy, noteArea: nextNote, status: 'done' as const };
+        updateShot(patch);
+        if (targetTaskId) {
+          try {
+            await saveShot(targetTaskId, { ...shot, ...patch });
+          } catch (err) {
+            reportShotSaveError(err);
+            return;
+          }
+        }
         showToast(`已重写镜头 ${String(shot.unitIndex + 1).padStart(2, '0')}`, 'ok');
       } catch (err) {
-        setShots((prev) =>
-          prev.map((s) =>
-            s.unitIndex === shot.unitIndex ? { ...s, status: 'failed' } : s
-          )
-        );
+        updateShot({ status: 'failed' });
         showToast(
           `重写失败：${err instanceof Error ? err.message : String(err)}`,
           'error'
@@ -2200,12 +2195,14 @@ export function App() {
     },
     [
       activeModel,
+      activeProjectId,
       activeProvider,
       activeSceneIndex,
       activeTaskId,
       anyConnected,
       assetBible,
       refreshUsage,
+      reportShotSaveError,
       scenes,
       showToast,
       temperature,
@@ -2218,6 +2215,7 @@ export function App() {
     if (shots.length === 0) return;
     if (activeTaskId && isTauri()) {
       try {
+        await flushShots(activeTaskId).catch(reportShotSaveError);
         const res = await runPromptQualityCheck(activeTaskId);
         if (res && typeof res.score === 'number') {
           setReviewResult(res);
@@ -2231,7 +2229,7 @@ export function App() {
     const local = computeLocalQualityReview(shots);
     setReviewResult(local);
     showToast(`分镜质检完成：${local.score} 分`, local.score >= 80 ? 'ok' : 'warn');
-  }, [activeTaskId, shots, showToast]);
+  }, [activeTaskId, reportShotSaveError, shots, showToast]);
 
   // Real image generation with darkroom reveal
   const handleGenerateShotImage = useCallback(

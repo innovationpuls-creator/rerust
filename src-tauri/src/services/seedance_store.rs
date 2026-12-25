@@ -1,4 +1,5 @@
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, Row, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::utils::v5_parser::{NoteArea, V5Analysis};
@@ -12,14 +13,14 @@ fn uuid() -> String {
 }
 
 /// Parameters for upserting a single Seedance unit record.
-pub struct UpsertUnitInput<'a> {
+pub struct UpsertUnitInput<'a, N = NoteArea> {
     pub task_id: &'a str,
     pub unit_index: i32,
     pub duration_sec: Option<i32>,
     pub scene_type: &'a str,
     pub sub_shot_count: Option<i32>,
     pub copy_area: &'a str,
-    pub note_area: &'a NoteArea,
+    pub note_area: &'a N,
     pub status: &'a str,
     pub retry_count: i32,
     pub error_message: Option<&'a str>,
@@ -104,7 +105,10 @@ pub fn delete_analysis(conn: &Connection, task_id: &str) {
 }
 
 /// Upsert a single unit record in `seedance_units`, propagating SQLite/serialization errors.
-pub fn upsert_unit_record(conn: &Connection, input: &UpsertUnitInput<'_>) -> Result<(), String> {
+pub fn upsert_unit_record<N: Serialize>(
+    conn: &Connection,
+    input: &UpsertUnitInput<'_, N>,
+) -> Result<(), String> {
     let t = now();
     let note_json = serde_json::to_string(input.note_area)
         .map_err(|e| format!("Failed to serialize note area: {}", e))?;
@@ -171,7 +175,8 @@ pub fn try_list_units(conn: &Connection, task_id: &str) -> Result<Vec<serde_json
     let rows = stmt
         .query_map(params![task_id], row_to_unit_json)
         .map_err(|e| format!("Failed to query seedance_units: {}", e))?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| format!("Failed to read seedance_units: {}", e))
 }
 
 /// List all units for a task, ordered by unit_index.
@@ -195,10 +200,17 @@ pub fn get_unit(conn: &Connection, task_id: &str, unit_index: i32) -> Option<ser
     .ok()
 }
 
+/// Delete all units for a task, propagating SQLite errors.
+pub fn try_delete_units(conn: &Connection, task_id: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM seedance_units WHERE task_id = ?1", params![task_id])
+        .map(|_| ())
+        .map_err(|e| format!("Failed to delete seedance units for {}: {}", task_id, e))
+}
+
 /// Delete all units for a task.
 pub fn delete_units(conn: &Connection, task_id: &str) {
-    if let Err(e) = conn.execute("DELETE FROM seedance_units WHERE task_id = ?1", params![task_id]) {
-        log::error!("Failed to delete seedance units for {}: {}", task_id, e);
+    if let Err(e) = try_delete_units(conn, task_id) {
+        log::error!("{}", e);
     }
 }
 
@@ -210,6 +222,123 @@ pub fn delete_unit(conn: &Connection, task_id: &str, unit_index: i32) {
     ) {
         log::error!("Failed to delete seedance unit {} for {}: {}", unit_index, task_id, e);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SaveMode {
+    /// The units are the task's whole storyboard: rows that are not among them are removed.
+    Replace,
+    /// Only the given units change.
+    Upsert,
+    /// The units come from the old WebView storage and are written only if they win over the database.
+    Migrate,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryboardUnit {
+    pub unit_index: i32,
+    pub duration_sec: Option<i32>,
+    pub scene_type: Option<String>,
+    pub sub_shot_count: Option<i32>,
+    pub copy_area: Option<String>,
+    pub note_area_json: String,
+    pub status: String,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveUnitsInput {
+    pub task_id: String,
+    pub mode: SaveMode,
+    pub units: Vec<StoryboardUnit>,
+    /// When the WebView copy was last saved. Only used by `SaveMode::Migrate`.
+    pub local_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SaveOutcome {
+    Saved,
+    KeptExisting,
+    TaskMissing,
+}
+
+/// Local units win when the task has no rows yet, or when they are provably newer than every row.
+fn local_units_win(
+    conn: &Connection,
+    task_id: &str,
+    local_updated_at: Option<&str>,
+) -> Result<bool, String> {
+    let newest: Option<String> = conn
+        .query_row(
+            "SELECT MAX(updated_at) FROM seedance_units WHERE task_id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to read seedance_units: {}", e))?;
+    let Some(newest) = newest else {
+        return Ok(true);
+    };
+    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    Ok(match (local_updated_at.and_then(parse), parse(&newest)) {
+        (Some(local), Some(stored)) => local > stored,
+        _ => false,
+    })
+}
+
+/// Save storyboard units for a task in one transaction: either all of them are stored or nothing changes.
+pub fn save_units(conn: &Connection, input: &SaveUnitsInput) -> Result<SaveOutcome, String> {
+    let task_id = input.task_id.as_str();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("Failed to start transaction: {}", e))?;
+
+    let task_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM script_tasks WHERE id = ?1)",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Failed to look up script task: {}", e))?;
+
+    if input.mode == SaveMode::Migrate {
+        if !task_exists {
+            return Ok(SaveOutcome::TaskMissing);
+        }
+        if !local_units_win(&tx, task_id, input.local_updated_at.as_deref())? {
+            return Ok(SaveOutcome::KeptExisting);
+        }
+    } else if !task_exists {
+        return Err("分镜所属的剧本任务不存在".to_string());
+    }
+
+    if input.mode != SaveMode::Upsert {
+        try_delete_units(&tx, task_id)?;
+    }
+    for unit in &input.units {
+        let note_area: serde_json::Value = serde_json::from_str(&unit.note_area_json)
+            .map_err(|e| format!("Invalid note area for unit {}: {}", unit.unit_index, e))?;
+        upsert_unit_record(
+            &tx,
+            &UpsertUnitInput {
+                task_id,
+                unit_index: unit.unit_index,
+                duration_sec: unit.duration_sec,
+                scene_type: unit.scene_type.as_deref().unwrap_or_default(),
+                sub_shot_count: unit.sub_shot_count,
+                copy_area: unit.copy_area.as_deref().unwrap_or_default(),
+                note_area: &note_area,
+                status: &unit.status,
+                retry_count: 0,
+                error_message: unit.error_message.as_deref(),
+            },
+        )?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Failed to commit seedance units: {}", e))?;
+    Ok(SaveOutcome::Saved)
 }
 
 #[cfg(test)]
@@ -308,5 +437,158 @@ mod tests {
         assert!(list_units(&conn, "t1").is_empty());
         delete_analysis(&conn, "t1");
         assert!(load_analysis(&conn, "t1").is_none());
+    }
+
+    fn setup_task_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        crate::db::configure_connection(&conn).expect("configure");
+        crate::db::schema::create_tables(&conn).expect("schema");
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, module_type, created_at, updated_at) VALUES ('p1', 'P', 'script', 't', 't');
+             INSERT INTO script_tasks (id, project_id, mode, created_at, updated_at) VALUES ('t1', 'p1', 'plot', 't', 't');",
+        )
+        .expect("seed task");
+        conn
+    }
+
+    /// Goes through JSON so the tests also cover the shape the frontend sends.
+    fn input(mode: &str, prompts: &[(i32, &str)], local_updated_at: Option<&str>) -> SaveUnitsInput {
+        let units: Vec<_> = prompts
+            .iter()
+            .map(|(index, prompt)| {
+                serde_json::json!({
+                    "taskId": "t1",
+                    "unitIndex": index,
+                    "durationSec": 12,
+                    "sceneType": "叙事",
+                    "subShotCount": 3,
+                    "copyArea": prompt,
+                    "noteAreaJson": r#"{"title":"开场","summary":"雨夜","note":"","sceneIndex":1}"#,
+                    "status": "completed",
+                    "errorMessage": null,
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "taskId": "t1",
+            "mode": mode,
+            "units": units,
+            "localUpdatedAt": local_updated_at,
+        }))
+        .expect("valid payload")
+    }
+
+    fn stored(conn: &Connection) -> Vec<(i64, String)> {
+        try_list_units(conn, "t1")
+            .expect("list units")
+            .iter()
+            .map(|u| {
+                (
+                    u["unitIndex"].as_i64().unwrap(),
+                    u["copyArea"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn rows(prompts: &[(i64, &str)]) -> Vec<(i64, String)> {
+        prompts.iter().map(|(i, p)| (*i, p.to_string())).collect()
+    }
+
+    fn set_updated_at(conn: &Connection, updated_at: &str) {
+        conn.execute("UPDATE seedance_units SET updated_at = ?1", params![updated_at])
+            .unwrap();
+    }
+
+    #[test]
+    fn replace_removes_orphans_and_upsert_touches_one_unit() {
+        let conn = setup_task_db();
+        let all = input("replace", &[(0, "a"), (1, "b"), (2, "c")], None);
+        assert_eq!(save_units(&conn, &all), Ok(SaveOutcome::Saved));
+        save_units(&conn, &input("upsert", &[(1, "edited")], None)).unwrap();
+        assert_eq!(stored(&conn), rows(&[(0, "a"), (1, "edited"), (2, "c")]));
+
+        let unit = get_unit(&conn, "t1", 1).unwrap();
+        assert_eq!(unit["durationSec"], 12);
+        let note: serde_json::Value =
+            serde_json::from_str(unit["noteAreaJson"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            note,
+            serde_json::json!({ "title": "开场", "summary": "雨夜", "note": "", "sceneIndex": 1 })
+        );
+
+        save_units(&conn, &input("replace", &[(0, "x")], None)).unwrap();
+        assert_eq!(stored(&conn), rows(&[(0, "x")]));
+    }
+
+    #[test]
+    fn failed_save_leaves_the_database_unchanged() {
+        let conn = setup_task_db();
+        save_units(&conn, &input("replace", &[(0, "a"), (1, "b")], None)).unwrap();
+        set_updated_at(&conn, "2026-01-01T00:00:00.000Z");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_mid_write BEFORE INSERT ON seedance_units WHEN NEW.copy_area = 'boom'
+             BEGIN SELECT RAISE(ABORT, 'disk error'); END;",
+        )
+        .unwrap();
+
+        let units = [(0, "new"), (1, "boom"), (2, "new")];
+        for mode in ["replace", "upsert", "migrate"] {
+            let result = save_units(&conn, &input(mode, &units, Some("2026-02-01T00:00:00.000Z")));
+            assert!(result.is_err(), "{mode}");
+            assert_eq!(stored(&conn), rows(&[(0, "a"), (1, "b")]), "{mode}");
+        }
+    }
+
+    #[test]
+    fn migration_decision() {
+        let db_time = "2026-01-02T00:00:00.000Z";
+        let newer = Some("2026-01-03T00:00:00.000Z");
+        let older = Some("2026-01-01T00:00:00.000Z");
+        let local = [(0, "local"), (1, "local")];
+
+        // Empty database: local units are written, with or without a timestamp
+        for local_time in [None, older] {
+            let conn = setup_task_db();
+            let migrate = input("migrate", &local, local_time);
+            assert_eq!(save_units(&conn, &migrate), Ok(SaveOutcome::Saved));
+            // Running it again changes nothing
+            assert_eq!(save_units(&conn, &migrate), Ok(SaveOutcome::KeptExisting));
+            assert_eq!(stored(&conn), rows(&[(0, "local"), (1, "local")]));
+        }
+
+        for (local_time, wins) in [
+            (newer, true),
+            (older, false),
+            (Some(db_time), false),
+            (Some("not a date"), false),
+            (None, false),
+        ] {
+            let conn = setup_task_db();
+            save_units(&conn, &input("replace", &[(0, "db"), (1, "db"), (2, "db")], None)).unwrap();
+            set_updated_at(&conn, db_time);
+            let outcome = save_units(&conn, &input("migrate", &local, local_time)).unwrap();
+            if wins {
+                assert_eq!(outcome, SaveOutcome::Saved);
+                assert_eq!(stored(&conn), rows(&[(0, "local"), (1, "local")]));
+            } else {
+                assert_eq!(outcome, SaveOutcome::KeptExisting, "{local_time:?}");
+                assert_eq!(stored(&conn), rows(&[(0, "db"), (1, "db"), (2, "db")]));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_task_is_reported_and_never_written() {
+        let conn = setup_task_db();
+        conn.execute("DELETE FROM script_tasks", []).unwrap();
+        let units = [(0, "a")];
+        assert_eq!(
+            save_units(&conn, &input("migrate", &units, None)),
+            Ok(SaveOutcome::TaskMissing)
+        );
+        assert!(save_units(&conn, &input("replace", &units, None)).is_err());
+        assert!(save_units(&conn, &input("upsert", &units, None)).is_err());
+        assert!(stored(&conn).is_empty());
     }
 }
