@@ -1661,6 +1661,7 @@ mod cmd {
 
     // ── Media Generation & Agent Pipeline ──
 
+    const MEDIA_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const MEDIA_GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
     const VIDEO_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -1677,6 +1678,16 @@ mod cmd {
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         pi_state.post_json("/api/media/config", &payload).await
+    }
+
+    #[tauri::command]
+    pub async fn pi_media_list_models(
+        pi_state: State<'_, PiState>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        pi_state
+            .post_json_with_timeout("/api/media/models", &payload, MEDIA_MODELS_TIMEOUT)
+            .await
     }
 
     fn merge_media_record(
@@ -2289,6 +2300,7 @@ pub fn run() {
             cmd::pi_import_legacy_settings,
             cmd::pi_media_get_config,
             cmd::pi_media_save_config,
+            cmd::pi_media_list_models,
             cmd::pi_generate_image,
             cmd::pi_generate_video,
             cmd::pi_video_status,

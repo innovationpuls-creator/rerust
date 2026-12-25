@@ -18,8 +18,22 @@ import {
 const IMAGE_TIMEOUT_MS = 120_000;
 const VIDEO_SUBMIT_TIMEOUT_MS = 60_000;
 const VIDEO_POLL_TIMEOUT_MS = 30_000;
+const MEDIA_MODELS_TIMEOUT_MS = 25_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const MAX_MEDIA_BYTES = 200 * 1024 * 1024;
+
+const IMAGE_MODEL_PATTERN =
+  /image|flux|dall|imagen|sd|stable|midjourney|jimeng|kolors|cogview|ideogram|recraft|seedream|qwen-image|gpt-image/i;
+const VIDEO_MODEL_PATTERN =
+  /video|sora|veo|seedance|kling|runway|luma|minimax|hailuo|wan|vidu|pika|cogvideo|jimeng|pixverse/i;
+
+const ENDPOINT_SUFFIXES = [
+  "/images/generations",
+  "/videos/generations",
+  "/chat/completions",
+  "/videos",
+  "/models",
+];
 
 function writeFileAtomic(filePath, data, mode = 0o600) {
   const dir = path.dirname(filePath);
@@ -200,6 +214,247 @@ function isLocalhostUrl(urlStr) {
   }
 }
 
+function normalizeModelsBaseUrl(rawEndpoint) {
+  const validated = validateHttpUrl(rawEndpoint, "模型列表端点");
+  const parsed = new URL(validated);
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+
+  for (let i = 0; i < 3; i += 1) {
+    const matched = ENDPOINT_SUFFIXES.find((suffix) =>
+      pathname.toLowerCase().endsWith(suffix),
+    );
+    if (!matched) break;
+    pathname = pathname.slice(0, -matched.length).replace(/\/+$/, "");
+  }
+
+  parsed.pathname = pathname || "";
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+function redactUrlSecrets(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.searchParams.has("key")) {
+      parsed.searchParams.set("key", "[REDACTED]");
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+function parseRawModelEntries(data) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.data)) return data.data;
+  if (Array.isArray(data?.models)) return data.models;
+  return null;
+}
+
+function normalizeAndSortModels(entries, kind, { isGoogle = false } = {}) {
+  const pattern = kind === "video" ? VIDEO_MODEL_PATTERN : IMAGE_MODEL_PATTERN;
+  const seen = new Set();
+  const normalized = [];
+
+  for (const item of entries) {
+    if (!item) continue;
+    let rawId = "";
+    let rawName = "";
+    let ownedBy = isGoogle ? "google" : "";
+
+    if (typeof item === "string") {
+      rawId = item.trim();
+      rawName = rawId;
+    } else if (typeof item === "object") {
+      rawId = String(item.id || item.name || "").trim();
+      rawName = String(item.displayName || item.name || rawId).trim();
+      ownedBy = String(
+        item.owned_by || item.ownedBy || item.provider || (isGoogle ? "google" : ""),
+      ).trim();
+    }
+
+    if (isGoogle && rawId.startsWith("models/")) {
+      rawId = rawId.slice("models/".length);
+    }
+    if (isGoogle && rawName.startsWith("models/")) {
+      rawName = rawName.slice("models/".length);
+    }
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+
+    const displayName = rawName || rawId;
+    const recommended = pattern.test(`${rawId} ${displayName}`);
+    normalized.push({
+      id: rawId,
+      name: displayName,
+      ownedBy,
+      recommended,
+    });
+  }
+
+  normalized.sort((a, b) => {
+    if (a.recommended !== b.recommended) {
+      return a.recommended ? -1 : 1;
+    }
+    return a.id.localeCompare(b.id);
+  });
+
+  return normalized;
+}
+
+export async function listMediaModels(authStore, payload = {}) {
+  const rawKind =
+    typeof payload?.kind === "string" && payload.kind.trim()
+      ? payload.kind.trim().toLowerCase()
+      : "image";
+  if (rawKind !== "image" && rawKind !== "video") {
+    throw createHttpError(400, `无效的媒体类型 kind：${rawKind}（仅支持 image 或 video）。`);
+  }
+
+  const cfg = authStore.getMediaConfig();
+  const defaultProvider =
+    rawKind === "video" ? cfg.videoProvider || "openai" : cfg.imageProvider || "openai";
+  const provider =
+    (typeof payload?.provider === "string" && payload.provider.trim()) ||
+    defaultProvider;
+  const savedKey = rawKind === "video" ? cfg.videoKey || "" : cfg.imageKey || "";
+  const explicitKey =
+    typeof payload?.apiKey === "string" ? payload.apiKey.trim() : "";
+  const apiKey = explicitKey || savedKey.trim();
+  const secrets = [explicitKey, savedKey].filter(Boolean);
+
+  const savedEndpoint =
+    rawKind === "video" ? cfg.videoEndpoint || "" : cfg.imageEndpoint || "";
+  const rawEndpoint =
+    (typeof payload?.endpoint === "string" && payload.endpoint.trim()) ||
+    savedEndpoint.trim() ||
+    (provider === "google"
+      ? "https://generativelanguage.googleapis.com/v1beta"
+      : provider === "openai"
+        ? "https://api.openai.com/v1"
+        : "");
+
+  if (!rawEndpoint) {
+    throw createHttpError(
+      400,
+      `请先填写${rawKind === "video" ? "视频" : "图像"}端点地址（endpoint）后再获取模型列表。`,
+    );
+  }
+
+  const baseUrl = normalizeModelsBaseUrl(rawEndpoint);
+  const parsedBase = new URL(baseUrl);
+  const isGoogleModelsApi =
+    provider === "google" &&
+    parsedBase.hostname.toLowerCase().includes("generativelanguage.googleapis.com");
+
+  const allowKeyless = provider === "custom" || isLocalhostUrl(baseUrl);
+  if (!apiKey && !allowKeyless) {
+    throw createHttpError(
+      400,
+      `请先填写${rawKind === "video" ? "视频" : "图像"} API Key 后再获取模型列表。`,
+    );
+  }
+
+  const doFetchModels = async (targetUrl, headers = {}) => {
+    try {
+      return await fetch(targetUrl, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(MEDIA_MODELS_TIMEOUT_MS),
+      });
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error && err.name === "TimeoutError"
+          ? "获取模型列表请求超时（25s），请检查端点连通性。"
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      throw createHttpError(
+        502,
+        sanitizeSecret(`获取模型列表失败：${rawMsg}`, secrets),
+      );
+    }
+  };
+
+  let endpointUsed = "";
+  let response;
+
+  if (isGoogleModelsApi) {
+    const googleUrl = new URL(`${baseUrl}/models`);
+    if (apiKey) {
+      googleUrl.searchParams.set("key", apiKey);
+    }
+    endpointUsed = redactUrlSecrets(googleUrl.toString());
+    response = await doFetchModels(googleUrl.toString());
+  } else {
+    const headers = { Accept: "application/json" };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const primaryUrl = `${baseUrl}/models`;
+    endpointUsed = primaryUrl;
+    response = await doFetchModels(primaryUrl, headers);
+
+    const basePath = parsedBase.pathname.replace(/\/+$/, "").toLowerCase();
+    if (response.status === 404 && !basePath.endsWith("/v1")) {
+      const fallbackUrl = `${baseUrl}/v1/models`;
+      endpointUsed = fallbackUrl;
+      response = await doFetchModels(fallbackUrl, headers);
+    }
+  }
+
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const detail = await parseErrorMessage(response, secrets);
+      throw createHttpError(
+        response.status,
+        sanitizeSecret(
+          `获取模型列表鉴权失败（${detail}），请检查 API Key 是否有效或是否有权访问 /models 接口。`,
+          secrets,
+        ),
+      );
+    }
+    const detail = await parseErrorMessage(response, secrets);
+    throw createHttpError(
+      response.status >= 400 && response.status < 600 ? response.status : 502,
+      sanitizeSecret(`获取模型列表失败：${detail}`, secrets),
+    );
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw createHttpError(
+      502,
+      sanitizeSecret("上游模型列表接口返回了非 JSON 响应。", secrets),
+    );
+  }
+
+  const rawEntries = parseRawModelEntries(data);
+  if (!rawEntries) {
+    throw createHttpError(
+      502,
+      sanitizeSecret(
+        "上游模型列表响应格式不支持（需要包含 data 数组、models 数组或顶层数组）。",
+        secrets,
+      ),
+    );
+  }
+
+  const models = normalizeAndSortModels(rawEntries, rawKind, {
+    isGoogle: isGoogleModelsApi,
+  });
+
+  return {
+    ok: true,
+    models,
+    endpointUsed,
+    totalCount: models.length,
+  };
+}
+
 export class MediaGenerator {
   constructor(authStore, dataDir = authStore.dataDir) {
     this.authStore = authStore;
@@ -239,6 +494,10 @@ export class MediaGenerator {
     this.jobs.set(job.jobId, job);
     this._persistJobs();
     return { ...job };
+  }
+
+  async listModels(payload = {}) {
+    return listMediaModels(this.authStore, payload);
   }
 
   async _resolveApiKeyForMedia(explicitKey, provider) {

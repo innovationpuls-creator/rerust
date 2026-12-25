@@ -7,7 +7,7 @@ import {
 } from "@mariozechner/pi-ai";
 import { AuthStore, isValidThinkingLevel } from "./auth-store.mjs";
 import { AgentPipelineManager } from "./agent-pipeline.mjs";
-import { MediaGenerator } from "./media-gen.mjs";
+import { MediaGenerator, listMediaModels } from "./media-gen.mjs";
 import { OAuthSessionManager } from "./oauth.mjs";
 import {
   CUSTOM_PROVIDER_ID,
@@ -707,6 +707,31 @@ async function route(req, res) {
     const body = await readJsonBody(req);
     const config = authStore.saveMediaConfig(body);
     return sendJson(res, 200, { ok: true, config });
+  }
+
+  if (method === "POST" && pathname === "/api/media/models") {
+    const body = await readJsonBody(req);
+    try {
+      const result = await listMediaModels(authStore, body);
+      return sendJson(res, 200, result);
+    } catch (err) {
+      const status =
+        typeof err?.status === "number" && err.status >= 400 && err.status < 600
+          ? err.status
+          : 502;
+      const mediaCfg = authStore.getMediaConfig();
+      const secrets = [
+        TOKEN,
+        typeof body?.apiKey === "string" ? body.apiKey.trim() : "",
+        mediaCfg.imageKey,
+        mediaCfg.videoKey,
+      ].filter(Boolean);
+      const message = sanitizeSecret(
+        err instanceof Error ? err.message : String(err),
+        secrets,
+      );
+      return sendJson(res, status, { error: message });
+    }
   }
 
   if (method === "POST" && pathname === "/api/media/generate-image") {

@@ -3,6 +3,10 @@ import { Agent } from "@mariozechner/pi-agent-core";
 import { Type, clampThinkingLevel, streamSimple } from "@mariozechner/pi-ai";
 import { isValidThinkingLevel } from "./auth-store.mjs";
 import {
+  buildAgentStageUserPrompt,
+  getAgentStageSystemPrompt,
+} from "./prompt-engine.mjs";
+import {
   createHttpError,
   resolveApiKey,
   resolveModel,
@@ -97,19 +101,6 @@ export const StageSchemas = {
       }),
     ),
   }),
-};
-
-const STAGE_SYSTEM_PROMPTS = {
-  script:
-    "你是资深电影编剧。请使用自然、专业、富有画面感的中文创作电影剧本，严格输出符合 JSON Schema 的单一 JSON 对象，不要包含额外解释。",
-  review:
-    "你是资深剧本统筹与审片专家。请从戏剧冲突、节奏、人物弧光与视听可执行性维度严格审校剧本，给出 0-100 分的客观评分，严格输出符合 JSON Schema 的单一 JSON 对象。",
-  assets:
-    "你是电影美术指导与视觉设定总监。请根据剧本提取核心角色、场景与道具的视觉资产设定（中文），严格输出符合 JSON Schema 的单一 JSON 对象。",
-  storyboard:
-    "你是电影分镜导演。请将剧本拆解为可执行、具备镜头语言与声画节奏的分镜表（中文），严格输出符合 JSON Schema 的单一 JSON 对象。",
-  media_prompts:
-    "你是 AI 影视视觉提示词导演。请为每个分镜生成高质量的图像与视频生成提示词（包含构图、光影、运镜与负面词），严格输出符合 JSON Schema 的单一 JSON 对象。",
 };
 
 function createEmptyUsage() {
@@ -226,61 +217,11 @@ function parseStageOutput(stage, rawText) {
   return parsed ?? String(rawText || "").trim();
 }
 
-function formatArtifactForPrompt(value) {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return value;
-  return JSON.stringify(value, null, 2);
-}
-
 function buildStagePrompt(stage, context) {
-  const {
-    brief,
-    existingScript,
-    artifacts,
-    reworkFeedback,
-    humanFeedback,
-    attempt,
-  } = context;
-  const schemaJson = JSON.stringify(StageSchemas[stage], null, 2);
-  const parts = [];
-
-  if (stage === "script") {
-    parts.push(`创作需求：\n${brief || existingScript || "请创作一部具有电影感的中文短片剧本。"}`);
-    if (existingScript) {
-      parts.push(`已有剧本草稿/参考：\n${existingScript}`);
-    }
-    if (artifacts.script && attempt > 1) {
-      parts.push(`上一版本剧本（第 ${attempt - 1} 次）：\n${formatArtifactForPrompt(artifacts.script)}`);
-    }
-    if (reworkFeedback) {
-      parts.push(`审片打回意见（必须逐条修订并显著提升质量）：\n${reworkFeedback}`);
-    }
-  } else if (stage === "review") {
-    parts.push(`原始创作需求：\n${brief || "（未提供）"}`);
-    parts.push(`待审剧本：\n${formatArtifactForPrompt(artifacts.script || existingScript)}`);
-  } else if (stage === "assets") {
-    parts.push(`定稿剧本：\n${formatArtifactForPrompt(artifacts.script || existingScript)}`);
-    if (artifacts.review) {
-      parts.push(`审片参考：\n${formatArtifactForPrompt(artifacts.review)}`);
-    }
-  } else if (stage === "storyboard") {
-    parts.push(`定稿剧本：\n${formatArtifactForPrompt(artifacts.script || existingScript)}`);
-    if (artifacts.assets) {
-      parts.push(`视觉资产设定：\n${formatArtifactForPrompt(artifacts.assets)}`);
-    }
-  } else if (stage === "media_prompts") {
-    parts.push(`分镜表：\n${formatArtifactForPrompt(artifacts.storyboard)}`);
-    if (artifacts.assets) {
-      parts.push(`视觉资产设定：\n${formatArtifactForPrompt(artifacts.assets)}`);
-    }
-  }
-
-  if (humanFeedback) {
-    parts.push(`导演人工审批修改意见（请严格遵循并重新生成本阶段）：\n${humanFeedback}`);
-  }
-
-  parts.push(`请严格按照以下 JSON Schema 输出单一 JSON 对象（不要使用多余前缀或说明）：\n${schemaJson}`);
-  return parts.join("\n\n");
+  return buildAgentStageUserPrompt(stage, {
+    ...context,
+    schema: StageSchemas[stage],
+  });
 }
 
 function formatReworkFeedback(review) {
@@ -417,7 +358,7 @@ export class AgentPipelineManager {
 
     const agent = new Agent({
       initialState: {
-        systemPrompt: STAGE_SYSTEM_PROMPTS[stage] || "",
+        systemPrompt: getAgentStageSystemPrompt(stage),
         model: config.model,
         thinkingLevel: config.thinkingLevel,
         tools: [],

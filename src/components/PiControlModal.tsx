@@ -26,9 +26,11 @@ import {
 } from '../lib/motion';
 import { formatCost, formatTokens, providerBadgeLabel } from '../lib/pi';
 import {
+  isTauri,
   openExternal,
   piImportLegacySettings,
   piMediaGetConfig,
+  piMediaListModels,
   piMediaSaveConfig,
   piOAuthStart,
   piOAuthStatus,
@@ -39,6 +41,7 @@ import {
 } from '../lib/tauri';
 import type {
   MediaConfig,
+  MediaModelOption,
   PiModelInfo,
   PiOAuthSession,
   PiProviderInfo,
@@ -119,6 +122,358 @@ interface TestState {
   ok?: boolean;
   latencyMs?: number;
   error?: string;
+}
+
+interface MediaModelFetchState {
+  loading: boolean;
+  models: MediaModelOption[];
+  fetched: boolean;
+  totalCount: number;
+  endpointUsed?: string | null;
+  error?: string | null;
+  filter: string;
+}
+
+const INITIAL_MEDIA_FETCH_STATE: MediaModelFetchState = {
+  loading: false,
+  models: [],
+  fetched: false,
+  totalCount: 0,
+  endpointUsed: null,
+  error: null,
+  filter: '',
+};
+
+const IMAGE_PROVIDER_OPTIONS = [
+  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'google', label: 'Google Imagen' },
+  { value: 'custom', label: '自定义端点' },
+];
+
+const VIDEO_PROVIDER_OPTIONS = [
+  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'custom', label: '自定义端点' },
+];
+
+function formatMediaModelLabel(option: MediaModelOption): string {
+  const name = option.name?.trim();
+  if (name && name !== option.id) {
+    return `${name} · ${option.id}`;
+  }
+  return option.id;
+}
+
+interface MediaEngineCardProps {
+  kind: 'image' | 'video';
+  title: string;
+  icon: typeof ImageIcon;
+  provider: string;
+  providerOptions: Array<{ value: string; label: string }>;
+  onProviderChange: (value: string) => void;
+  endpoint: string;
+  onEndpointChange: (value: string) => void;
+  hasSavedKey: boolean;
+  apiKeyInput: string;
+  apiKeyPlaceholder: string;
+  onApiKeyChange: (value: string) => void;
+  onClearSavedKey: () => void;
+  model: string;
+  modelPlaceholder: string;
+  onModelChange: (value: string) => void;
+  fetchState: MediaModelFetchState;
+  onFetchModels: () => void;
+  onFilterChange: (value: string) => void;
+}
+
+function MediaEngineCard({
+  kind,
+  title,
+  icon: Icon,
+  provider,
+  providerOptions,
+  onProviderChange,
+  endpoint,
+  onEndpointChange,
+  hasSavedKey,
+  apiKeyInput,
+  apiKeyPlaceholder,
+  onApiKeyChange,
+  onClearSavedKey,
+  model,
+  modelPlaceholder,
+  onModelChange,
+  fetchState,
+  onFetchModels,
+  onFilterChange,
+}: MediaEngineCardProps) {
+  const isImage = kind === 'image';
+  const showFilter = fetchState.models.length > 12;
+  const normalizedFilter = fetchState.filter.trim().toLowerCase();
+
+  const totalRecommendedCount = useMemo(
+    () => fetchState.models.filter((m) => Boolean(m.recommended)).length,
+    [fetchState.models]
+  );
+
+  const filteredModels = useMemo(() => {
+    if (!normalizedFilter) return fetchState.models;
+    return fetchState.models.filter(
+      (m) =>
+        m.id.toLowerCase().includes(normalizedFilter) ||
+        (m.name || '').toLowerCase().includes(normalizedFilter) ||
+        (m.ownedBy || '').toLowerCase().includes(normalizedFilter)
+    );
+  }, [fetchState.models, normalizedFilter]);
+
+  const recommendedModels = useMemo(
+    () => filteredModels.filter((m) => Boolean(m.recommended)),
+    [filteredModels]
+  );
+
+  const otherModels = useMemo(
+    () => filteredModels.filter((m) => !m.recommended),
+    [filteredModels]
+  );
+
+  const trimmedModel = model.trim();
+  const hasModelInFiltered =
+    !trimmedModel || filteredModels.some((m) => m.id === trimmedModel);
+
+  const providerId = `media-${kind}-provider`;
+  const endpointId = `media-${kind}-endpoint`;
+  const apiKeyId = `media-${kind}-apikey`;
+  const filterId = `media-${kind}-model-filter`;
+  const selectId = `media-${kind}-model-select`;
+  const modelInputId = `media-${kind}-model-input`;
+
+  return (
+    <div className="flex flex-col space-y-3 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Icon className="h-4 w-4 text-[var(--color-accent)]" />
+          <h4 className="font-display text-[15px] font-semibold text-[var(--color-ink)]">
+            {title}
+          </h4>
+        </div>
+        <Pill tone={hasSavedKey ? 'ok' : 'neutral'} dot>
+          {hasSavedKey ? '已保存密钥' : '未配置密钥'}
+        </Pill>
+      </div>
+
+      <div className="space-y-3">
+        {/* 1. 服务商 */}
+        <div>
+          <label
+            htmlFor={providerId}
+            className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]"
+          >
+            服务商
+          </label>
+          <select
+            id={providerId}
+            value={provider}
+            onChange={(e) => onProviderChange(e.target.value)}
+            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 text-[12.5px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
+          >
+            {providerOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* 2. Base URL */}
+        <div>
+          <label
+            htmlFor={endpointId}
+            className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]"
+          >
+            Base URL
+          </label>
+          <input
+            id={endpointId}
+            type="text"
+            value={endpoint}
+            onChange={(e) => onEndpointChange(e.target.value)}
+            placeholder="https://api.openai.com/v1 或任意兼容端点"
+            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
+          />
+        </div>
+
+        {/* 3. API Key */}
+        <div>
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <label
+              htmlFor={apiKeyId}
+              className="text-[11.5px] font-medium text-[var(--color-ink-muted)]"
+            >
+              API Key（留空复用已保存密钥）
+            </label>
+            {hasSavedKey ? (
+              <button
+                type="button"
+                onClick={onClearSavedKey}
+                className="shrink-0 text-[11px] text-[var(--color-danger)] hover:underline cursor-pointer"
+              >
+                清除密钥
+              </button>
+            ) : null}
+          </div>
+          <input
+            id={apiKeyId}
+            type="password"
+            value={apiKeyInput}
+            onChange={(e) => onApiKeyChange(e.target.value)}
+            placeholder={
+              hasSavedKey ? '已保存 ••••••••（输入以替换）' : apiKeyPlaceholder
+            }
+            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
+          />
+        </div>
+
+        {/* 4. 模型选择 */}
+        <div className="space-y-2 border-t border-[var(--color-border)] pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor={fetchState.models.length > 0 ? selectId : modelInputId}
+              className="text-[11.5px] font-medium text-[var(--color-ink-muted)]"
+            >
+              模型选择
+            </label>
+            <button
+              type="button"
+              disabled={fetchState.loading}
+              onClick={onFetchModels}
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 text-[11.5px] font-medium text-[var(--color-ink)] transition-colors hover:border-[var(--color-accent)]/50 hover:text-[var(--color-accent)] disabled:opacity-70 cursor-pointer"
+            >
+              {fetchState.loading ? (
+                <>
+                  <FilmSprocketPulse label="正在拉取可用模型" />
+                  <span>拉取中…</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="h-3 w-3" />
+                  <span>拉取可用模型</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {showFilter ? (
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-ink-muted)]" />
+              <input
+                id={filterId}
+                type="text"
+                value={fetchState.filter}
+                onChange={(e) => onFilterChange(e.target.value)}
+                placeholder="筛选模型名称或 ID…"
+                aria-label={`筛选${isImage ? '图像' : '视频'}模型`}
+                className="h-8 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] pl-8 pr-7 text-[12px] text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)]/80 focus:border-[var(--color-accent)]"
+              />
+              {fetchState.filter ? (
+                <button
+                  type="button"
+                  aria-label="清空筛选"
+                  onClick={() => onFilterChange('')}
+                  className="absolute right-2 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-[var(--color-ink-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {fetchState.models.length > 0 ? (
+            <select
+              id={selectId}
+              value={trimmedModel}
+              onChange={(e) => {
+                if (e.target.value) {
+                  onModelChange(e.target.value);
+                }
+              }}
+              aria-label={`选择${isImage ? '图像' : '视频'}模型`}
+              className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 text-[12.5px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
+            >
+              {!trimmedModel ? <option value="">请选择可用模型…</option> : null}
+              {!hasModelInFiltered ? (
+                <option value={trimmedModel}>{`${trimmedModel}（当前输入）`}</option>
+              ) : null}
+              {filteredModels.length === 0 ? (
+                <option value="" disabled>
+                  无匹配“{fetchState.filter.trim()}”的模型
+                </option>
+              ) : null}
+              {recommendedModels.length > 0 ? (
+                <optgroup label={isImage ? '推荐图像模型' : '推荐视频模型'}>
+                  {recommendedModels.map((opt) => (
+                    <option key={`rec::${opt.id}`} value={opt.id}>
+                      {formatMediaModelLabel(opt)}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {otherModels.length > 0 ? (
+                <optgroup label="全部可用模型">
+                  {otherModels.map((opt) => (
+                    <option key={`all::${opt.id}`} value={opt.id}>
+                      {formatMediaModelLabel(opt)}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+            </select>
+          ) : null}
+
+          <input
+            id={modelInputId}
+            type="text"
+            value={model}
+            onChange={(e) => onModelChange(e.target.value)}
+            placeholder={modelPlaceholder}
+            aria-label={`${isImage ? '图像' : '视频'}模型 ID`}
+            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
+          />
+
+          {fetchState.error ? (
+            <p className="text-[11.5px] leading-[17px] text-[var(--color-danger)]">
+              {fetchState.error}
+            </p>
+          ) : fetchState.fetched && fetchState.models.length === 0 ? (
+            <p
+              className="text-[11.5px] leading-[17px] text-[var(--color-warn)]"
+              title={fetchState.endpointUsed || undefined}
+            >
+              端点未返回可用模型，可直接在上方手动输入模型 ID
+            </p>
+          ) : fetchState.fetched && fetchState.models.length > 0 ? (
+            <p
+              className="flex items-center gap-1.5 text-[11.5px] leading-[17px] text-[var(--color-ink-muted)]"
+              title={fetchState.endpointUsed || undefined}
+            >
+              <CheckCircle2 className="h-3 w-3 shrink-0 text-[var(--color-ok)]" />
+              <span>
+                已拉取{' '}
+                <span className="font-mono-tabular font-medium text-[var(--color-ink)]">
+                  {fetchState.totalCount}
+                </span>{' '}
+                个模型
+                {totalRecommendedCount > 0 ? `（推荐 ${totalRecommendedCount} 个）` : ''}
+                {normalizedFilter ? ` · 匹配 ${filteredModels.length} 个` : ''}
+              </span>
+            </p>
+          ) : (
+            <p className="text-[11.5px] leading-[17px] text-[var(--color-ink-muted)]">
+              填写端点与密钥后点击拉取，也可直接输入自定义模型 ID。
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function formatExpiry(expiresAt: number | string | null | undefined): string {
@@ -232,6 +587,12 @@ export function PiControlModal({
   const [videoKeyInput, setVideoKeyInput] = useState('');
   const [savingMedia, setSavingMedia] = useState(false);
   const [loadingMedia, setLoadingMedia] = useState(false);
+  const [mediaModelFetch, setMediaModelFetch] = useState<
+    Record<'image' | 'video', MediaModelFetchState>
+  >({
+    image: INITIAL_MEDIA_FETCH_STATE,
+    video: INITIAL_MEDIA_FETCH_STATE,
+  });
 
   // Sync active tab when modal opens
   useEffect(() => {
@@ -519,6 +880,115 @@ export function PiControlModal({
       onToast(`清除失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
       setSavingMedia(false);
+    }
+  };
+
+  const handleFetchMediaModels = async (kind: 'image' | 'video') => {
+    const isImage = kind === 'image';
+    const provider = isImage ? imageProvider : videoProvider;
+    const endpoint = (isImage ? imageEndpoint : videoEndpoint).trim();
+    const apiKey = (isImage ? imageKeyInput : videoKeyInput).trim();
+    const label = isImage ? '图像' : '视频';
+
+    setMediaModelFetch((prev) => ({
+      ...prev,
+      [kind]: {
+        ...prev[kind],
+        loading: true,
+        error: null,
+      },
+    }));
+
+    if (!isTauri()) {
+      const previewMsg = '当前为浏览器预览模式，请在桌面端拉取模型，或手动输入模型 ID';
+      setMediaModelFetch((prev) => ({
+        ...prev,
+        [kind]: {
+          ...prev[kind],
+          loading: false,
+          fetched: true,
+          models: [],
+          totalCount: 0,
+          error: previewMsg,
+        },
+      }));
+      onToast(previewMsg, 'warn');
+      return;
+    }
+
+    try {
+      const res = await piMediaListModels({
+        kind,
+        provider: provider || undefined,
+        endpoint: endpoint || undefined,
+        apiKey: apiKey || undefined,
+      });
+
+      if (!res.ok) {
+        const errMsg = res.error || `拉取${label}模型失败，请检查 Base URL 与 API Key`;
+        setMediaModelFetch((prev) => ({
+          ...prev,
+          [kind]: {
+            ...prev[kind],
+            loading: false,
+            fetched: true,
+            models: [],
+            totalCount: 0,
+            endpointUsed: res.endpointUsed ?? null,
+            error: errMsg,
+          },
+        }));
+        onToast(errMsg, 'error');
+        return;
+      }
+
+      const list = Array.isArray(res.models) ? res.models : [];
+      const total = typeof res.totalCount === 'number' ? res.totalCount : list.length;
+      const recommended = list.filter((m) => Boolean(m.recommended));
+
+      setMediaModelFetch((prev) => ({
+        ...prev,
+        [kind]: {
+          loading: false,
+          fetched: true,
+          models: list,
+          totalCount: total,
+          endpointUsed: res.endpointUsed ?? null,
+          error: null,
+          filter: '',
+        },
+      }));
+
+      // Only auto-fill when the current model ID input is empty
+      if (recommended.length > 0) {
+        if (isImage) {
+          setImageModel((prev) => (prev.trim() ? prev : recommended[0].id));
+        } else {
+          setVideoModel((prev) => (prev.trim() ? prev : recommended[0].id));
+        }
+      }
+
+      if (list.length === 0) {
+        onToast(`${label}端点已响应，但未返回可用模型，可手动输入模型 ID`, 'info');
+      } else {
+        const recHint = recommended.length > 0 ? `（推荐 ${recommended.length} 个）` : '';
+        onToast(`已拉取 ${total} 个${label}模型${recHint}`, 'ok');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errMsg = `拉取${label}模型失败：${msg}`;
+      setMediaModelFetch((prev) => ({
+        ...prev,
+        [kind]: {
+          ...prev[kind],
+          loading: false,
+          fetched: true,
+          models: [],
+          totalCount: 0,
+          error: errMsg,
+        },
+      }));
+      onToast(errMsg, 'error');
     }
   };
 
@@ -1428,178 +1898,59 @@ export function PiControlModal({
                   </div>
 
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    {/* Image Generation */}
-                    <div className="space-y-3 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <ImageIcon className="h-4 w-4 text-[var(--color-accent)]" />
-                          <h4 className="font-display text-[15px] font-semibold text-[var(--color-ink)]">
-                            图像生成引擎
-                          </h4>
-                        </div>
-                        <Pill tone={mediaConfig?.hasImageKey ? 'ok' : 'neutral'} dot>
-                          {mediaConfig?.hasImageKey ? '已保存密钥' : '未配置密钥'}
-                        </Pill>
-                      </div>
+                    <MediaEngineCard
+                      kind="image"
+                      title="图像生成引擎"
+                      icon={ImageIcon}
+                      provider={imageProvider}
+                      providerOptions={IMAGE_PROVIDER_OPTIONS}
+                      onProviderChange={setImageProvider}
+                      endpoint={imageEndpoint}
+                      onEndpointChange={setImageEndpoint}
+                      hasSavedKey={Boolean(mediaConfig?.hasImageKey)}
+                      apiKeyInput={imageKeyInput}
+                      apiKeyPlaceholder="输入图像生成 API Key…"
+                      onApiKeyChange={setImageKeyInput}
+                      onClearSavedKey={() => void handleClearMediaKey('image')}
+                      model={imageModel}
+                      modelPlaceholder="手动输入模型 ID，如 gpt-image-1"
+                      onModelChange={setImageModel}
+                      fetchState={mediaModelFetch.image}
+                      onFetchModels={() => void handleFetchMediaModels('image')}
+                      onFilterChange={(filter) =>
+                        setMediaModelFetch((prev) => ({
+                          ...prev,
+                          image: { ...prev.image, filter },
+                        }))
+                      }
+                    />
 
-                      <div className="space-y-3">
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <div>
-                            <label className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                              服务商
-                            </label>
-                            <select
-                              value={imageProvider}
-                              onChange={(e) => setImageProvider(e.target.value)}
-                              className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 text-[12.5px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                            >
-                              <option value="openai">OpenAI 兼容</option>
-                              <option value="google">Google Imagen</option>
-                              <option value="custom">自定义端点</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                              默认模型
-                            </label>
-                            <input
-                              type="text"
-                              value={imageModel}
-                              onChange={(e) => setImageModel(e.target.value)}
-                              placeholder="gpt-image-1"
-                              className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                            />
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                            自定义 Endpoint（可选）
-                          </label>
-                          <input
-                            type="text"
-                            value={imageEndpoint}
-                            onChange={(e) => setImageEndpoint(e.target.value)}
-                            placeholder="如 https://api.openai.com/v1"
-                            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                          />
-                        </div>
-
-                        <div>
-                          <div className="mb-1 flex items-center justify-between">
-                            <label className="text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                              API Key（留空保留现有密钥）
-                            </label>
-                            {mediaConfig?.hasImageKey ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleClearMediaKey('image')}
-                                className="text-[11px] text-[var(--color-danger)] hover:underline cursor-pointer"
-                              >
-                                清除密钥
-                              </button>
-                            ) : null}
-                          </div>
-                          <input
-                            type="password"
-                            value={imageKeyInput}
-                            onChange={(e) => setImageKeyInput(e.target.value)}
-                            placeholder={
-                              mediaConfig?.hasImageKey
-                                ? '已保存 ••••••••（输入以替换）'
-                                : '输入图像生成 API Key…'
-                            }
-                            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Video Generation */}
-                    <div className="space-y-3 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface)] p-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Film className="h-4 w-4 text-[var(--color-accent)]" />
-                          <h4 className="font-display text-[15px] font-semibold text-[var(--color-ink)]">
-                            视频生成引擎
-                          </h4>
-                        </div>
-                        <Pill tone={mediaConfig?.hasVideoKey ? 'ok' : 'neutral'} dot>
-                          {mediaConfig?.hasVideoKey ? '已保存密钥' : '未配置密钥'}
-                        </Pill>
-                      </div>
-
-                      <div className="space-y-3">
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <div>
-                            <label className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                              服务商
-                            </label>
-                            <select
-                              value={videoProvider}
-                              onChange={(e) => setVideoProvider(e.target.value)}
-                              className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 text-[12.5px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                            >
-                              <option value="openai">OpenAI 兼容</option>
-                              <option value="custom">自定义端点</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                              默认模型
-                            </label>
-                            <input
-                              type="text"
-                              value={videoModel}
-                              onChange={(e) => setVideoModel(e.target.value)}
-                              placeholder="sora / seedance-1.0"
-                              className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                            />
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="mb-1 block text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                            Endpoint
-                          </label>
-                          <input
-                            type="text"
-                            value={videoEndpoint}
-                            onChange={(e) => setVideoEndpoint(e.target.value)}
-                            placeholder="如 https://api.openai.com/v1"
-                            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                          />
-                        </div>
-
-                        <div>
-                          <div className="mb-1 flex items-center justify-between">
-                            <label className="text-[11.5px] font-medium text-[var(--color-ink-muted)]">
-                              API Key（留空保留现有密钥）
-                            </label>
-                            {mediaConfig?.hasVideoKey ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleClearMediaKey('video')}
-                                className="text-[11px] text-[var(--color-danger)] hover:underline cursor-pointer"
-                              >
-                                清除密钥
-                              </button>
-                            ) : null}
-                          </div>
-                          <input
-                            type="password"
-                            value={videoKeyInput}
-                            onChange={(e) => setVideoKeyInput(e.target.value)}
-                            placeholder={
-                              mediaConfig?.hasVideoKey
-                                ? '已保存 ••••••••（输入以替换）'
-                                : '输入视频生成 API Key…'
-                            }
-                            className="h-9 w-full rounded-[5px] border border-[var(--color-border)] bg-[var(--color-paper)] px-2.5 font-mono text-[12px] text-[var(--color-ink)] focus:border-[var(--color-accent)]"
-                          />
-                        </div>
-                      </div>
-                    </div>
+                    <MediaEngineCard
+                      kind="video"
+                      title="视频生成引擎"
+                      icon={Film}
+                      provider={videoProvider}
+                      providerOptions={VIDEO_PROVIDER_OPTIONS}
+                      onProviderChange={setVideoProvider}
+                      endpoint={videoEndpoint}
+                      onEndpointChange={setVideoEndpoint}
+                      hasSavedKey={Boolean(mediaConfig?.hasVideoKey)}
+                      apiKeyInput={videoKeyInput}
+                      apiKeyPlaceholder="输入视频生成 API Key…"
+                      onApiKeyChange={setVideoKeyInput}
+                      onClearSavedKey={() => void handleClearMediaKey('video')}
+                      model={videoModel}
+                      modelPlaceholder="手动输入模型 ID，如 sora / seedance-1.0"
+                      onModelChange={setVideoModel}
+                      fetchState={mediaModelFetch.video}
+                      onFetchModels={() => void handleFetchMediaModels('video')}
+                      onFilterChange={(filter) =>
+                        setMediaModelFetch((prev) => ({
+                          ...prev,
+                          video: { ...prev.video, filter },
+                        }))
+                      }
+                    />
                   </div>
                 </div>
               ) : null}

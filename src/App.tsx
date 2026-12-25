@@ -24,6 +24,13 @@ import {
 import { DIRECTOR_EASE, MODAL_VARIANTS } from './lib/motion';
 import { streamPiGeneration, type StreamPiHandle } from './lib/pi';
 import {
+  buildAssetExtractionPrompts,
+  buildDirectorRefinePrompts,
+  buildScreenplayDraftPrompts,
+  buildSeedanceStoryboardPrompts,
+  buildSingleShotRewritePrompts,
+} from './lib/prompt-engine';
+import {
   createNextSceneTemplate,
   ensureLinkedTaskId,
   extractJsonFromAiText,
@@ -110,7 +117,7 @@ interface SlateGenerateInput {
 const MIN_VALID_SCRIPT_CHARS = 20;
 
 type PiModalSection = 'model' | 'auth' | 'media';
-type PreviewMode = 'start' | 'script' | 'desk' | null;
+type PreviewMode = 'start' | 'script' | 'desk' | 'media' | null;
 
 interface PrefillProjectState {
   projectId: string;
@@ -253,7 +260,7 @@ function detectPreviewMode(): PreviewMode {
   if (isTauri() || typeof window === 'undefined') return null;
   try {
     const raw = new URLSearchParams(window.location.search).get('preview');
-    if (raw === 'start' || raw === 'script' || raw === 'desk') return raw;
+    if (raw === 'start' || raw === 'script' || raw === 'desk' || raw === 'media') return raw;
   } catch {
     // Ignore URL parsing errors
   }
@@ -474,7 +481,7 @@ function buildArchiveFromAgentArtifacts(params: {
   const totalSec = seedanceUnits.reduce((sum, u) => sum + (Number(u.durationSec) || 0), 0);
 
   return {
-    version: '3.3.1',
+    version: '3.4.0',
     exportedAt: now,
     project: {
       name: title,
@@ -587,10 +594,12 @@ export function App() {
   const previewMode = useMemo(() => detectPreviewMode(), []);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
-    if (previewMode === 'script' || previewMode === 'desk') return 'table';
+    if (previewMode === 'script' || previewMode === 'desk' || previewMode === 'media') {
+      return 'table';
+    }
     return 'slate';
   });
-  const [appVersion, setAppVersion] = useState<string>('3.3.1');
+  const [appVersion, setAppVersion] = useState<string>('3.4.0');
 
   // Active project & linked data
   const [recentProjects, setRecentProjects] = useState<ScreenplayProjectSummary[]>(() =>
@@ -609,20 +618,24 @@ export function App() {
   });
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
     if (previewMode === 'script') return 'preview-script-1';
-    if (previewMode === 'desk') return 'preview-desk-1';
+    if (previewMode === 'desk' || previewMode === 'media') return 'preview-desk-1';
     return null;
   });
   const [activeProject, setActiveProject] = useState<ScreenplayProject | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeTask, setActiveTask] = useState<ScriptTaskDetail | null>(null);
   const [activeProjectTitle, setActiveProjectTitle] = useState<string | null>(() => {
-    if (previewMode === 'script' || previewMode === 'desk') return '末班地铁的失物招领';
+    if (previewMode === 'script' || previewMode === 'desk' || previewMode === 'media') {
+      return '末班地铁的失物招领';
+    }
     return null;
   });
 
   // Scene-first manuscript editing
   const [scriptText, setScriptText] = useState<string>(() => {
-    if (previewMode === 'script' || previewMode === 'desk') return PREVIEW_SAMPLE_SCRIPT;
+    if (previewMode === 'script' || previewMode === 'desk' || previewMode === 'media') {
+      return PREVIEW_SAMPLE_SCRIPT;
+    }
     return '';
   });
   const [sourceStep, setSourceStep] = useState<number | null>(5);
@@ -631,10 +644,10 @@ export function App() {
 
   // Visual assets, shots, quality review & media generations
   const [assetBible, setAssetBible] = useState<AssetBibleState>(() =>
-    previewMode === 'desk' ? PREVIEW_BIBLE : EMPTY_BIBLE
+    previewMode === 'desk' || previewMode === 'media' ? PREVIEW_BIBLE : EMPTY_BIBLE
   );
   const [shots, setShots] = useState<ShotCardData[]>(() =>
-    previewMode === 'desk' ? PREVIEW_SHOTS : []
+    previewMode === 'desk' || previewMode === 'media' ? PREVIEW_SHOTS : []
   );
   const [mediaGenerations, setMediaGenerations] = useState<MediaGenerationRecord[]>([]);
   const [freshMediaIds, setFreshMediaIds] = useState<Set<string>>(() => new Set());
@@ -690,8 +703,10 @@ export function App() {
   const [visualBibleOpen, setVisualBibleOpen] = useState(false);
   const [visualBibleCategory, setVisualBibleCategory] = useState<AssetCategory>('characters');
   const [visualBibleHighlightId, setVisualBibleHighlightId] = useState<string | undefined>(undefined);
-  const [piModalOpen, setPiModalOpen] = useState(false);
-  const [piModalSection, setPiModalSection] = useState<PiModalSection>('model');
+  const [piModalOpen, setPiModalOpen] = useState<boolean>(() => previewMode === 'media');
+  const [piModalSection, setPiModalSection] = useState<PiModalSection>(() =>
+    previewMode === 'media' ? 'media' : 'model'
+  );
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [lightboxMedia, setLightboxMedia] = useState<MediaGenerationRecord | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -1020,10 +1035,10 @@ export function App() {
         refreshPiState(),
         screenplayListRecentProjects(20).catch(() => []),
         getRecentScriptTasks().catch(() => []),
-        getVersion().catch(() => '3.3.1'),
+        getVersion().catch(() => '3.4.0'),
       ]);
 
-      setAppVersion(ver || '3.3.1');
+      setAppVersion(ver || '3.4.0');
       setRecentProjects(spList);
 
       if (spList.length > 0) {
@@ -1321,25 +1336,23 @@ export function App() {
         setComposerPreviewText('');
         setComposerLabel('正在起草完整中文剧本');
 
-        const genreLabel = input.genres.length > 0 ? input.genres.join('、') : '剧情';
+        const { systemPrompt, userPrompt } = buildScreenplayDraftPrompts({
+          title: input.title,
+          duration: input.duration,
+          genres: input.genres,
+          concept: input.concept,
+        });
         const handle = streamPiGeneration({
           sessionKey: `slate-script:${targetProjectId}`,
           provider: activeProvider,
           modelId: activeModel,
           thinkingLevel,
           temperature,
-          systemPrompt:
-            '你是资深华语电影编剧。请直接创作一部画面感鲜明、对白自然克制的完整多场次中文短片剧本。必须使用规范中文场次标题（例如：第一场 · 地点 · 夜 · 内、第二场 · 地点 · 夜 · 外、第三场 · 地点 · 黎明 · 内），每场包含简洁的动作描写与人物对白。不要输出多余解释、大纲标题或 markdown 代码块。',
+          systemPrompt,
           messages: [
             {
               role: 'user',
-              content: [
-                `片名：《${input.title}》`,
-                `预计时长：${input.duration}`,
-                `类型氛围：${genreLabel}`,
-                `故事想法：${input.concept}`,
-                '请直接写出完整剧本（建议 3–4 场，起承转合清晰，结尾有余韵）：',
-              ].join('\n'),
+              content: userPrompt,
               timestamp: Date.now(),
             },
           ],
@@ -1735,23 +1748,25 @@ export function App() {
       setComposerPreviewText('');
       setComposerLabel(`Pi 导演正在处理${scene.label}`);
 
+      const { systemPrompt, userPrompt } = buildDirectorRefinePrompts({
+        projectTitle: activeProjectTitle || '',
+        scenes,
+        activeSceneIndex: scene.index,
+        instruction,
+        assetBible,
+      });
+
       const handle = streamPiGeneration({
         sessionKey: `director:${targetProjectId || 'draft'}:scene:${scene.index}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
         temperature,
-        systemPrompt:
-          '你是资深电影编剧与导演。请严格按用户指令修改或续写当前场次正文，直接输出修改后的完整场次正文（不要包含场次标题行，不要解释修改过程，不要 markdown 代码块）。',
+        systemPrompt,
         messages: [
           {
             role: 'user',
-            content: [
-              `【当前场次】${scene.heading}`,
-              `【现有正文】\n${scene.body || '（空白场次）'}`,
-              `【导演指令】${instruction}`,
-              '请直接输出新的场次正文：',
-            ].join('\n\n'),
+            content: userPrompt,
             timestamp: Date.now(),
           },
         ],
@@ -1802,8 +1817,10 @@ export function App() {
     [
       activeModel,
       activeProjectId,
+      activeProjectTitle,
       activeProvider,
       anyConnected,
+      assetBible,
       cancelPendingSave,
       refreshUsage,
       scenes,
@@ -1860,22 +1877,18 @@ export function App() {
     setIsGlobalStreaming(true);
 
     const tid = await resolveTaskId();
+    const { systemPrompt, userPrompt } = buildAssetExtractionPrompts({ scriptText });
     const handle = streamPiGeneration({
       sessionKey: `assets:${tid || targetProjectId || 'draft'}`,
       provider: activeProvider,
       modelId: activeModel,
       thinkingLevel,
       temperature,
-      systemPrompt:
-        '你是影视美术指导与制片统筹。请从剧本中精准提取角色、场景与关键道具，严格输出 JSON 对象，不要包含额外解释文字。',
+      systemPrompt,
       messages: [
         {
           role: 'user',
-          content: [
-            '请提取以下剧本的视觉资产，返回严格 JSON：',
-            '{"characters":[{"name":"","role":"","description":"","visualPrompt":""}],"scenes":[{"name":"","category":"","description":"","visualPrompt":""}],"props":[{"name":"","category":"","description":"","visualPrompt":""}]}',
-            `【剧本正文】\n${scriptText.slice(0, 14000)}`,
-          ].join('\n\n'),
+          content: userPrompt,
           timestamp: Date.now(),
         },
       ],
@@ -1955,6 +1968,12 @@ export function App() {
       setIsGeneratingShots(true);
       setIsGlobalStreaming(true);
       const tid = await resolveTaskId();
+      const { systemPrompt, userPrompt } = buildSeedanceStoryboardPrompts({
+        scriptText,
+        targetScene,
+        assetBible,
+        existingShotCount: shots.length,
+      });
 
       const handle = streamPiGeneration({
         sessionKey: `shots:${tid || targetProjectId || 'draft'}:${targetScene ? targetScene.index : 'all'}`,
@@ -1962,18 +1981,11 @@ export function App() {
         modelId: activeModel,
         thinkingLevel,
         temperature,
-        systemPrompt:
-          '你是电影分镜导演与 Seedance 视频提示词设计师。请将剧本拆分为可直接生成的连续镜头单元，严格输出 JSON，不附带额外文字。',
+        systemPrompt,
         messages: [
           {
             role: 'user',
-            content: [
-              targetScene
-                ? `请为「${targetScene.label}」拆解 2–4 个 Seedance 分镜单元：`
-                : '请为以下完整剧本拆解 4–8 个 Seedance 分镜单元：',
-              '返回严格 JSON：{"units":[{"title":"","durationSec":10,"subShotCount":3,"sceneType":"叙事/特写/情绪","summary":"镜头内容摘要","copyArea":"完整可投喂视频/生图模型的电影感提示词（含景别、运镜、主体动作、光线色温、声音）","noteArea":"剪辑与光影衔接备注"}]}',
-              sourceText.slice(0, 12000),
-            ].join('\n\n'),
+            content: userPrompt,
             timestamp: Date.now(),
           },
         ],
@@ -2004,7 +2016,11 @@ export function App() {
             copyArea: String(obj.copyArea || obj.prompt || ''),
             noteArea: String(obj.noteArea || ''),
             status: 'done',
-            sceneIndexHint: targetScene ? targetScene.index : null,
+            sceneIndexHint: targetScene
+              ? targetScene.index
+              : typeof obj.sceneIndex === 'number'
+                ? obj.sceneIndex
+                : null,
           };
         });
 
@@ -2040,9 +2056,11 @@ export function App() {
       activeProjectId,
       activeProvider,
       anyConnected,
+      assetBible,
       refreshUsage,
       resolveTaskId,
       scriptText,
+      shots.length,
       showToast,
       temperature,
       thinkingLevel,
@@ -2074,22 +2092,18 @@ export function App() {
       let extractedBible: AssetBibleState = assetBible;
 
       // Step 1: Extract characters, scenes & props
+      const assetPrompts = buildAssetExtractionPrompts({ scriptText });
       const assetHandle = streamPiGeneration({
         sessionKey: `assets:${tid || targetProjectId || 'draft'}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
         temperature,
-        systemPrompt:
-          '你是影视美术指导与制片统筹。请从剧本中精准提取角色、场景与关键道具，严格输出 JSON 对象，不要包含额外解释文字。',
+        systemPrompt: assetPrompts.systemPrompt,
         messages: [
           {
             role: 'user',
-            content: [
-              '请提取以下剧本的角色、场景与关键道具，返回严格 JSON：',
-              '{"characters":[{"name":"","role":"","description":"","visualPrompt":""}],"scenes":[{"name":"","category":"","description":"","visualPrompt":""}],"props":[{"name":"","category":"","description":"","visualPrompt":""}]}',
-              `【剧本正文】\n${scriptText.slice(0, 14000)}`,
-            ].join('\n\n'),
+            content: assetPrompts.userPrompt,
             timestamp: Date.now(),
           },
         ],
@@ -2127,19 +2141,12 @@ export function App() {
       setIsExtractingAssets(false);
 
       // Step 2: Generate Seedance storyboard shots grounded in the extracted assets
-      const assetSummary = [
-        extractedBible.characters.length > 0
-          ? `角色：${extractedBible.characters.map((c) => c.name).join('、')}`
-          : '',
-        extractedBible.scenes.length > 0
-          ? `场景：${extractedBible.scenes.map((s) => s.name).join('、')}`
-          : '',
-        extractedBible.props.length > 0
-          ? `道具：${extractedBible.props.map((p) => p.name).join('、')}`
-          : '',
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const shotPrompts = buildSeedanceStoryboardPrompts({
+        scriptText,
+        targetScene: null,
+        assetBible: extractedBible,
+        existingShotCount: 0,
+      });
 
       const shotHandle = streamPiGeneration({
         sessionKey: `shots:${tid || targetProjectId || 'draft'}:all`,
@@ -2147,19 +2154,11 @@ export function App() {
         modelId: activeModel,
         thinkingLevel,
         temperature,
-        systemPrompt:
-          '你是电影分镜导演与 Seedance 视频提示词设计师。请将剧本拆分为可直接生成的连续镜头单元，严格输出 JSON，不附带额外文字。',
+        systemPrompt: shotPrompts.systemPrompt,
         messages: [
           {
             role: 'user',
-            content: [
-              '请为以下完整剧本生成 4–8 个 Seedance 分镜单元，并尽可能保持角色、场景和道具描述一致：',
-              '返回严格 JSON：{"units":[{"title":"","durationSec":10,"subShotCount":3,"sceneType":"叙事/特写/情绪","summary":"镜头内容摘要","copyArea":"完整可投喂视频/生图模型的电影感提示词（含景别、运镜、主体动作、光线色温、声音）","noteArea":"剪辑与光影衔接备注","sceneIndex":0}]}',
-              assetSummary ? `【角色与场景】\n${assetSummary}` : '',
-              `【剧本正文】\n${scriptText.slice(0, 12000)}`,
-            ]
-              .filter(Boolean)
-              .join('\n\n'),
+            content: shotPrompts.userPrompt,
             timestamp: Date.now(),
           },
         ],
@@ -2251,23 +2250,29 @@ export function App() {
       );
       setIsGlobalStreaming(true);
 
+      const parentScene =
+        (typeof shot.sceneIndexHint === 'number'
+          ? scenes.find((s) => s.index === shot.sceneIndexHint)
+          : undefined) ||
+        scenes[activeSceneIndex] ||
+        null;
+      const { systemPrompt, userPrompt } = buildSingleShotRewritePrompts({
+        shot,
+        scene: parentScene,
+        assetBible,
+      });
+
       const handle = streamPiGeneration({
         sessionKey: `rewrite-shot:${activeTaskId || 'draft'}:${shot.unitIndex}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
         temperature,
-        systemPrompt:
-          '你是电影分镜提示词专家。请优化并重写单镜头 Seedance 提示词，增强光影、材质、景别与运镜电影感。直接输出 JSON：{"copyArea":"...","noteArea":"..."}',
+        systemPrompt,
         messages: [
           {
             role: 'user',
-            content: [
-              `镜头标题：${shot.title}`,
-              `时长：${shot.durationSec}s · 子镜：${shot.subShotCount} · 类型：${shot.sceneType}`,
-              `当前摘要：${shot.summary}`,
-              `原提示词：${shot.copyArea}`,
-            ].join('\n'),
+            content: userPrompt,
             timestamp: Date.now(),
           },
         ],
@@ -2326,7 +2331,19 @@ export function App() {
         setIsGlobalStreaming(false);
       }
     },
-    [activeModel, activeProvider, activeTaskId, anyConnected, refreshUsage, showToast, temperature, thinkingLevel]
+    [
+      activeModel,
+      activeProvider,
+      activeSceneIndex,
+      activeTaskId,
+      anyConnected,
+      assetBible,
+      refreshUsage,
+      scenes,
+      showToast,
+      temperature,
+      thinkingLevel,
+    ]
   );
 
   // Quality check (backend or local fallback)

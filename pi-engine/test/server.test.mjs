@@ -1622,3 +1622,298 @@ test("POST /api/auth/apikey auto-activates provider and model when unset, matchi
     fs.rmSync(isoDir, { recursive: true, force: true });
   }
 });
+
+test("prompt-engine v4.0 exports compact high-density stage prompts and injects asset anchors", async () => {
+  const {
+    PROMPT_ENGINE_VERSION,
+    buildAgentStageUserPrompt,
+    formatAssetAnchorsForStoryboard,
+    getAgentStageSystemPrompt,
+  } = await import("../prompt-engine.mjs");
+
+  assert.equal(PROMPT_ENGINE_VERSION, "4.0");
+
+  const stages = ["script", "review", "assets", "storyboard", "media_prompts"];
+  for (const stage of stages) {
+    const sys = getAgentStageSystemPrompt(stage);
+    assert.equal(typeof sys, "string");
+    assert.ok(sys.length >= 1000, `stage ${stage} prompt too short: ${sys.length}`);
+    assert.ok(sys.length <= 3800, `stage ${stage} prompt too bloated: ${sys.length}`);
+  }
+
+  const scriptSys = getAgentStageSystemPrompt("script");
+  for (const token of [
+    "1400–2000",
+    "2400–3200",
+    "3600–4800",
+    "6000+",
+    "淡淡的微笑",
+    "眼里闪过一丝复杂",
+    "空气仿佛凝固",
+    "心头一震",
+    "嘴角勾起一抹弧度",
+    "空间推进",
+    "McKee",
+  ]) {
+    assert.ok(scriptSys.includes(token), `script prompt missing: ${token}`);
+  }
+
+  const reviewSys = getAgentStageSystemPrompt("review");
+  for (const token of ["20 分", "15 分", "10 分", "≤ 75 分", "去 AI 味", "角色声纹"]) {
+    assert.ok(reviewSys.includes(token), `review prompt missing: ${token}`);
+  }
+
+  const assetsSys = getAgentStageSystemPrompt("assets");
+  for (const token of ["四宫格", "空镜，无人物", "1–4 件", "纯静物"]) {
+    assert.ok(assetsSys.includes(token), `assets prompt missing: ${token}`);
+  }
+
+  const storyboardSys = getAgentStageSystemPrompt("storyboard");
+  for (const token of ["Seedance 2.0", "8–15 秒", "≤ 60 字", "180°", "落幅末状态"]) {
+    assert.ok(storyboardSys.includes(token), `storyboard prompt missing: ${token}`);
+  }
+
+  const mediaSys = getAgentStageSystemPrompt("media_prompts");
+  for (const token of ["imagePrompt", "videoPrompt", "negativePrompt", "焦段", "落幅定格"]) {
+    assert.ok(mediaSys.includes(token), `media_prompts prompt missing: ${token}`);
+  }
+
+  assert.equal(formatAssetAnchorsForStoryboard(null), "");
+  assert.equal(formatAssetAnchorsForStoryboard({}), "");
+
+  const sampleAssets = {
+    characters: [
+      {
+        name: "林晚",
+        role: "主角｜刑警",
+        appearance: "窄长脸，左眉尾浅疤，黑色高马尾，深灰防水风衣",
+        personality: "外冷内急",
+      },
+    ],
+    scenes: [
+      {
+        name: "雨夜旧书店",
+        atmosphere: "冷青暗光配暖黄台灯",
+        visualDetails: "潮湿青砖地面与发霉原木书架，空镜，无人物",
+      },
+    ],
+    props: [
+      {
+        name: "火漆牛皮信封",
+        significance: "触发全片悬疑的关键证物",
+        description: "泛黄牛皮纸封口带裂纹暗红火漆印，纯静物无人手",
+      },
+    ],
+  };
+
+  const formatted = formatAssetAnchorsForStoryboard(sampleAssets);
+  assert.ok(formatted.includes("林晚"));
+  assert.ok(formatted.includes("左眉尾浅疤"));
+  assert.ok(formatted.includes("雨夜旧书店"));
+  assert.ok(formatted.includes("火漆牛皮信封"));
+
+  const storyboardUser = buildAgentStageUserPrompt("storyboard", {
+    artifacts: { script: { title: "雨夜来信" }, assets: sampleAssets },
+    schema: { type: "object" },
+  });
+  assert.ok(storyboardUser.includes("左眉尾浅疤"));
+  assert.ok(storyboardUser.includes("火漆牛皮信封"));
+  assert.ok(storyboardUser.includes("JSON Schema"));
+
+  const mediaUser = buildAgentStageUserPrompt("media_prompts", {
+    artifacts: { storyboard: { shots: [] }, assets: sampleAssets },
+    schema: { type: "object" },
+  });
+  assert.ok(mediaUser.includes("雨夜旧书店"));
+  assert.ok(mediaUser.includes("JSON Schema"));
+});
+
+test("POST /api/media/models lists image/video models, strips suffixes, falls back to /v1 and saved key, sorts recommended first, and redacts secrets", async () => {
+  const savedImageSecret = "sk-saved-img-secret-998877";
+  const savedVideoSecret = "sk-saved-vid-secret-665544";
+  const explicitBadSecret = "sk-explicit-bad-secret-112233";
+  const seenAuths = [];
+  const seenPaths = [];
+
+  const mockServer = http.createServer((req, res) => {
+    seenPaths.push(req.url || "");
+    seenAuths.push(req.headers.authorization || "");
+
+    if (req.headers.authorization === `Bearer ${explicitBadSecret}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: `Invalid API key: ${explicitBadSecret}`,
+          },
+        }),
+      );
+      return;
+    }
+
+    // OpenAI-compatible { data: [...] } on /v1/models
+    if (req.method === "GET" && req.url === "/v1/models") {
+      if (req.headers.authorization === `Bearer ${savedImageSecret}`) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "gpt-4o-mini", owned_by: "openai" },
+              { id: "flux-1.1-pro", owned_by: "bfl" },
+              { id: "text-embedding-3-small", owned_by: "openai" },
+              { id: "gpt-image-1", owned_by: "openai" },
+              { id: "veo-2", owned_by: "google" },
+              { id: "kling-v1.6", owned_by: "kling" },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.headers.authorization === `Bearer ${savedVideoSecret}`) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            models: [
+              { id: "gpt-4o-mini", owned_by: "openai" },
+              { id: "seedance-2.0", name: "Seedance 2.0", owned_by: "bytedance" },
+              { id: "sora-2", owned_by: "openai" },
+              { id: "dall-e-3", owned_by: "openai" },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([{ id: "local-flux-dev" }, { id: "llama3" }]));
+      return;
+    }
+
+    // Root /models returns 404 to trigger /v1/models retry
+    if (req.method === "GET" && req.url === "/models") {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+      return;
+    }
+
+    if (req.method === "GET" && req.url === "/error-keyless") {
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+
+  try {
+    // Save media keys for fallback testing
+    const cfgRes = await apiFetch("/api/media/config", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        imageProvider: "custom",
+        imageEndpoint: `http://127.0.0.1:${port}/v1/images/generations`,
+        imageKey: savedImageSecret,
+        videoProvider: "custom",
+        videoEndpoint: `http://127.0.0.1:${port}/v1/videos/generations`,
+        videoKey: savedVideoSecret,
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+
+    // 1. Image models: strips /images/generations, uses saved imageKey fallback, sorts recommended first
+    const imgRes = await apiFetch("/api/media/models", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        kind: "image",
+        provider: "custom",
+        endpoint: `http://127.0.0.1:${port}/v1/images/generations/`,
+        apiKey: "",
+      }),
+    });
+    assert.equal(imgRes.status, 200);
+    const imgData = await imgRes.json();
+    assert.equal(imgData.ok, true);
+    assert.equal(imgData.endpointUsed, `http://127.0.0.1:${port}/v1/models`);
+    assert.equal(imgData.totalCount, 6);
+    assert.equal(imgData.models[0].recommended, true);
+    assert.equal(imgData.models[1].recommended, true);
+    const recommendedIds = imgData.models.filter((m) => m.recommended).map((m) => m.id);
+    assert.deepEqual(recommendedIds, ["flux-1.1-pro", "gpt-image-1"]);
+    // All non-recommended models remain selectable after recommended ones
+    const firstNonRecIdx = imgData.models.findIndex((m) => !m.recommended);
+    assert.equal(firstNonRecIdx, 2);
+    assert.ok(imgData.models.slice(firstNonRecIdx).every((m) => !m.recommended));
+
+    // 2. Video models: strips /videos, retries /v1/models on 404, parses { models: [...] }, uses saved videoKey
+    const vidRes = await apiFetch("/api/media/models", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        kind: "video",
+        provider: "custom",
+        endpoint: `http://127.0.0.1:${port}/videos`,
+      }),
+    });
+    assert.equal(vidRes.status, 200);
+    const vidData = await vidRes.json();
+    assert.equal(vidData.ok, true);
+    assert.equal(vidData.endpointUsed, `http://127.0.0.1:${port}/v1/models`);
+    assert.equal(vidData.totalCount, 4);
+    assert.deepEqual(
+      vidData.models.filter((m) => m.recommended).map((m) => m.id),
+      ["seedance-2.0", "sora-2"],
+    );
+    assert.ok(seenPaths.includes("/models"));
+
+    // 3. Strips /chat/completions and /models cleanly, parses plain array for keyless custom localhost
+    await apiFetch("/api/media/config", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ imageKey: "" }),
+    });
+    const localRes = await apiFetch("/api/media/models", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        kind: "image",
+        provider: "custom",
+        endpoint: `http://127.0.0.1:${port}/v1/chat/completions`,
+      }),
+    });
+    assert.equal(localRes.status, 200);
+    const localData = await localRes.json();
+    assert.equal(localData.endpointUsed, `http://127.0.0.1:${port}/v1/models`);
+    assert.equal(localData.models[0].id, "local-flux-dev");
+    assert.equal(localData.models[0].recommended, true);
+    assert.equal(localData.models[1].id, "llama3");
+    assert.equal(localData.models[1].recommended, false);
+
+    // 4. Secret redaction on 401 error with explicit apiKey
+    const errRes = await apiFetch("/api/media/models", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        kind: "image",
+        provider: "custom",
+        endpoint: `http://127.0.0.1:${port}/v1/models`,
+        apiKey: explicitBadSecret,
+      }),
+    });
+    assert.equal(errRes.status, 401);
+    const errText = await errRes.text();
+    assert.equal(errText.includes(explicitBadSecret), false, "API key must be redacted");
+    const errJson = JSON.parse(errText);
+    assert.ok(errJson.error.includes("鉴权失败"));
+    assert.ok(errJson.error.includes("[REDACTED]"));
+
+    assert.ok(seenAuths.includes(`Bearer ${savedImageSecret}`));
+    assert.ok(seenAuths.includes(`Bearer ${savedVideoSecret}`));
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});

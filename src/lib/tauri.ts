@@ -14,6 +14,7 @@ import type {
   MediaConfig,
   MediaConfigPatch,
   MediaGenerationRecord,
+  MediaModelsListResult,
   MediaReviewResult,
   MediaTaskSummary,
   PiAuthStatus,
@@ -187,6 +188,15 @@ export function piMediaSaveConfig(
   payload: MediaConfigPatch
 ): Promise<{ ok: boolean; config: MediaConfig }> {
   return invoke<{ ok: boolean; config: MediaConfig }>('pi_media_save_config', { payload });
+}
+
+export function piMediaListModels(payload: {
+  kind: 'image' | 'video';
+  provider?: string;
+  endpoint?: string;
+  apiKey?: string;
+}): Promise<MediaModelsListResult> {
+  return invoke<MediaModelsListResult>('pi_media_list_models', { payload });
 }
 
 export function piGenerateImage(payload: {

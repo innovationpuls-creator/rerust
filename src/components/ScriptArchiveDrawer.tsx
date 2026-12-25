@@ -22,6 +22,7 @@ import {
 import { EditorialButton, StatusPill } from './EditorialPrimitives';
 import { DIRECTOR_EASE, DRAWER_VARIANTS, FilmSprocketPulse } from '../lib/motion';
 import { formatTokens, streamPiGeneration, type StreamPiHandle } from '../lib/pi';
+import { buildStepWorkshopPrompts } from '../lib/prompt-engine';
 import {
   piGetContext,
   piSaveContext,
@@ -529,38 +530,16 @@ export function ScriptArchiveDrawer({
 
     const sessionKey = `screenplay:${project.projectId}:step-${activeStep}`;
     const prevContextText = collectPreviousStepsContext(project, activeStep);
-    const systemPrompt = [
-      '你是创剧（CineForge）编辑室的资深电影编剧与剧本统筹。',
-      '请以冷静、克制、富有电影画面感的现代中文书写，避免浮夸网络腔与陈词滥调。',
-      `你当前正在协助撰写第 ${activeStep} 步「${currentStepDef.label}」。${currentStepDef.promptHint}`,
-    ].join('\n');
-
-    let userPrompt = '';
-    if (mode === 'continue') {
-      userPrompt = [
-        `片名：《${project.init?.name || '未命名剧本'}》`,
-        '请紧接下面已写完的最后一句自然续写，保持语体与格式统一，不要重复前文：',
-        currentContent.slice(-2400),
-      ].join('\n\n');
-    } else if (mode === 'instruct') {
-      userPrompt = [
-        `片名：《${project.init?.name || '未命名剧本'}》`,
-        instruction.trim(),
-        currentContent
-          ? `【当前稿件】\n${currentContent}`
-          : `【故事构想】\n${project.init?.concept || ''}`,
-      ].join('\n\n');
-    } else {
-      userPrompt = [
-        `片名：《${project.init?.name || '未命名剧本'}》`,
-        `时长规格：${project.init?.duration || '8分钟'}`,
-        project.init?.concept ? `故事构想：${project.init.concept}` : '',
-        prevContextText ? `【前序步骤定稿参考】\n${prevContextText}` : '',
-        `请直接输出第 ${activeStep} 步「${currentStepDef.label}」的完整稿件正文。`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-    }
+    const { systemPrompt, userPrompt } = buildStepWorkshopPrompts({
+      stepNumber: activeStep,
+      stepLabel: currentStepDef.label,
+      promptHint: currentStepDef.promptHint,
+      project,
+      prevContext: prevContextText,
+      mode,
+      currentDraft: currentContent,
+      instruction,
+    });
 
     let priorMessages: PiMessage[] = [];
     try {

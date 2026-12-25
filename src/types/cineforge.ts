@@ -303,6 +303,21 @@ export interface MediaConfigPatch {
   videoModel?: string;
 }
 
+export interface MediaModelOption {
+  id: string;
+  name: string;
+  ownedBy?: string | null;
+  recommended?: boolean;
+}
+
+export interface MediaModelsListResult {
+  ok: boolean;
+  models: MediaModelOption[];
+  endpointUsed?: string | null;
+  totalCount?: number;
+  error?: string | null;
+}
+
 export interface MediaGenerationRecord {
   id: string;
   kind: 'image' | 'video' | string;
