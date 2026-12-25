@@ -7,17 +7,44 @@ use uuid::Uuid;
 
 static PROJECTS_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-fn projects_dir() -> &'static PathBuf {
-    PROJECTS_DIR.get_or_init(|| {
-        let dir = std::env::current_dir()
-            .unwrap_or_else(|_| std::env::temp_dir())
-            .join("data")
-            .join("screenplay-projects");
+#[cfg(test)]
+thread_local! {
+    static TEST_PROJECTS_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_PROJECTS_DIR.with(|cell| cell.replace(dir))
+}
+
+pub fn is_initialized() -> bool {
+    #[cfg(test)]
+    if TEST_PROJECTS_DIR.with(|cell| cell.borrow().is_some()) {
+        return true;
+    }
+    PROJECTS_DIR.get().is_some()
+}
+
+fn resolve_projects_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_PROJECTS_DIR.with(|cell| cell.borrow().clone()) {
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            log::error!("Failed to create screenplay projects dir {:?}: {}", dir, e);
+            log::error!("Failed to create test screenplay projects dir {:?}: {}", dir, e);
         }
-        dir
-    })
+        return dir;
+    }
+    PROJECTS_DIR
+        .get_or_init(|| {
+            let dir = std::env::current_dir()
+                .unwrap_or_else(|_| std::env::temp_dir())
+                .join("data")
+                .join("screenplay-projects");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                log::error!("Failed to create screenplay projects dir {:?}: {}", dir, e);
+            }
+            dir
+        })
+        .clone()
 }
 
 fn is_valid_project_id(project_id: &str) -> bool {
@@ -31,7 +58,7 @@ fn project_file(project_id: &str) -> Option<PathBuf> {
     if !is_valid_project_id(project_id) {
         return None;
     }
-    Some(projects_dir().join(format!("{}.json", project_id)))
+    Some(resolve_projects_dir().join(format!("{}.json", project_id)))
 }
 
 fn save_to_path(file: &Path, rec: &ProjectRecord) -> Result<(), String> {
@@ -235,7 +262,7 @@ pub struct ProjectRecord {
 }
 
 impl ProjectRecord {
-    pub fn create(init: ProjectInit) -> Self {
+    fn create_with_id(project_id: Option<&str>, init: ProjectInit) -> Self {
         let t = now();
         let mut effective_init = init;
         effective_init.name = effective_init
@@ -256,7 +283,11 @@ impl ProjectRecord {
         };
 
         Self {
-            project_id: new_project_id(),
+            project_id: project_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(new_project_id),
             init: effective_init,
             created_at: t.clone(),
             updated_at: t,
@@ -269,6 +300,10 @@ impl ProjectRecord {
             checkpoints: HashMap::new(),
             structural_choices: None,
         }
+    }
+
+    pub fn create(init: ProjectInit) -> Self {
+        Self::create_with_id(None, init)
     }
 
     pub fn empty_for(project_id: &str) -> Self {
@@ -325,7 +360,7 @@ impl ProjectRecord {
     }
 
     pub fn list_recent(limit: usize) -> Vec<serde_json::Value> {
-        list_recent_in_dir(projects_dir(), limit)
+        list_recent_in_dir(&resolve_projects_dir(), limit)
     }
 }
 
@@ -343,6 +378,24 @@ pub fn create_project(init: ProjectInit) -> ProjectRecord {
     let rec = ProjectRecord::create(init);
     rec.save();
     rec
+}
+
+pub fn build_project_record_with_id(project_id: &str, init: ProjectInit) -> ProjectRecord {
+    ProjectRecord::create_with_id(Some(project_id), init)
+}
+
+pub fn save_project_record_checked(rec: &ProjectRecord) -> Result<(), String> {
+    rec.save_checked()
+}
+
+pub fn extract_output_text(structured: &serde_json::Value) -> Option<String> {
+    ["content", "text", "body"].iter().find_map(|key| {
+        structured
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    })
 }
 
 pub fn load_project(project_id: &str) -> Option<ProjectRecord> {
@@ -374,15 +427,14 @@ pub fn rename_project(project_id: &str, new_name: &str) -> bool {
     rec.save_checked().is_ok()
 }
 
-pub fn append_version(
-    project_id: &str,
+pub fn append_version_into(
+    rec: &mut ProjectRecord,
     step_number: u8,
     label: Option<String>,
     output: Option<String>,
     structured: Option<serde_json::Value>,
     user_feedback: Option<String>,
-) -> Result<VersionEntry, String> {
-    let mut rec = load_project(project_id).ok_or_else(|| format!("Project not found: {}", project_id))?;
+) -> VersionEntry {
     let bucket = rec
         .steps
         .entry(step_number.to_string())
@@ -405,6 +457,19 @@ pub fn append_version(
     };
     bucket.versions.push(version.clone());
     rec.updated_at = now();
+    version
+}
+
+pub fn append_version(
+    project_id: &str,
+    step_number: u8,
+    label: Option<String>,
+    output: Option<String>,
+    structured: Option<serde_json::Value>,
+    user_feedback: Option<String>,
+) -> Result<VersionEntry, String> {
+    let mut rec = load_project(project_id).ok_or_else(|| format!("Project not found: {}", project_id))?;
+    let version = append_version_into(&mut rec, step_number, label, output, structured, user_feedback);
     rec.save_checked()?;
     Ok(version)
 }
@@ -553,19 +618,38 @@ pub fn update_active_step_structured(
         Some(r) => r,
         None => return false,
     };
-    let bucket = match rec.steps.get_mut(&step_number.to_string()) {
-        Some(b) => b,
-        None => return false,
-    };
-    let active = if let Some(idx) = bucket.versions.iter().position(|v| v.is_active) {
-        bucket.versions.get_mut(idx)
+    let output = extract_output_text(&structured);
+    let bucket = rec
+        .steps
+        .entry(step_number.to_string())
+        .or_insert(StepBucket { versions: vec![] });
+
+    if bucket.versions.is_empty() {
+        bucket.versions.push(VersionEntry {
+            id: new_version_id(),
+            step_number,
+            version_number: 1,
+            label: Some("初稿".into()),
+            output,
+            structured: Some(structured),
+            user_feedback: None,
+            created_at: now(),
+            is_active: true,
+        });
     } else {
-        bucket.versions.last_mut()
-    };
-    let Some(active) = active else {
-        return false;
-    };
-    active.structured = Some(structured);
+        let active = if let Some(idx) = bucket.versions.iter().position(|v| v.is_active) {
+            bucket.versions.get_mut(idx)
+        } else {
+            bucket.versions.last_mut()
+        };
+        let Some(active) = active else {
+            return false;
+        };
+        active.structured = Some(structured);
+        if output.is_some() {
+            active.output = output;
+        }
+    }
     rec.updated_at = now();
     rec.save_checked().is_ok()
 }

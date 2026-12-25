@@ -1125,9 +1125,21 @@ mod cmd {
     #[tauri::command]
     pub fn screenplay_update_step_structured(payload: serde_json::Value) -> serde_json::Value {
         let pid = payload["projectId"].as_str().unwrap_or("");
-        let step = payload["stepNumber"].as_i64().unwrap_or(1) as u8;
+        let step = payload["stepNumber"].as_i64().unwrap_or(1).clamp(0, 255) as u8;
         let structured = payload["structured"].clone();
-        let ok = screenplay::update_step_structured(pid, step, structured);
+        let create_version = payload["createVersion"].as_bool().unwrap_or(false);
+        let ok = if create_version {
+            let label = payload["label"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let output = screenplay_store::extract_output_text(&structured);
+            screenplay_store::append_version(pid, step, label, output, Some(structured), None)
+                .is_ok()
+        } else {
+            screenplay::update_step_structured(pid, step, structured)
+        };
         serde_json::json!({ "success": ok })
     }
 

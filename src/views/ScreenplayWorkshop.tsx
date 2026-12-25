@@ -436,10 +436,15 @@ export function ScreenplayWorkshop({
   }, []);
 
   const persistStepContent = useCallback(
-    async (pid: string, stepNum: number, text: string) => {
+    async (
+      pid: string,
+      stepNum: number,
+      text: string,
+      opts?: { createVersion?: boolean; label?: string }
+    ): Promise<boolean> => {
       setSaveState('saving');
       try {
-        await screenplayUpdateStepStructured({
+        const res = await screenplayUpdateStepStructured({
           projectId: pid,
           stepNumber: stepNum,
           structured: {
@@ -447,16 +452,26 @@ export function ScreenplayWorkshop({
             title: SCREENPLAY_STEPS[stepNum - 1]?.label ?? `步骤 ${stepNum}`,
             updatedAt: new Date().toISOString(),
           },
+          createVersion: opts?.createVersion,
+          label: opts?.label,
         });
+        if (res && res.success === false) {
+          setSaveState('dirty');
+          onToast('保存失败，请重试', 'error');
+          return false;
+        }
         if (activeTaskId && (stepNum === 5 || stepNum === 8)) {
           await updateScriptBody(activeTaskId, text);
         }
         setSaveState('saved');
+        return true;
       } catch {
         setSaveState('dirty');
+        onToast('保存失败，请重试', 'error');
+        return false;
       }
     },
-    [activeTaskId]
+    [activeTaskId, onToast]
   );
 
   const handleContentChange = (nextValue: string) => {
@@ -777,6 +792,7 @@ export function ScreenplayWorkshop({
       const durationSec = (Date.now() - streamStartTimeRef.current) / 1000;
       const finalText = result.text || '';
 
+      let savedOk = true;
       if (kind === 'review') {
         setReviewOutput(finalText);
       } else if (finalText.trim()) {
@@ -785,7 +801,10 @@ export function ScreenplayWorkshop({
             ? `${baseContent.replace(/\s+$/, '')}\n\n${finalText.replace(/^\s+/, '')}`
             : finalText;
         setDrafts((prev) => ({ ...prev, [activeStep]: merged }));
-        await persistStepContent(project.projectId, activeStep, merged);
+        savedOk = await persistStepContent(project.projectId, activeStep, merged, {
+          createVersion: true,
+          label: `${activeModel || 'AI'} · ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`,
+        });
         if (mode === 'instruct') setInstruction('');
       }
 
@@ -809,8 +828,10 @@ export function ScreenplayWorkshop({
 
       if (result.status === 'aborted') {
         onToast('已中断当前生成', 'info');
-      } else {
-        onToast(kind === 'review' ? '审校完成' : '稿件已生成并保存至本地', 'ok');
+      } else if (kind === 'review') {
+        onToast('审校完成', 'ok');
+      } else if (savedOk) {
+        onToast('稿件已生成并保存至本地', 'ok');
       }
     } catch (err) {
       const durationSec = (Date.now() - streamStartTimeRef.current) / 1000;
@@ -837,7 +858,8 @@ export function ScreenplayWorkshop({
   const handleApproveAndNext = async () => {
     if (!project) return;
     if (currentContent.trim()) {
-      await persistStepContent(project.projectId, activeStep, currentContent);
+      const ok = await persistStepContent(project.projectId, activeStep, currentContent);
+      if (!ok) return;
     }
     const nextStep = Math.min(8, activeStep + 1);
     try {
@@ -867,7 +889,8 @@ export function ScreenplayWorkshop({
     setFinalizing(true);
     try {
       if (currentContent.trim()) {
-        await persistStepContent(project.projectId, activeStep, currentContent);
+        const ok = await persistStepContent(project.projectId, activeStep, currentContent);
+        if (!ok) return;
       }
       const res = await screenplayFinalizeToScriptTask({ projectId: project.projectId });
       if (res?.taskId) {
@@ -1690,6 +1713,11 @@ export function ScreenplayWorkshop({
                           v{ver.versionNumber}
                         </span>
                         {ver.isActive ? <StatusPill tone="ok">当前</StatusPill> : null}
+                        {ver.label ? (
+                          <span className="truncate text-[11px] text-ink-muted">
+                            {ver.label}
+                          </span>
+                        ) : null}
                         <span className="font-mono-tabular text-[11px] text-ink-muted">
                           {ver.createdAt.replace('T', ' ').slice(0, 16)}
                         </span>

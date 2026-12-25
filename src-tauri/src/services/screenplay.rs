@@ -17,6 +17,115 @@ fn imported_scene_re() -> &'static Regex {
     })
 }
 
+fn markdown_scene_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^(?:(?:#{1,4}\s*)?【\s*(?:场景|场)\s*[一二三四五六七八九十百零\d]+[^】\n]*】.*|#{1,4}\s*【?(?:场景|场)\s*[一二三四五六七八九十百零\d]+.*)$",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn build_scenes_from_matches(script_text: &str, matches: &[regex_lite::Match<'_>]) -> Vec<serde_json::Value> {
+    matches
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let start = m.start();
+            let end = if i + 1 < matches.len() {
+                matches[i + 1].start()
+            } else {
+                script_text.len()
+            };
+            let block = script_text.get(start..end).unwrap_or("").trim().to_string();
+            let header = block.lines().next().unwrap_or("").trim().to_string();
+            let body = block
+                .strip_prefix(&header)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let dur = duration_digits_re()
+                .captures(&header)
+                .and_then(|c| c.get(1))
+                .map(|m| format!("约 {} 秒", m.as_str()))
+                .unwrap_or_else(|| "约 30 秒".into());
+            serde_json::json!({
+                "index": i + 1,
+                "header": header,
+                "duration": dur,
+                "plotRhythm": "中",
+                "emotionRhythm": "中",
+                "body": body,
+            })
+        })
+        .collect()
+}
+
+pub fn extract_best_script_from_record(rec: &screenplay_store::ProjectRecord) -> Option<String> {
+    const PRIORITY_STEPS: [u8; 8] = [8, 5, 4, 3, 2, 1, 6, 7];
+    for step in PRIORITY_STEPS {
+        let Some(bucket) = rec.steps.get(&step.to_string()) else {
+            continue;
+        };
+        let active = bucket
+            .versions
+            .iter()
+            .find(|v| v.is_active)
+            .or_else(|| bucket.versions.last());
+        let Some(ver) = active else {
+            continue;
+        };
+        if let Some(text) = ver.output.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Some(text.to_string());
+        }
+        if let Some(text) = ver
+            .structured
+            .as_ref()
+            .and_then(screenplay_store::extract_output_text)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+pub fn split_script_scenes(title: &str, duration: &str, script_text: &str) -> Vec<serde_json::Value> {
+    let trimmed = script_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let primary_matches: Vec<_> = imported_scene_re().find_iter(trimmed).collect();
+    if primary_matches.len() >= 2 {
+        return build_scenes_from_matches(trimmed, &primary_matches);
+    }
+    if let Some(re) = markdown_scene_re() {
+        let secondary_matches: Vec<_> = re.find_iter(trimmed).collect();
+        if secondary_matches.len() >= 2 {
+            return build_scenes_from_matches(trimmed, &secondary_matches);
+        }
+    }
+    let header = if title.trim().is_empty() {
+        "【完整剧本】".into()
+    } else {
+        format!("【完整剧本：{}】", title.trim())
+    };
+    let dur = if duration.trim().is_empty() {
+        "未知"
+    } else {
+        duration.trim()
+    };
+    vec![serde_json::json!({
+        "index": 1,
+        "header": header,
+        "duration": dur,
+        "plotRhythm": "中",
+        "emotionRhythm": "中",
+        "body": trimmed,
+    })]
+}
+
 fn duration_digits_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -92,6 +201,15 @@ pub fn finalize_to_script_task(
 ) -> Result<serde_json::Value, String> {
     let rec = screenplay_store::load_project(project_id).ok_or("Project not found")?;
 
+    let project_name = rec
+        .init
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| rec.init.concept.as_ref().map(|c| c.chars().take(30).collect()))
+        .unwrap_or_else(|| "未命名剧本".into());
+    let duration_str = rec.init.duration.clone().unwrap_or_else(|| "2分钟".into());
+
     let scenes = if rec.init.path.as_deref() == Some("import") {
         let imported_script = rec.init.imported_script.clone().unwrap_or_default();
         if imported_script.trim().is_empty() {
@@ -100,31 +218,7 @@ pub fn finalize_to_script_task(
         let matches: Vec<_> = imported_scene_re().find_iter(&imported_script).collect();
 
         if matches.len() >= 2 {
-            matches
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let start = m.start();
-                    let end = if i + 1 < matches.len() {
-                        matches[i + 1].start()
-                    } else {
-                        imported_script.len()
-                    };
-                    let block = imported_script.get(start..end).unwrap_or("").trim().to_string();
-                    let header = block.lines().next().unwrap_or("").to_string();
-                    let body = block
-                        .strip_prefix(&header)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    let dur = duration_digits_re()
-                        .captures(&header)
-                        .and_then(|c| c.get(1))
-                        .map(|m| format!("约 {} 秒", m.as_str()))
-                        .unwrap_or_else(|| "约 30 秒".into());
-                    serde_json::json!({"index": i+1, "header": header, "duration": dur, "plotRhythm": "中", "emotionRhythm": "中", "body": body})
-                })
-                .collect()
+            build_scenes_from_matches(&imported_script, &matches)
         } else {
             let file_name = rec.init.imported_file_name.clone();
             let header = file_name
@@ -136,29 +230,27 @@ pub fn finalize_to_script_task(
             })]
         }
     } else {
-        let step7 = screenplay_store::get_active_version(project_id, 7)
-            .ok_or("Step 7 output not found")?;
-        let structured = step7.structured.ok_or("Step 7 structured data missing")?;
-        structured["scenes"]
-            .as_array()
-            .ok_or("Step 7 scenes is not an array")?
-            .clone()
+        let legacy_step7_scenes = screenplay_store::get_active_version(project_id, 7)
+            .and_then(|v| v.structured)
+            .and_then(|s| s["scenes"].as_array().cloned())
+            .filter(|arr| !arr.is_empty());
+
+        if let Some(arr) = legacy_step7_scenes {
+            arr
+        } else {
+            let best_script = extract_best_script_from_record(&rec)
+                .ok_or_else(|| "请先生成或填写至少一步剧本内容后再定稿".to_string())?;
+            split_script_scenes(&project_name, &duration_str, &best_script)
+        }
     };
 
     let doctor = screenplay_store::get_active_version(project_id, 8).and_then(|v| v.structured);
-
-    let project_name = rec
-        .init
-        .name
-        .clone()
-        .or_else(|| rec.init.concept.as_ref().map(|c| c.chars().take(30).collect()))
-        .unwrap_or_else(|| "未命名剧本".into());
 
     let result = crud::finalize_screenplay(
         conn,
         &crud::FinalizeScreenplayInput {
             project_name,
-            duration: rec.init.duration.clone().unwrap_or_else(|| "2分钟".into()),
+            duration: duration_str,
             concept: rec.init.concept.clone(),
             scenes,
             doctor,
@@ -425,5 +517,220 @@ pub fn restore_version(project_id: &str, step_number: u8, version_id: &str) {
 pub fn set_step_selection(project_id: &str, step_number: u8, selection_id: Option<String>) {
     if let Err(e) = screenplay_store::set_step_selection(project_id, step_number, selection_id) {
         log::error!("set_step_selection failed: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{configure_connection, schema};
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    struct TestProjectsDirGuard {
+        dir: PathBuf,
+        prev: Option<PathBuf>,
+    }
+
+    impl TestProjectsDirGuard {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("cineforge_e2e_sp_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create e2e temp dir");
+            let prev = screenplay_store::set_test_dir(Some(dir.clone()));
+            Self { dir, prev }
+        }
+    }
+
+    impl Drop for TestProjectsDirGuard {
+        fn drop(&mut self) {
+            screenplay_store::set_test_dir(self.prev.take());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn setup_memory_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        configure_connection(&conn).expect("configure db");
+        schema::create_tables(&conn).expect("create tables");
+        conn
+    }
+
+    #[test]
+    fn from_scratch_screenplay_to_archive_e2e() {
+        let _dir_guard = TestProjectsDirGuard::new();
+        let conn = setup_memory_db();
+
+        // 1. Create project from scratch
+        let created = create_project(screenplay_store::ProjectInit {
+            name: Some("末班地铁的失物招领".into()),
+            concept: Some("老站务员陈叔与乘客林岚在末班地铁寻回遗失磁带".into()),
+            duration: Some("3分钟".into()),
+            path: None,
+            imported_script: None,
+            imported_file_name: None,
+            format: Some("short".into()),
+            ultrashort_mode: None,
+            genres: Some(vec!["温情悬疑".into()]),
+            chinese: Some(true),
+            master: None,
+        });
+        let pid = created.project_id.clone();
+
+        // Empty project must return helpful Chinese error on finalize
+        let empty_err = finalize_to_script_task(&conn, &pid).unwrap_err();
+        assert_eq!(empty_err, "请先生成或填写至少一步剧本内容后再定稿");
+
+        // 2. Save Step 1 & Step 5 via update_active_step_structured on a brand-new project (BUG #1)
+        let step1_text = "主题：记忆可以被找回，但时间无法倒流。";
+        let step5_text = "\
+【场景一：地铁末班车厢】
+雨夜，车厢灯光忽明忽暗。林岚在座位缝隙里发现一盘泛黄的磁带。
+
+【场景二：站台失物招领处】
+陈叔戴上老花镜，缓缓按下录音机播放键，熟悉的歌声回荡在空荡站台。";
+
+        assert!(update_step_structured(
+            &pid,
+            1,
+            serde_json::json!({ "content": step1_text })
+        ));
+        assert!(update_step_structured(
+            &pid,
+            5,
+            serde_json::json!({ "content": step5_text })
+        ));
+
+        // 3. Reload & verify versions created with synced output and structured content
+        let reloaded = get_project(&pid).expect("project exists on disk");
+        assert!(reloaded.steps.contains_key("1"));
+        assert!(reloaded.steps.contains_key("5"));
+        let v1_list = list_versions(&pid, 1);
+        assert_eq!(v1_list.len(), 1);
+        assert_eq!(v1_list[0].version_number, 1);
+        assert!(v1_list[0].is_active);
+        assert_eq!(v1_list[0].output.as_deref(), Some(step1_text));
+
+        let v5_list = list_versions(&pid, 5);
+        assert_eq!(v5_list.len(), 1);
+        assert_eq!(v5_list[0].output.as_deref(), Some(step5_text));
+
+        // 4. Approve steps
+        let after_s1 = approve_step(&pid, 1, Some(5));
+        assert!(after_s1.done_steps.contains(&1));
+        assert_eq!(after_s1.current_step, 5);
+        let after_s5 = approve_step(&pid, 5, Some(8));
+        assert!(after_s5.done_steps.contains(&5));
+        assert_eq!(after_s5.current_step, 8);
+
+        // 5. Finalize to script task — splits multi-scene v3.x prose without Step 7 JSON (BUG #2)
+        let finalized = finalize_to_script_task(&conn, &pid).expect("finalize succeeds");
+        let sql_pid = finalized["projectId"].as_str().expect("sql projectId").to_string();
+        let task_id = finalized["scriptTaskId"].as_str().expect("scriptTaskId").to_string();
+        assert_eq!(finalized["wasCreate"], true);
+
+        let linked = get_project(&pid).expect("reloaded linked project");
+        assert_eq!(linked.linked_script_task_id.as_deref(), Some(task_id.as_str()));
+
+        // 6. Verify SQLite script task has scriptBody & sections
+        let loaded_task = crud::load_script_task(&conn, &task_id).expect("load_script_task");
+        let script_body = loaded_task["outputs"][0]["scriptBody"]
+            .as_str()
+            .expect("scriptBody present");
+        assert!(script_body.contains("【场景一：地铁末班车厢】"));
+        assert!(script_body.contains("【场景二：站台失物招领处】"));
+        assert!(script_body.contains("林岚"));
+        assert!(script_body.contains("陈叔"));
+        let sections = loaded_task["sections"].as_array().expect("sections array");
+        assert!(!sections.is_empty());
+
+        let raw_str = loaded_task["outputs"][0]["rawResponse"]
+            .as_str()
+            .expect("rawResponse");
+        let raw_json: serde_json::Value = serde_json::from_str(raw_str).expect("rawResponse json");
+        assert_eq!(raw_json["scenes"].as_array().expect("scenes").len(), 2);
+
+        // 7. Save & read multiple assets per category
+        crud::update_assets(
+            &conn,
+            &task_id,
+            r#"[{"name":"陈叔","role":"老站务员"},{"name":"林岚","role":"晚归乘客"}]"#,
+            r#"[{"name":"地铁末班车厢"},{"name":"站台失物招领处"}]"#,
+            r#"[{"name":"泛黄磁带"}]"#,
+        );
+        let assets = crud::get_assets_by_task(&conn, &task_id);
+        assert_eq!(assets.len(), 5);
+        assert_eq!(
+            assets.iter().filter(|a| a["assetType"] == "character").count(),
+            2
+        );
+        assert_eq!(
+            assets.iter().filter(|a| a["assetType"] == "scene").count(),
+            2
+        );
+        assert_eq!(
+            assets.iter().filter(|a| a["assetType"] == "prop").count(),
+            1
+        );
+
+        // 8. Export project archive and verify screenplayProject is included
+        let archive = crud::export_project_archive(&conn, Some(&sql_pid), Some(&task_id))
+            .expect("export archive");
+        assert_eq!(archive["screenplayProject"]["projectId"], pid);
+
+        // 9. Import project archive and verify BOTH SQLite and screenplay_store persist (BUG #4)
+        let archive_str = serde_json::to_string(&archive).expect("serialize archive");
+        let imported = crud::import_project_archive(&conn, &archive_str).expect("import archive");
+        let new_pid = imported["projectId"].as_str().expect("new projectId").to_string();
+        let new_tid = imported["taskId"].as_str().expect("new taskId").to_string();
+        assert_ne!(new_pid, sql_pid);
+        assert_ne!(new_tid, task_id);
+
+        let imported_task = crud::load_script_task(&conn, &new_tid).expect("imported task");
+        let imported_body = imported_task["outputs"][0]["scriptBody"]
+            .as_str()
+            .expect("imported scriptBody");
+        assert!(imported_body.contains("【场景一：地铁末班车厢】"));
+        assert!(imported_body.contains("【场景二：站台失物招领处】"));
+        assert!(!imported_task["sections"].as_array().expect("sections").is_empty());
+        assert_eq!(imported_task["assets"].as_array().expect("assets").len(), 5);
+
+        let imported_sp = get_project(&new_pid).expect("imported screenplayProject persisted");
+        assert_eq!(imported_sp.linked_script_task_id.as_deref(), Some(new_tid.as_str()));
+        let imported_sp_script =
+            extract_best_script_from_record(&imported_sp).expect("screenplay text present");
+        assert!(imported_sp_script.contains("【场景一：地铁末班车厢】"));
+        assert!(imported_sp_script.contains("【场景二：站台失物招领处】"));
+        assert!(imported_sp.steps.contains_key("1"));
+        assert!(imported_sp.steps.contains_key("5"));
+        assert!(imported_sp.steps.contains_key("8"));
+
+        // 10. Also verify importing archive WITHOUT screenplayProject still hydrates steps 5 & 8
+        let mut archive_no_sp = archive;
+        archive_no_sp["screenplayProject"] = serde_json::Value::Null;
+        let imported2 = crud::import_project_archive(
+            &conn,
+            &serde_json::to_string(&archive_no_sp).expect("serialize archive_no_sp"),
+        )
+        .expect("import archive without screenplayProject");
+        let new_pid2 = imported2["projectId"].as_str().expect("new_pid2").to_string();
+        let hydrated_sp = get_project(&new_pid2).expect("hydrated screenplayProject persisted");
+        assert!(hydrated_sp.steps.contains_key("5"));
+        assert!(hydrated_sp.steps.contains_key("8"));
+        assert_eq!(hydrated_sp.current_step, 8);
+    }
+
+    #[test]
+    fn split_script_scenes_handles_markdown_and_single_scene() {
+        let md = "### 场景一：雨夜咖啡馆\n林岚推门而入。\n\n### 场景二：街角电话亭\n陈叔挂断电话。";
+        let scenes = split_script_scenes("雨夜", "2分钟", md);
+        assert_eq!(scenes.len(), 2);
+        assert_eq!(scenes[0]["header"], "### 场景一：雨夜咖啡馆");
+        assert_eq!(scenes[1]["header"], "### 场景二：街角电话亭");
+
+        let single = "一段没有场景标记的完整独白。";
+        let wrapped = split_script_scenes("独白", "1分钟", single);
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0]["header"], "【完整剧本：独白】");
+        assert_eq!(wrapped[0]["body"], single);
     }
 }

@@ -136,13 +136,19 @@ function parseAssetsFromRecords(records: AssetRecord[]): AssetBibleState {
         parsed = [];
       }
     }
-    const items = normalizeAssetList(parsed);
+    const listInput =
+      parsed == null || parsed === ''
+        ? []
+        : Array.isArray(parsed)
+          ? parsed
+          : [parsed];
+    const items = normalizeAssetList(listInput);
     if (rec.assetType === 'character' || rec.assetType === 'characters') {
-      state.characters = items;
+      state.characters.push(...items);
     } else if (rec.assetType === 'scene' || rec.assetType === 'scenes') {
-      state.scenes = items;
+      state.scenes.push(...items);
     } else if (rec.assetType === 'prop' || rec.assetType === 'props') {
-      state.props = items;
+      state.props.push(...items);
     }
   }
   return state;

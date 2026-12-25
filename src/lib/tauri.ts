@@ -455,8 +455,10 @@ export function screenplayUpdateStepStructured(payload: {
   projectId: string;
   stepNumber: number;
   structured: unknown;
+  createVersion?: boolean;
+  label?: string;
 }): Promise<{ success: boolean }> {
-  return invoke('screenplay_update_step_structured', { payload });
+  return invoke<{ success: boolean }>('screenplay_update_step_structured', { payload });
 }
 
 export function screenplayRenameProject(payload: {

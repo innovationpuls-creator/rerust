@@ -3450,6 +3450,8 @@ pub fn import_project_archive(
     )
     .map_err(|e| format!("导入剧本任务失败：{}", e))?;
 
+    let mut first_script_body: Option<String> = None;
+
     if let Some(outputs) = obj.get("scriptOutputs").and_then(|v| v.as_array()) {
         for out in outputs {
             if !out.is_object() {
@@ -3466,6 +3468,12 @@ pub fn import_project_archive(
                 .or_else(|| out.get("script_body"))
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            if first_script_body.is_none() {
+                first_script_body = script_body
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+            }
             let hook_opening = out
                 .get("hookOpening")
                 .or_else(|| out.get("hook_opening"))
@@ -3718,11 +3726,158 @@ pub fn import_project_archive(
     tx.commit()
         .map_err(|e| format!("提交导入事务失败：{}", e))?;
 
+    persist_imported_screenplay_project(
+        obj.get("screenplayProject"),
+        &new_project_id,
+        &new_task_id,
+        &project_name,
+        &input_summary,
+        &duration,
+        &genre,
+        first_script_body.as_deref(),
+    );
+
     Ok(serde_json::json!({
         "projectId": new_project_id,
         "taskId": new_task_id,
         "projectName": project_name,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_imported_screenplay_project(
+    screenplay_val: Option<&serde_json::Value>,
+    new_project_id: &str,
+    new_task_id: &str,
+    project_name: &str,
+    input_summary: &str,
+    duration: &str,
+    genre: &str,
+    script_body: Option<&str>,
+) {
+    use crate::services::screenplay_store;
+
+    if !screenplay_store::is_initialized() {
+        return;
+    }
+
+    let has_existing_sp = screenplay_val.is_some_and(|v| v.is_object());
+    let mut rec = if let Some(sp) = screenplay_val.filter(|v| v.is_object()) {
+        match serde_json::from_value::<screenplay_store::ProjectRecord>(sp.clone()) {
+            Ok(mut parsed) => {
+                parsed.project_id = new_project_id.to_string();
+                parsed.linked_script_task_id = Some(new_task_id.to_string());
+                parsed.updated_at = now();
+                if parsed
+                    .init
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    parsed.init.name = Some(project_name.to_string());
+                }
+                parsed
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to deserialize archived screenplayProject for {}, synthesizing fallback record: {}",
+                    new_project_id,
+                    e
+                );
+                let mut fallback = screenplay_store::build_project_record_with_id(
+                    new_project_id,
+                    screenplay_store::ProjectInit {
+                        name: Some(project_name.to_string()),
+                        concept: (!input_summary.trim().is_empty())
+                            .then(|| input_summary.to_string()),
+                        duration: (!duration.trim().is_empty()).then(|| duration.to_string()),
+                        path: None,
+                        imported_script: None,
+                        imported_file_name: None,
+                        format: None,
+                        ultrashort_mode: None,
+                        genres: (!genre.trim().is_empty()).then(|| vec![genre.to_string()]),
+                        chinese: Some(true),
+                        master: None,
+                    },
+                );
+                if let Some(steps_obj) = sp.get("steps").and_then(|v| v.as_object()) {
+                    for (k, v) in steps_obj {
+                        if let Ok(bucket) =
+                            serde_json::from_value::<screenplay_store::StepBucket>(v.clone())
+                        {
+                            fallback.steps.insert(k.clone(), bucket);
+                        }
+                    }
+                }
+                fallback.linked_script_task_id = Some(new_task_id.to_string());
+                fallback
+            }
+        }
+    } else {
+        let mut fresh = screenplay_store::build_project_record_with_id(
+            new_project_id,
+            screenplay_store::ProjectInit {
+                name: Some(project_name.to_string()),
+                concept: (!input_summary.trim().is_empty()).then(|| input_summary.to_string()),
+                duration: (!duration.trim().is_empty()).then(|| duration.to_string()),
+                path: None,
+                imported_script: None,
+                imported_file_name: None,
+                format: None,
+                ultrashort_mode: None,
+                genres: (!genre.trim().is_empty()).then(|| vec![genre.to_string()]),
+                chinese: Some(true),
+                master: None,
+            },
+        );
+        fresh.linked_script_task_id = Some(new_task_id.to_string());
+        fresh
+    };
+
+    if let Some(body) = script_body.filter(|s| !s.trim().is_empty()) {
+        for step in [5u8, 8u8] {
+            let has_step_content = rec.steps.get(&step.to_string()).is_some_and(|bucket| {
+                bucket.versions.iter().any(|v| {
+                    v.output
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || v.structured
+                            .as_ref()
+                            .and_then(screenplay_store::extract_output_text)
+                            .is_some()
+                })
+            });
+            if !has_step_content {
+                screenplay_store::append_version_into(
+                    &mut rec,
+                    step,
+                    Some("导入定稿".into()),
+                    Some(body.to_string()),
+                    Some(serde_json::json!({ "content": body })),
+                    None,
+                );
+            }
+        }
+        if !has_existing_sp {
+            rec.current_step = 8;
+            for step in [5u8, 8u8] {
+                if !rec.done_steps.contains(&step) {
+                    rec.done_steps.push(step);
+                }
+            }
+        }
+    }
+
+    if let Err(e) = screenplay_store::save_project_record_checked(&rec) {
+        log::warn!(
+            "Failed to persist screenplay project for imported archive {}: {}",
+            new_project_id,
+            e
+        );
+    }
 }
 
 #[cfg(test)]
