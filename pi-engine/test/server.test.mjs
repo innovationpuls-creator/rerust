@@ -845,6 +845,81 @@ test("POST /api/agent/run executes 5-stage pipeline with auto-rework loop and ac
   }
 });
 
+test("POST /api/agent/run composes the brief from title, concept, duration and genres", async () => {
+  const userPrompts = [];
+  const mockServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => {
+      body += c;
+    });
+    req.on("end", () => {
+      userPrompts.push(
+        JSON.stringify(JSON.parse(body).messages.find((m) => m.role === "user").content),
+      );
+      const chunk = (choice) =>
+        `data: ${JSON.stringify({
+          id: "chatcmpl-brief",
+          object: "chat.completion.chunk",
+          created: 1700000000,
+          model: "mock-model",
+          choices: [{ index: 0, ...choice }],
+        })}\n\n`;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(chunk({ delta: { role: "assistant", content: '{"score":90}' }, finish_reason: null }));
+      res.write(chunk({ delta: {}, finish_reason: "stop" }));
+      res.end("data: [DONE]\n\n");
+    });
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+
+  try {
+    await apiFetch("/api/auth/apikey", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        provider: "custom",
+        apiKey: "",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        defaultModel: "mock-model",
+      }),
+    });
+
+    const run = async (overrides) => {
+      const res = await apiFetch("/api/agent/run", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          provider: "custom",
+          modelId: "mock-model",
+          title: "末班地铁",
+          concept: "夜班站务员捡到一块倒走的怀表",
+          duration: "5分钟",
+          genres: ["悬疑", "温情"],
+          ...overrides,
+        }),
+      });
+      assert.equal(res.status, 200);
+      await res.text();
+    };
+
+    await run({ stages: ["script", "review"] });
+    assert.equal(userPrompts.length, 2);
+    for (const prompt of userPrompts) {
+      for (const field of ["末班地铁", "夜班站务员捡到一块倒走的怀表", "5分钟", "悬疑、温情"]) {
+        assert.ok(prompt.includes(field), `expected "${field}" in ${prompt}`);
+      }
+    }
+
+    await run({ stages: ["script"], brief: "写一部公路喜剧" });
+    assert.ok(userPrompts[2].includes("写一部公路喜剧"));
+    assert.ok(!userPrompts[2].includes("末班地铁"));
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
+});
+
 test("POST /api/agent/run supports pauseForApproval + approve + abort", async () => {
   const mockServer = http.createServer((req, res) => {
     if (req.method === "POST" && req.url === "/v1/chat/completions") {

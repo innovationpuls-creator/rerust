@@ -114,7 +114,7 @@ export function formatDurationLabel(sec: number): string {
 const SCENE_HEADING_RE =
   /^(?:#{1,3}\s*)?(?:\*{1,2})?((?:第[一二三四五六七八九十百千万0-9]+[场幕](?:[\s·・|｜\-—:：].+)?|场次\s*[0-9]+(?:[\s·・|｜\-—:：].+)?|Scene\s*[0-9]+(?:[\s·・|｜\-—:：].+)?|(?:INT|EXT|INT\/EXT|I\/E)\.?\s+.+|内景\s*[·・\-\s]?.+|外景\s*[·・\-\s]?.+))(?:\*{1,2})?\s*$/i;
 
-function parseHeadingMeta(rawHeading: string, fallbackIndex: number): {
+export function parseHeadingMeta(rawHeading: string, fallbackIndex: number): {
   label: string;
   heading: string;
   intExt: string;
@@ -367,10 +367,11 @@ export function matchShotsToScene(
   if (sceneCount <= 1) return shots;
 
   const loc = coreToken(scene.location || '').toLowerCase();
+  // A hint past the last scene is stale, so that shot is matched by text instead
+  const isLinked = (shot: ShotCardData) =>
+    typeof shot.sceneIndexHint === 'number' && shot.sceneIndexHint < sceneCount;
   const explicit = shots.filter((shot) => {
-    if (typeof shot.sceneIndexHint === 'number' && shot.sceneIndexHint === scene.index) {
-      return true;
-    }
+    if (isLinked(shot)) return shot.sceneIndexHint === scene.index;
     const text = `${shot.title}\n${shot.summary}\n${shot.copyArea}`.toLowerCase();
     if (scene.label && text.includes(scene.label.toLowerCase())) return true;
     if (loc.length >= 2 && loc !== '未命名场景' && loc !== '剧本正文草稿' && text.includes(loc)) {
@@ -381,10 +382,11 @@ export function matchShotsToScene(
 
   if (explicit.length > 0) return explicit;
 
-  // Fallback proportional slice across scenes so every scene sees relevant shots
-  const perScene = Math.max(1, Math.ceil(shots.length / sceneCount));
+  // Fallback proportional slice of the unlinked shots so every scene sees relevant shots
+  const unlinked = shots.filter((shot) => !isLinked(shot));
+  const perScene = Math.max(1, Math.ceil(unlinked.length / sceneCount));
   const start = scene.index * perScene;
-  return shots.slice(start, start + perScene);
+  return unlinked.slice(start, start + perScene);
 }
 
 /** Robust parser for DB AssetRecord[] (handles both JSON arrays and single objects). */

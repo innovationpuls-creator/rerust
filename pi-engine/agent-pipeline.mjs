@@ -5,6 +5,7 @@ import { isValidThinkingLevel } from "./auth-store.mjs";
 import {
   buildAgentStageUserPrompt,
   getAgentStageSystemPrompt,
+  resolveAgentBrief,
 } from "./prompt-engine.mjs";
 import {
   createHttpError,
@@ -519,12 +520,7 @@ export class AgentPipelineManager {
         ? Math.max(0, Math.min(5, Math.floor(body.maxReworkRounds)))
         : 2;
     const pauseForApproval = Boolean(body.pauseForApproval);
-    const brief =
-      typeof body.brief === "string"
-        ? body.brief.trim()
-        : typeof body.prompt === "string"
-          ? body.prompt.trim()
-          : "";
+    const brief = resolveAgentBrief(body);
     const existingScript =
       typeof body.script === "string" ? body.script.trim() : "";
 

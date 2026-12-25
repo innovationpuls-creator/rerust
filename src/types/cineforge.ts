@@ -365,7 +365,7 @@ export type AgentStageId =
   | 'media_prompts';
 
 export interface AgentRunArtifacts {
-  script?: string | null;
+  script?: Record<string, unknown> | string | null;
   review?: MediaReviewResult | Record<string, unknown> | null;
   assets?: Record<string, unknown> | unknown[] | string | null;
   storyboard?: Record<string, unknown> | unknown[] | string | null;

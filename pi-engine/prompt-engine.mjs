@@ -225,6 +225,26 @@ export function getAgentStageSystemPrompt(stage) {
   return STAGE_SYSTEM_PROMPTS[stage] || "";
 }
 
+/** Use an explicit brief/prompt, or compose one from the structured project fields. */
+export function resolveAgentBrief(body) {
+  const clean = (value) => (typeof value === "string" ? value.trim() : "");
+  const explicit = clean(body.brief) || clean(body.prompt);
+  if (explicit) return explicit;
+
+  const genres = Array.isArray(body.genres)
+    ? body.genres.map(clean).filter(Boolean).join("、")
+    : "";
+  return [
+    ["标题", clean(body.title)],
+    ["故事概念", clean(body.concept)],
+    ["目标时长", clean(body.duration)],
+    ["类型", genres],
+  ]
+    .filter(([, value]) => value)
+    .map(([label, value]) => `${label}：${value}`)
+    .join("\n");
+}
+
 export function buildAgentStageUserPrompt(stage, context = {}) {
   const {
     brief = "",

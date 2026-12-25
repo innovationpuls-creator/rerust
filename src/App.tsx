@@ -14,6 +14,7 @@ import { ScriptArchiveDrawer } from './components/ScriptArchiveDrawer';
 import { SlateOpeningView } from './components/SlateOpeningView';
 import { StudioTopBar } from './components/StudioTopBar';
 import { VisualBibleDrawer } from './components/VisualBibleDrawer';
+import { buildArchiveFromAgentArtifacts } from './lib/agent-artifacts';
 import {
   buildFountainScript,
   buildPrintableScreenplayHtml,
@@ -77,7 +78,6 @@ import {
 } from './lib/tauri';
 import type {
   AgentEvent,
-  AgentRunArtifacts,
   AgentStageId,
   AssetBibleState,
   AssetCategory,
@@ -385,147 +385,6 @@ function normalizeAssetArray(raw: unknown): AssetItem[] {
   return out;
 }
 
-function formatStageOutput(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
-function buildArchiveFromAgentArtifacts(params: {
-  title: string;
-  concept: string;
-  duration: string;
-  artifacts: AgentRunArtifacts;
-}): Record<string, unknown> {
-  const now = new Date().toISOString();
-  const title = params.title.trim() || '制片 Agent 项目';
-  const scriptBody =
-    typeof params.artifacts.script === 'string'
-      ? params.artifacts.script
-      : formatStageOutput(params.artifacts.script);
-
-  const reviewObj =
-    params.artifacts.review && typeof params.artifacts.review === 'object'
-      ? (params.artifacts.review as Record<string, unknown>)
-      : null;
-
-  const assetRecords: Array<{ assetType: string; assetDataJson: string }> = [];
-  if (
-    params.artifacts.assets &&
-    typeof params.artifacts.assets === 'object' &&
-    !Array.isArray(params.artifacts.assets)
-  ) {
-    const assetsObj = params.artifacts.assets as Record<string, unknown>;
-    if (assetsObj.characters) {
-      assetRecords.push({
-        assetType: 'character',
-        assetDataJson: JSON.stringify(assetsObj.characters),
-      });
-    }
-    if (assetsObj.scenes) {
-      assetRecords.push({
-        assetType: 'scene',
-        assetDataJson: JSON.stringify(assetsObj.scenes),
-      });
-    }
-    if (assetsObj.props) {
-      assetRecords.push({
-        assetType: 'prop',
-        assetDataJson: JSON.stringify(assetsObj.props),
-      });
-    }
-  } else if (params.artifacts.assets) {
-    assetRecords.push({
-      assetType: 'character',
-      assetDataJson: JSON.stringify(params.artifacts.assets),
-    });
-  }
-
-  let rawBoard: unknown = params.artifacts.storyboard;
-  if (typeof rawBoard === 'string') {
-    try {
-      rawBoard = JSON.parse(rawBoard) as unknown;
-    } catch {
-      rawBoard = [{ title: '完整分镜稿', copyArea: rawBoard, durationSec: 10, subShotCount: 3 }];
-    }
-  }
-  const unitsList = Array.isArray(rawBoard)
-    ? rawBoard
-    : rawBoard &&
-        typeof rawBoard === 'object' &&
-        Array.isArray((rawBoard as Record<string, unknown>).units)
-      ? ((rawBoard as Record<string, unknown>).units as unknown[])
-      : [];
-
-  const seedanceUnits = unitsList.map((u, idx) => {
-    const obj = (u && typeof u === 'object' ? u : {}) as Record<string, unknown>;
-    return {
-      unitIndex: typeof obj.unitIndex === 'number' ? obj.unitIndex : idx,
-      durationSec: Number(obj.durationSec) || 10,
-      sceneType: String(obj.sceneType || obj.title || `分镜单元 ${idx + 1}`),
-      subShotCount: Number(obj.subShotCount) || 3,
-      copyArea: String(obj.copyArea || obj.prompt || formatStageOutput(u)),
-      noteAreaJson:
-        typeof obj.noteArea === 'string'
-          ? obj.noteArea
-          : JSON.stringify(obj.noteArea ?? obj.notes ?? ''),
-      status: 'completed',
-      retryCount: 0,
-    };
-  });
-
-  const totalSec = seedanceUnits.reduce((sum, u) => sum + (Number(u.durationSec) || 0), 0);
-
-  return {
-    version: '3.4.0',
-    exportedAt: now,
-    project: {
-      name: title,
-      moduleType: 'script',
-      status: 'active',
-    },
-    scriptTask: {
-      mode: 'agentic',
-      inputSummary: params.concept || title,
-      duration: params.duration || '8分钟',
-      stage: 'finalized',
-      reviewScore: typeof reviewObj?.score === 'number' ? reviewObj.score : null,
-      reviewStatus: reviewObj ? 'reviewed' : null,
-    },
-    scriptOutputs: [
-      {
-        stage: 'final',
-        scriptBody,
-        reviewJson: reviewObj ? JSON.stringify(reviewObj) : null,
-      },
-    ],
-    assets: assetRecords,
-    seedanceAnalysis:
-      seedanceUnits.length > 0
-        ? {
-            structureType: 'Agent 自动拆解',
-            totalSec,
-            totalUnits: seedanceUnits.length,
-            unitsPlanJson: JSON.stringify(seedanceUnits),
-          }
-        : null,
-    seedanceUnits,
-    promptOutput: params.artifacts.mediaPrompts
-      ? {
-          outputJson:
-            typeof params.artifacts.mediaPrompts === 'string'
-              ? params.artifacts.mediaPrompts
-              : JSON.stringify(params.artifacts.mediaPrompts),
-        }
-      : null,
-    mediaGenerations: [],
-  };
-}
-
 function computeLocalQualityReview(shots: ShotCardData[]): MediaReviewResult {
   const issues: Array<{ severity: string; message: string; suggestion?: string }> = [];
   let filled = 0;
@@ -734,10 +593,16 @@ export function App() {
   const lastSlateInputRef = useRef<SlateGenerateInput | null>(null);
   const composerHandleRef = useRef<StreamPiHandle | null>(null);
   const activeAgentRunIdRef = useRef<string | null>(null);
-  const agentMetaRef = useRef<{ title: string; concept: string; duration: string }>({
+  const agentMetaRef = useRef<{
+    title: string;
+    concept: string;
+    duration: string;
+    genres: string[];
+  }>({
     title: '',
     concept: '',
     duration: '8分钟',
+    genres: [],
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1586,6 +1451,7 @@ export function App() {
                   '制片 Agent 项目',
                 concept: agentMetaRef.current.concept,
                 duration: agentMetaRef.current.duration,
+                genres: agentMetaRef.current.genres,
                 artifacts: evt.artifacts,
               });
               const imported = await importProjectArchive(JSON.stringify(archive));
@@ -1661,6 +1527,7 @@ export function App() {
         title: input.title,
         concept: input.concept,
         duration: input.duration,
+        genres: input.genres,
       };
       setAgentRunId(clientRunId);
       setAgentVisible(true);
