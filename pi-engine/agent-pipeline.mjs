@@ -6,7 +6,9 @@ import {
   createHttpError,
   resolveApiKey,
   resolveModel,
+  resolvePreferredTransport,
   sanitizeSecret,
+  supportsTemperature,
 } from "./providers.mjs";
 
 export const PIPELINE_STAGES = [
@@ -427,7 +429,15 @@ export class AgentPipelineManager {
           apiKey: config.apiKey,
           signal: options?.signal ?? run.abortController.signal,
         };
+        const preferredTransport = resolvePreferredTransport(
+          model,
+          config.transport,
+        );
+        if (preferredTransport) {
+          merged.transport = preferredTransport;
+        }
         if (
+          supportsTemperature(model) &&
           typeof config.temperature === "number" &&
           Number.isFinite(config.temperature)
         ) {
@@ -615,6 +625,7 @@ export class AgentPipelineManager {
       thinkingLevel,
       temperature,
       maxTokens,
+      transport: body.transport,
       secretsToRedact: [...extraSecrets, apiKey].filter(Boolean),
     };
 
@@ -739,6 +750,8 @@ export class AgentPipelineManager {
       emit({
         type: "run_done",
         runId,
+        provider: model.provider,
+        model: model.id,
         artifacts: { ...run.artifacts },
         totalUsage: run.totalUsage,
       });

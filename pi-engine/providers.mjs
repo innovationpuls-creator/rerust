@@ -277,6 +277,31 @@ export function createHttpError(status, message) {
   return err;
 }
 
+export function supportsTemperature(model) {
+  if (!model || typeof model !== "object") {
+    return true;
+  }
+  if (model.api === "openai-codex-responses") {
+    return false;
+  }
+  if (model.api === "openai-responses" && model.reasoning) {
+    return false;
+  }
+  return true;
+}
+
+export function resolvePreferredTransport(model, requestedTransport) {
+  if (typeof requestedTransport === "string" && requestedTransport.trim()) {
+    return requestedTransport.trim();
+  }
+  // OpenAI Codex Responses defaults to WebSocket-first ("auto") which has no
+  // SSE fallback once the first event arrives; prefer SSE POST with retries.
+  if (model?.api === "openai-codex-responses") {
+    return "sse";
+  }
+  return undefined;
+}
+
 export function resolveModel(provider, modelId, cred, overrides = {}) {
   const overrideBaseUrl =
     typeof overrides.baseUrl === "string" && overrides.baseUrl.trim()
@@ -313,7 +338,14 @@ export function resolveModel(provider, modelId, cred, overrides = {}) {
   let model = models.find((m) => m.id === requestedId);
 
   if (!model) {
-    if (overrides.customModel || overrideBaseUrl || cred?.baseUrl) {
+    const matchesSavedDefault =
+      Boolean(cred?.defaultModel) && requestedId === cred.defaultModel;
+    if (
+      overrides.customModel ||
+      overrideBaseUrl ||
+      cred?.baseUrl ||
+      matchesSavedDefault
+    ) {
       const template = models[0];
       if (template) {
         model = {

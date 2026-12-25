@@ -98,11 +98,24 @@ export function streamPiGeneration(options: StreamPiOptions): StreamPiHandle {
           break;
         case 'done':
           sawTerminalEvent = true;
+          if (event.stopReason === 'error') {
+            terminalError =
+              (event as { error?: string; errorMessage?: string }).error ||
+              (event as { error?: string; errorMessage?: string }).errorMessage ||
+              '模型生成中断（Provider 返回错误）';
+            break;
+          }
           terminalResult = {
             requestId,
-            status: 'done',
-            text: event.text ?? accumulatedText,
-            thinking: event.thinking ?? accumulatedThinking,
+            status: event.stopReason === 'aborted' ? 'aborted' : 'done',
+            text:
+              typeof event.text === 'string' && event.text.length > 0
+                ? event.text
+                : accumulatedText,
+            thinking:
+              typeof event.thinking === 'string' && event.thinking.length > 0
+                ? event.thinking
+                : accumulatedThinking,
             stopReason: event.stopReason,
             usage: event.usage,
             context: event.context,
@@ -113,20 +126,38 @@ export function streamPiGeneration(options: StreamPiOptions): StreamPiHandle {
           terminalResult = {
             requestId,
             status: 'aborted',
-            text: event.text ?? accumulatedText,
-            thinking: event.thinking ?? accumulatedThinking,
+            text:
+              typeof event.text === 'string' && event.text.length > 0
+                ? event.text
+                : accumulatedText,
+            thinking:
+              typeof event.thinking === 'string' && event.thinking.length > 0
+                ? event.thinking
+                : accumulatedThinking,
             context: event.context,
           };
           break;
         case 'error':
           sawTerminalEvent = true;
-          terminalError = event.error || '生成失败';
+          terminalError =
+            event.error ||
+            (event as { errorMessage?: string }).errorMessage ||
+            '生成失败';
           break;
       }
     };
 
     try {
       unlisten = await listen<PiStreamEvent>('pi:stream-event', handleEvent);
+
+      if (abortedLocally) {
+        return {
+          requestId,
+          status: 'aborted',
+          text: accumulatedText,
+          thinking: accumulatedThinking,
+        };
+      }
 
       const finalEvent = await piStreamGenerate({
         requestId,

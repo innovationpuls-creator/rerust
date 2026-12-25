@@ -1122,3 +1122,300 @@ test("POST /api/media/generate-image returns clear Chinese error when unconfigur
   const body = await res.json();
   assert.ok(body.error.includes("尚未配置图像生成"));
 });
+
+test("providers helpers handle temperature support, preferred transport, and saved defaultModel", async () => {
+  const { resolveModel, resolvePreferredTransport, supportsTemperature } =
+    await import("../providers.mjs");
+
+  assert.equal(
+    supportsTemperature({ api: "openai-codex-responses", reasoning: true }),
+    false,
+  );
+  assert.equal(
+    supportsTemperature({ api: "openai-codex-responses", reasoning: false }),
+    false,
+  );
+  assert.equal(
+    supportsTemperature({ api: "openai-responses", reasoning: true }),
+    false,
+  );
+  assert.equal(
+    supportsTemperature({ api: "openai-responses", reasoning: false }),
+    true,
+  );
+  assert.equal(
+    supportsTemperature({ api: "openai-completions", reasoning: true }),
+    true,
+  );
+
+  assert.equal(
+    resolvePreferredTransport({ api: "openai-codex-responses" }),
+    "sse",
+  );
+  assert.equal(
+    resolvePreferredTransport({ api: "openai-codex-responses" }, "websocket"),
+    "websocket",
+  );
+  assert.equal(
+    resolvePreferredTransport({ api: "openai-completions" }),
+    undefined,
+  );
+
+  const resolvedLegacy = resolveModel("deepseek", "deepseek-reasoner", {
+    type: "api_key",
+    apiKey: "dummy",
+    defaultModel: "deepseek-reasoner",
+  });
+  assert.equal(resolvedLegacy.id, "deepseek-reasoner");
+  assert.equal(resolvedLegacy.provider, "deepseek");
+
+  assert.throws(
+    () =>
+      resolveModel("deepseek", "nonexistent-model-xyz", {
+        type: "api_key",
+        apiKey: "dummy",
+        defaultModel: "deepseek-reasoner",
+      }),
+    /Unknown model/,
+  );
+});
+
+test("POST /api/stream and /api/agent/run with openai-codex gpt-6-luna use SSE, omit temperature, and emit provider/model", async () => {
+  const capturedBodies = [];
+  const sseChunks = (text) =>
+    [
+      { type: "response.created", response: { id: "resp_test_1" } },
+      {
+        type: "response.output_item.added",
+        item: { type: "message", id: "msg_1", role: "assistant", content: [] },
+      },
+      {
+        type: "response.content_part.added",
+        part: { type: "output_text", text: "" },
+      },
+      { type: "response.output_text.delta", delta: text.slice(0, 6) },
+      { type: "response.output_text.delta", delta: text.slice(6) },
+      {
+        type: "response.output_item.done",
+        item: {
+          type: "message",
+          id: "msg_1",
+          role: "assistant",
+          content: [{ type: "output_text", text }],
+        },
+      },
+      {
+        type: "response.completed",
+        response: {
+          id: "resp_test_1",
+          status: "completed",
+          usage: {
+            input_tokens: 12,
+            output_tokens: 18,
+            total_tokens: 30,
+          },
+        },
+      },
+    ]
+      .map((evt) => `data: ${JSON.stringify(evt)}\n\n`)
+      .join("");
+
+  const mockServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      capturedBodies.push({ url: req.url, body: parsed });
+      if (parsed.temperature !== undefined) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "Unsupported parameter: temperature",
+              code: "unsupported_parameter",
+            },
+          }),
+        );
+        return;
+      }
+      const isAgent = String(parsed.instructions || "").includes("JSON Schema");
+      const outText = isAgent
+        ? JSON.stringify({
+            title: "末班地铁",
+            logline: "两人在失物招领处重逢",
+            synopsis: "克制温热的深夜对话",
+            scenes: [
+              {
+                sceneNumber: 1,
+                heading: "第一场 · 失物招领处 · 夜 · 内",
+                location: "失物招领处",
+                timeOfDay: "夜",
+                action: "陈叔擦拭铁皮饭盒。",
+                dialogue: "陈叔：这是你落下的？",
+              },
+            ],
+          })
+        : "第一场 · 失物招领处 · 夜 · 内\n陈叔打开铁皮饭盒。";
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+      res.end(sseChunks(outText));
+    });
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const mockPort = mockServer.address().port;
+  const mockBaseUrl = `http://127.0.0.1:${mockPort}/backend-api`;
+
+  const codexTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cineforge-codex-test-"));
+  const headerB64 = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64");
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      "https://api.openai.com/auth": { chatgpt_account_id: "acct_test_123" },
+    }),
+  ).toString("base64");
+  const fakeJwt = `${headerB64}.${payloadB64}.sig`;
+
+  fs.writeFileSync(
+    path.join(codexTmpDir, "pi-auth.json"),
+    JSON.stringify({
+      activeProvider: "openai-codex",
+      activeModel: "gpt-6-luna",
+      thinkingLevel: "medium",
+      temperature: 0.7,
+      credentials: {
+        "openai-codex": {
+          type: "oauth",
+          access: fakeJwt,
+          refresh: "refresh_test",
+          expires: Date.now() + 3_600_000,
+          accountId: "acct_test_123",
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const codexToken = "codex-test-bearer-token";
+  const codexChild = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...process.env,
+      PI_ENGINE_TOKEN: codexToken,
+      PI_ENGINE_DATA_DIR: codexTmpDir,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const parseSseResponse = async (res) => {
+    const text = await res.text();
+    const events = [];
+    for (const frame of text.split("\n\n")) {
+      const line = frame
+        .split("\n")
+        .find((l) => l.startsWith("data: "));
+      if (line) events.push(JSON.parse(line.slice("data: ".length)));
+    }
+    return events;
+  };
+
+  try {
+    const line = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("codex server timeout")), 10_000);
+      codexChild.stdout.setEncoding("utf8");
+      codexChild.stdout.on("data", (d) => {
+        buf += d;
+        const idx = buf.indexOf("\n");
+        if (idx !== -1) {
+          clearTimeout(timer);
+          resolve(buf.slice(0, idx));
+        }
+      });
+      codexChild.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`codex server exited ${code}`));
+      });
+    });
+    const { port } = JSON.parse(line);
+    const codexUrl = `http://127.0.0.1:${port}`;
+    const headers = {
+      Authorization: `Bearer ${codexToken}`,
+      "Content-Type": "application/json",
+    };
+
+    const statusRes = await fetch(`${codexUrl}/api/auth/status`, { headers });
+    assert.equal(statusRes.status, 200);
+    const status = await statusRes.json();
+    assert.equal(status.activeProvider, "openai-codex");
+    assert.equal(status.activeModel, "gpt-6-luna");
+    const codexEntry = status.providers.find((p) => p.id === "openai-codex");
+    assert.equal(codexEntry.connected, true);
+    assert.equal(codexEntry.authType, "oauth");
+
+    const streamRes = await fetch(`${codexUrl}/api/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        requestId: "codex-stream-1",
+        provider: "openai-codex",
+        modelId: "gpt-6-luna",
+        baseUrl: mockBaseUrl,
+        thinkingLevel: "medium",
+        temperature: 0.7,
+        systemPrompt: "你是资深华语电影编剧。",
+        messages: [
+          {
+            role: "user",
+            content: "写一段末班地铁失物招领处的开场。",
+            timestamp: Date.now(),
+          },
+        ],
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    const streamEvents = await parseSseResponse(streamRes);
+    const doneEvt = streamEvents.find((e) => e.type === "done");
+    assert.ok(doneEvt, `expected done event, got ${JSON.stringify(streamEvents)}`);
+    assert.equal(doneEvt.provider, "openai-codex");
+    assert.equal(doneEvt.model, "gpt-6-luna");
+    assert.equal(doneEvt.text, "第一场 · 失物招领处 · 夜 · 内\n陈叔打开铁皮饭盒。");
+
+    const agentRes = await fetch(`${codexUrl}/api/agent/run`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        runId: "codex-agent-1",
+        provider: "openai-codex",
+        modelId: "gpt-6-luna",
+        baseUrl: mockBaseUrl,
+        thinkingLevel: "medium",
+        temperature: 0.7,
+        stages: ["script"],
+        brief: "末班地铁的失物招领",
+      }),
+    });
+    assert.equal(agentRes.status, 200);
+    const agentEvents = await parseSseResponse(agentRes);
+    const runDone = agentEvents.find((e) => e.type === "run_done");
+    assert.ok(runDone, `expected run_done event, got ${JSON.stringify(agentEvents)}`);
+    assert.equal(runDone.provider, "openai-codex");
+    assert.equal(runDone.model, "gpt-6-luna");
+    assert.equal(runDone.artifacts.script.title, "末班地铁");
+
+    assert.equal(capturedBodies.length, 2);
+    for (const req of capturedBodies) {
+      assert.equal(req.url, "/backend-api/codex/responses");
+      assert.equal(req.body.model, "gpt-6-luna");
+      assert.equal(req.body.temperature, undefined);
+      assert.equal(req.body.reasoning?.effort, "medium");
+    }
+  } finally {
+    await new Promise((resolve) => {
+      codexChild.once("exit", resolve);
+      codexChild.kill("SIGTERM");
+    });
+    await new Promise((resolve) => mockServer.close(resolve));
+    fs.rmSync(codexTmpDir, { recursive: true, force: true });
+  }
+});

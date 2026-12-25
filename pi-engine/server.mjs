@@ -16,7 +16,9 @@ import {
   listProviders,
   resolveApiKey,
   resolveModel,
+  resolvePreferredTransport,
   sanitizeSecret,
+  supportsTemperature,
 } from "./providers.mjs";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
@@ -234,18 +236,24 @@ async function handleStream(req, res) {
     apiKey,
     signal: controller.signal,
   };
+  const preferredTransport = resolvePreferredTransport(model, body.transport);
+  if (preferredTransport) {
+    options.transport = preferredTransport;
+  }
   const reasoning = resolveReasoningOption(model, body.thinkingLevel);
   if (reasoning) {
     options.reasoning = reasoning;
   }
-  if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
-    options.temperature = body.temperature;
-  } else if (
-    body.temperature === undefined &&
-    typeof state.temperature === "number" &&
-    Number.isFinite(state.temperature)
-  ) {
-    options.temperature = state.temperature;
+  if (supportsTemperature(model)) {
+    if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
+      options.temperature = body.temperature;
+    } else if (
+      body.temperature === undefined &&
+      typeof state.temperature === "number" &&
+      Number.isFinite(state.temperature)
+    ) {
+      options.temperature = state.temperature;
+    }
   }
   if (
     typeof body.maxTokens === "number" &&
@@ -321,6 +329,8 @@ async function handleStream(req, res) {
         writeSse(res, {
           type: "done",
           requestId,
+          provider: model.provider,
+          model: model.id,
           text: finalText,
           thinking: finalThinking,
           stopReason: event.reason,
@@ -336,6 +346,8 @@ async function handleStream(req, res) {
           writeSse(res, {
             type: "aborted",
             requestId,
+            provider: model.provider,
+            model: model.id,
             text: textAcc,
             thinking: thinkingAcc,
             context: nextContext,
@@ -358,6 +370,8 @@ async function handleStream(req, res) {
         writeSse(res, {
           type: "aborted",
           requestId,
+          provider: model.provider,
+          model: model.id,
           text: textAcc,
           thinking: thinkingAcc,
           context,
@@ -375,6 +389,8 @@ async function handleStream(req, res) {
       writeSse(res, {
         type: "aborted",
         requestId,
+        provider: model.provider,
+        model: model.id,
         text: textAcc,
         thinking: thinkingAcc,
         context,
@@ -432,6 +448,16 @@ async function handleAuthTest(body) {
     const timeout = setTimeout(() => controller.abort(), AUTH_TEST_TIMEOUT_MS);
     timeout.unref?.();
 
+    const testOptions = {
+      apiKey,
+      maxTokens: 64,
+      signal: controller.signal,
+    };
+    const preferredTransport = resolvePreferredTransport(model);
+    if (preferredTransport) {
+      testOptions.transport = preferredTransport;
+    }
+
     let result;
     try {
       result = await completeSimple(
@@ -445,11 +471,7 @@ async function handleAuthTest(body) {
             },
           ],
         },
-        {
-          apiKey,
-          maxTokens: 16,
-          signal: controller.signal,
-        },
+        testOptions,
       );
     } finally {
       clearTimeout(timeout);

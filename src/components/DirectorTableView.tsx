@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AlertCircle,
   ArrowRight,
   Check,
   ChevronDown,
@@ -15,6 +16,7 @@ import {
   Square,
   User,
   Users,
+  X,
 } from 'lucide-react';
 import {
   DIRECTOR_EASE,
@@ -69,10 +71,14 @@ export interface DirectorTableViewProps {
   hasVideoConfig: boolean;
   onOpenEngineConfig: () => void;
   // Inline AI composer
+  isGeneratingScript?: boolean;
   composerStreaming: boolean;
   composerThinking: string;
   composerPreviewText: string;
   composerLabel: string;
+  composerError?: string | null;
+  onDismissComposerError?: () => void;
+  onRetryGenerate?: () => void;
   onRunDirectorCommand: (instruction: string, scene: ParsedScene) => void;
   onAbortComposer: () => void;
   providerConnected: boolean;
@@ -107,10 +113,14 @@ export function DirectorTableView({
   hasImageConfig,
   hasVideoConfig,
   onOpenEngineConfig,
+  isGeneratingScript = false,
   composerStreaming,
   composerThinking,
   composerPreviewText,
   composerLabel,
+  composerError = null,
+  onDismissComposerError,
+  onRetryGenerate,
   onRunDirectorCommand,
   onAbortComposer,
   providerConnected,
@@ -161,9 +171,12 @@ export function DirectorTableView({
     return map;
   }, [mediaGenerations]);
 
+  const isEditorLocked = isGeneratingScript || composerStreaming;
+  const showComposerPreviewText = Boolean(composerPreviewText) && !isGeneratingScript;
+
   const submitCommand = (preset?: string) => {
     const text = (preset ?? instruction).trim();
-    if (!text || !activeScene) return;
+    if (!text || !activeScene || isEditorLocked) return;
     if (!providerConnected) {
       onOpenPiModal();
       return;
@@ -286,7 +299,9 @@ export function DirectorTableView({
                 </span>
               ) : null}
               <span className="inline-flex items-center gap-1">
-                {saveStatus === 'saving' ? (
+                {isGeneratingScript ? (
+                  '起草中…'
+                ) : saveStatus === 'saving' ? (
                   '保存中…'
                 ) : saveStatus === 'saved' ? (
                   <>
@@ -298,9 +313,11 @@ export function DirectorTableView({
             </div>
           </div>
         ) : (
-          saveStatus !== 'idle' && (
+          (isGeneratingScript || saveStatus !== 'idle') && (
             <div className="pointer-events-none absolute right-6 top-5 z-10 inline-flex items-center gap-1 text-[11.5px] text-[var(--color-ink-muted)]">
-              {saveStatus === 'saving' ? (
+              {isGeneratingScript ? (
+                '起草中…'
+              ) : saveStatus === 'saving' ? (
                 '保存中…'
               ) : (
                 <>
@@ -336,10 +353,12 @@ export function DirectorTableView({
                 <input
                   type="text"
                   value={activeScene.heading}
-                  onChange={(e) =>
-                    onChangeSceneContent(safeIndex, e.target.value, activeScene.body)
-                  }
-                  placeholder="第一场 · 写一个场景标题"
+                  readOnly={isEditorLocked}
+                  onChange={(e) => {
+                    if (isEditorLocked) return;
+                    onChangeSceneContent(safeIndex, e.target.value, activeScene.body);
+                  }}
+                  placeholder={isGeneratingScript ? '正在起草剧本…' : '第一场 · 写一个场景标题'}
                   aria-label="场次标题"
                   className={`w-full border-0 bg-transparent pb-2 font-display font-semibold tracking-tight text-[var(--color-ink)] transition-colors placeholder:text-[var(--color-ink-muted)]/40 focus:outline-none ${
                     hasVisualWork ? 'text-[22px]' : 'text-[26px]'
@@ -349,10 +368,16 @@ export function DirectorTableView({
                 {/* Borderless Serif Manuscript Body */}
                 <textarea
                   value={activeScene.body}
-                  onChange={(e) =>
-                    onChangeSceneContent(safeIndex, activeScene.heading, e.target.value)
+                  readOnly={isEditorLocked}
+                  onChange={(e) => {
+                    if (isEditorLocked) return;
+                    onChangeSceneContent(safeIndex, activeScene.heading, e.target.value);
+                  }}
+                  placeholder={
+                    isGeneratingScript
+                      ? 'AI 正在落笔撰写画面、动作与对白……'
+                      : '在这里写下画面、动作与对白……\n\n例如：\n站台尽头的日光灯微微闪烁。陈叔戴着老花镜，指尖拂过铁皮饭盒盖上的划痕。\n\n林栖（轻声喘气）\n请问，刚才有没有人交过来一只蓝色双肩包？'
                   }
-                  placeholder="在这里写下画面、动作与对白……&#10;&#10;例如：&#10;站台尽头的日光灯微微闪烁。陈叔戴着老花镜，指尖拂过铁皮饭盒盖上的划痕。&#10;&#10;林栖（轻声喘气）&#10;请问，刚才有没有人交过来一只蓝色双肩包？"
                   rows={18}
                   aria-label="场次正文"
                   className="script-body mt-5 min-h-[440px] w-full resize-none border-0 bg-transparent text-[16px] leading-[1.95] text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)]/38 focus:outline-none"
@@ -376,8 +401,55 @@ export function DirectorTableView({
             }`}
           >
             <AnimatePresence>
-              {(composerStreaming || composerPreviewText) && (
+              {composerError && !composerStreaming && (
                 <motion.div
+                  key="composer-error-banner"
+                  role="alert"
+                  initial={{ opacity: 0, y: 10, scale: 0.985 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 8, scale: 0.985 }}
+                  transition={{ duration: 0.2, ease: DIRECTOR_EASE }}
+                  className="mb-2.5 flex items-start justify-between gap-3 rounded-[8px] border border-[var(--color-danger)]/35 bg-[var(--color-danger-soft)] px-3.5 py-2.5 text-[12.5px] text-[var(--color-danger)] shadow-sm"
+                >
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="break-words leading-relaxed">{composerError}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {onRetryGenerate && (
+                      <button
+                        type="button"
+                        onClick={onRetryGenerate}
+                        className="inline-flex h-6 items-center gap-1 rounded-[4px] border border-[var(--color-danger)]/40 bg-[var(--color-surface)] px-2 text-[11.5px] font-medium text-[var(--color-danger)] transition-colors hover:bg-[var(--color-paper)]"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        重试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onOpenPiModal}
+                      className="inline-flex h-6 items-center rounded-[4px] border border-[var(--color-danger)]/30 bg-transparent px-2 text-[11.5px] font-medium text-[var(--color-danger)] transition-colors hover:bg-black/5"
+                    >
+                      模型设置
+                    </button>
+                    {onDismissComposerError && (
+                      <button
+                        type="button"
+                        onClick={onDismissComposerError}
+                        aria-label="关闭错误提示"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-[4px] text-[var(--color-danger)]/80 hover:bg-black/5 hover:text-[var(--color-danger)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </motion.div>
+              )}
+
+              {(composerStreaming || showComposerPreviewText) && (
+                <motion.div
+                  key="composer-streaming-pill"
                   initial={{ opacity: 0, y: 10, scale: 0.985 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={{ opacity: 0, y: 8, scale: 0.985 }}
@@ -425,7 +497,7 @@ export function DirectorTableView({
                       {composerThinking}
                     </div>
                   )}
-                  {composerPreviewText && (
+                  {showComposerPreviewText && (
                     <div className="max-h-36 overflow-y-auto px-3.5 py-2.5 font-display text-[13.5px] leading-relaxed text-[var(--color-ink)] whitespace-pre-wrap">
                       {composerPreviewText}
                       {composerStreaming && <span className="streaming-cursor" />}

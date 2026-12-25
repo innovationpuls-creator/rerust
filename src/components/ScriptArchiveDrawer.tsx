@@ -651,6 +651,8 @@ export function ScriptArchiveDrawer({
         onToast('已中断当前生成', 'info');
       } else if (finalText.trim()) {
         onToast('已生成新版本并保存至档案', 'ok');
+      } else {
+        onToast('模型返回了空内容，请重试', 'warn');
       }
     } catch (err) {
       setStreamDurationSec((Date.now() - streamStartRef.current) / 1000);

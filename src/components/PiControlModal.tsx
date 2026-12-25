@@ -211,6 +211,7 @@ export function PiControlModal({
   const [providerQuery, setProviderQuery] = useState('');
   const [keyForms, setKeyForms] = useState<Record<string, KeyFormState>>({});
   const [savingProvider, setSavingProvider] = useState<string | null>(null);
+  const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [testStates, setTestStates] = useState<Record<string, TestState>>({});
   const [importingLegacy, setImportingLegacy] = useState(false);
 
@@ -367,6 +368,11 @@ export function PiControlModal({
   };
 
   const handleDisconnect = async (providerId: string) => {
+    if (confirmDisconnectId !== providerId) {
+      setConfirmDisconnectId(providerId);
+      return;
+    }
+    setConfirmDisconnectId(null);
     try {
       await piRemoveAuth(providerId);
       stopPolling(providerId);
@@ -421,11 +427,16 @@ export function PiControlModal({
 
   const handleTestKey = async (provider: PiProviderInfo) => {
     const form = keyForms[provider.id];
+    const resolvedModelId =
+      form?.defaultModel?.trim() ||
+      (provider.id === activeProvider ? activeModel : null) ||
+      provider.defaultModel ||
+      undefined;
     setTestStates((prev) => ({ ...prev, [provider.id]: { loading: true } }));
     try {
       const res = await piTestProvider({
         provider: provider.id,
-        modelId: form?.defaultModel?.trim() || provider.defaultModel || undefined,
+        modelId: resolvedModelId,
         apiKey: form?.apiKey?.trim() || undefined,
         baseUrl: form?.baseUrl?.trim() || provider.baseUrl || undefined,
       });
@@ -522,6 +533,16 @@ export function PiControlModal({
 
   const selectedModelValue =
     activeProvider && activeModel ? `${activeProvider}::${activeModel}` : '';
+
+  const hasSelectedModelInList = useMemo(
+    () =>
+      Boolean(
+        activeProvider &&
+          activeModel &&
+          models.some((m) => m.provider === activeProvider && m.id === activeModel)
+      ),
+    [activeModel, activeProvider, models]
+  );
 
   const connectedProviders = useMemo(
     () => providers.filter((p) => p.connected),
@@ -758,22 +779,29 @@ export function PiControlModal({
                                 : '尚未加载可用模型，请先在「账号与鉴权」接入'}
                             </option>
                           ) : (
-                            Object.entries(groupedModels).map(([providerId, group]) => {
-                              const pName =
-                                providers.find((p) => p.id === providerId)?.name || providerId;
-                              return (
-                                <optgroup key={providerId} label={pName}>
-                                  {group.map((m) => (
-                                    <option
-                                      key={`${m.provider}::${m.id}`}
-                                      value={`${m.provider}::${m.id}`}
-                                    >
-                                      {m.name || m.id}
-                                    </option>
-                                  ))}
-                                </optgroup>
-                              );
-                            })
+                            <>
+                              {selectedModelValue && !hasSelectedModelInList ? (
+                                <option value={selectedModelValue}>
+                                  {`${activeProvider} · ${activeModel}`}
+                                </option>
+                              ) : null}
+                              {Object.entries(groupedModels).map(([providerId, group]) => {
+                                const pName =
+                                  providers.find((p) => p.id === providerId)?.name || providerId;
+                                return (
+                                  <optgroup key={providerId} label={pName}>
+                                    {group.map((m) => (
+                                      <option
+                                        key={`${m.provider}::${m.id}`}
+                                        value={`${m.provider}::${m.id}`}
+                                      >
+                                        {m.name || m.id}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                );
+                              })}
+                            </>
                           )}
                         </select>
                         {connectedProviders.length > 0 ? (
@@ -1131,14 +1159,61 @@ export function PiControlModal({
 
                             <div className="pt-1">
                               {isConnected ? (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleDisconnect(targetId)}
-                                  className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-[var(--color-border)] bg-[var(--color-surface)] px-3 text-[12px] font-medium text-[var(--color-ink)] transition-colors hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)] cursor-pointer"
-                                >
-                                  <LogOut className="h-3.5 w-3.5" />
-                                  <span>断开连接</span>
-                                </button>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={testStates[targetId]?.loading}
+                                    onClick={() =>
+                                      void handleTestKey(
+                                        info ?? {
+                                          id: targetId,
+                                          name: card.label,
+                                          supportsOAuth: true,
+                                          connected: true,
+                                          authType: 'oauth',
+                                        }
+                                      )
+                                    }
+                                    className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-[12px] font-medium text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)] disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Activity className="h-3.5 w-3.5" />
+                                    <span>
+                                      {testStates[targetId]?.loading ? '测速…' : '测试连接'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDisconnect(targetId)}
+                                    onBlur={() =>
+                                      setConfirmDisconnectId((prev) =>
+                                        prev === targetId ? null : prev
+                                      )
+                                    }
+                                    className={`inline-flex h-8 items-center gap-1.5 rounded-[5px] border px-3 text-[12px] font-medium transition-colors cursor-pointer ${
+                                      confirmDisconnectId === targetId
+                                        ? 'border-[var(--color-danger)]/50 bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
+                                        : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-ink)] hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)]'
+                                    }`}
+                                  >
+                                    <LogOut className="h-3.5 w-3.5" />
+                                    <span>
+                                      {confirmDisconnectId === targetId ? '确认断开' : '断开连接'}
+                                    </span>
+                                  </button>
+                                  {testStates[targetId]?.ok === true ? (
+                                    <span className="inline-flex items-center gap-1 font-mono-tabular text-[11px] text-[var(--color-ok)]">
+                                      <CheckCircle2 className="h-3 w-3" />
+                                      {testStates[targetId]?.latencyMs ?? 0}ms
+                                    </span>
+                                  ) : testStates[targetId]?.ok === false ? (
+                                    <span
+                                      className="max-w-full truncate text-[11px] text-[var(--color-danger)]"
+                                      title={testStates[targetId]?.error}
+                                    >
+                                      {testStates[targetId]?.error || '连接失败'}
+                                    </span>
+                                  ) : null}
+                                </div>
                               ) : (
                                 <button
                                   type="button"
@@ -1297,11 +1372,28 @@ export function PiControlModal({
                                   {provider.connected ? (
                                     <button
                                       type="button"
-                                      title="移除凭据"
+                                      title={
+                                        confirmDisconnectId === provider.id
+                                          ? '再次点击确认移除凭据'
+                                          : '移除凭据'
+                                      }
                                       onClick={() => void handleDisconnect(provider.id)}
-                                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] border border-[var(--color-border)] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)] cursor-pointer"
+                                      onBlur={() =>
+                                        setConfirmDisconnectId((prev) =>
+                                          prev === provider.id ? null : prev
+                                        )
+                                      }
+                                      className={`inline-flex h-8 shrink-0 items-center justify-center rounded-[4px] border px-2 text-[11.5px] transition-colors cursor-pointer ${
+                                        confirmDisconnectId === provider.id
+                                          ? 'border-[var(--color-danger)]/50 bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
+                                          : 'w-8 border-[var(--color-border)] px-0 text-[var(--color-ink-muted)] hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)]'
+                                      }`}
                                     >
-                                      <Unplug className="h-3.5 w-3.5" />
+                                      {confirmDisconnectId === provider.id ? (
+                                        <span>确认</span>
+                                      ) : (
+                                        <Unplug className="h-3.5 w-3.5" />
+                                      )}
                                     </button>
                                   ) : null}
                                 </div>

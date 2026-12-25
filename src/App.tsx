@@ -99,6 +99,16 @@ interface ToastState {
   tone: 'ok' | 'warn' | 'error' | 'info';
 }
 
+interface SlateGenerateInput {
+  projectId?: string;
+  title: string;
+  duration: string;
+  genres: string[];
+  concept: string;
+}
+
+const MIN_VALID_SCRIPT_CHARS = 20;
+
 type PiModalSection = 'model' | 'auth' | 'media';
 type PreviewMode = 'start' | 'script' | 'desk' | null;
 
@@ -464,7 +474,7 @@ function buildArchiveFromAgentArtifacts(params: {
   const totalSec = seedanceUnits.reduce((sum, u) => sum + (Number(u.durationSec) || 0), 0);
 
   return {
-    version: '3.3.0',
+    version: '3.3.1',
     exportedAt: now,
     project: {
       name: title,
@@ -580,7 +590,7 @@ export function App() {
     if (previewMode === 'script' || previewMode === 'desk') return 'table';
     return 'slate';
   });
-  const [appVersion, setAppVersion] = useState<string>('3.3.0');
+  const [appVersion, setAppVersion] = useState<string>('3.3.1');
 
   // Active project & linked data
   const [recentProjects, setRecentProjects] = useState<ScreenplayProjectSummary[]>(() =>
@@ -664,6 +674,7 @@ export function App() {
   const [usageSummary, setUsageSummary] = useState<PiUsageSummary | null>(null);
   const [mediaConfig, setMediaConfig] = useState<MediaConfig | null>(null);
   const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
+  const [piStateLoaded, setPiStateLoaded] = useState(false);
 
   // Streaming state (global + inline composer)
   const [isGlobalStreaming, setIsGlobalStreaming] = useState(false);
@@ -671,6 +682,8 @@ export function App() {
   const [composerThinking, setComposerThinking] = useState('');
   const [composerPreviewText, setComposerPreviewText] = useState('');
   const [composerLabel, setComposerLabel] = useState('');
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [composerErrorCanRetrySlate, setComposerErrorCanRetrySlate] = useState(false);
 
   // Drawers, modals, lightbox & toast
   const [archiveDrawerOpen, setArchiveDrawerOpen] = useState(false);
@@ -700,6 +713,10 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const saveSavedTimerRef = useRef<number | null>(null);
+  const piRefreshSeqRef = useRef(0);
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  const activeProjectTitleRef = useRef<string | null>(activeProjectTitle);
+  const lastSlateInputRef = useRef<SlateGenerateInput | null>(null);
   const composerHandleRef = useRef<StreamPiHandle | null>(null);
   const activeAgentRunIdRef = useRef<string | null>(null);
   const agentMetaRef = useRef<{ title: string; concept: string; duration: string }>({
@@ -708,6 +725,25 @@ export function App() {
     duration: '8分钟',
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    activeProjectTitleRef.current = activeProjectTitle;
+  }, [activeProjectTitle]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
+      if (composerHandleRef.current) {
+        void composerHandleRef.current.abort();
+      }
+    };
+  }, []);
 
   // Derived parsed scenes
   const scenes = useMemo(() => parseScreenplayScenes(scriptText), [scriptText]);
@@ -736,7 +772,8 @@ export function App() {
     (message: string, tone: ToastState['tone'] = 'info') => {
       setToast({ message, tone });
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+      const durationMs = tone === 'error' ? 8000 : tone === 'warn' ? 5000 : 3200;
+      toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
     },
     []
   );
@@ -777,13 +814,27 @@ export function App() {
     }
   }, []);
 
+  const cancelPendingSave = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (saveSavedTimerRef.current) {
+      window.clearTimeout(saveSavedTimerRef.current);
+      saveSavedTimerRef.current = null;
+    }
+  }, []);
+
   const refreshPiState = useCallback(async () => {
     if (!isTauri()) return;
+    const seq = ++piRefreshSeqRef.current;
     const [statusRes, authRes, provRes] = await Promise.all([
       piStatus().catch(() => null),
       piGetAuthStatus().catch(() => null),
       piListProviders().catch(() => []),
     ]);
+
+    if (seq !== piRefreshSeqRef.current) return;
 
     setSidecarStatus(statusRes);
     const mergedProviders = provRes.length > 0 ? provRes : authRes?.providers ?? [];
@@ -791,7 +842,14 @@ export function App() {
     setAuthStatus(authRes);
 
     const connected = mergedProviders.filter((p) => p.connected);
-    const resolvedProvider = authRes?.activeProvider || connected[0]?.id || null;
+    const activeCandidate = authRes?.activeProvider || null;
+    const activeCandidateConnected = activeCandidate
+      ? connected.some((p) => p.id === activeCandidate) ||
+        Boolean(authRes?.providers?.some((p) => p.id === activeCandidate && p.connected))
+      : false;
+    const resolvedProvider = activeCandidateConnected
+      ? activeCandidate
+      : connected[0]?.id || (mergedProviders.length === 0 ? activeCandidate : null);
     setActiveProvider(resolvedProvider);
 
     const resolvedThinking = authRes?.thinkingLevel || 'medium';
@@ -811,20 +869,33 @@ export function App() {
       const lists = await Promise.all(
         providerIdsToQuery.map((pid) => piListModels(pid).catch(() => []))
       );
+      if (seq !== piRefreshSeqRef.current) return;
       const flattened = lists.flat();
       setModels(flattened);
-      const candidateModel =
-        authRes?.activeModel ||
-        flattened.find((m) => m.provider === resolvedProvider)?.id ||
-        flattened[0]?.id ||
-        null;
+      const keepAuthModel =
+        resolvedProvider &&
+        resolvedProvider === authRes?.activeProvider &&
+        Boolean(authRes?.activeModel);
+      const candidateModel = keepAuthModel
+        ? authRes?.activeModel || null
+        : flattened.find((m) => m.provider === resolvedProvider)?.id ||
+          connected.find((p) => p.id === resolvedProvider)?.defaultModel ||
+          flattened[0]?.id ||
+          null;
       setActiveModel(candidateModel);
     } else {
       setModels([]);
-      setActiveModel(authRes?.activeModel || null);
+      setActiveModel(
+        resolvedProvider && resolvedProvider === authRes?.activeProvider
+          ? authRes?.activeModel || null
+          : null
+      );
     }
 
     await Promise.all([refreshUsage(), refreshMediaConfig()]);
+    if (seq === piRefreshSeqRef.current) {
+      setPiStateLoaded(true);
+    }
   }, [refreshMediaConfig, refreshUsage]);
 
   const loadTaskRelatedData = useCallback(async (taskId: string | null) => {
@@ -882,10 +953,15 @@ export function App() {
         const linkedId = proj.linkedScriptTaskId || options?.fallbackTaskId || null;
 
         setActiveProjectId(proj.projectId);
+        activeProjectIdRef.current = proj.projectId;
         setActiveProject(proj);
         setActiveProjectTitle(resolvedTitle);
+        activeProjectTitleRef.current = resolvedTitle;
         setReviewResult(null);
+        setComposerError(null);
+        setComposerErrorCanRetrySlate(false);
         setActiveSceneIndex(0);
+        cancelPendingSave();
         setSaveStatus('idle');
         setActiveTaskId(linkedId);
 
@@ -944,10 +1020,10 @@ export function App() {
         refreshPiState(),
         screenplayListRecentProjects(20).catch(() => []),
         getRecentScriptTasks().catch(() => []),
-        getVersion().catch(() => '3.3.0'),
+        getVersion().catch(() => '3.3.1'),
       ]);
 
-      setAppVersion(ver || '3.3.0');
+      setAppVersion(ver || '3.3.1');
       setRecentProjects(spList);
 
       if (spList.length > 0) {
@@ -1045,21 +1121,23 @@ export function App() {
 
   const handleChangeSceneContent = useCallback(
     (sceneIndex: number, nextHeading: string, nextBody: string) => {
+      if (isGeneratingScript || composerStreaming) return;
       const nextText = replaceSceneContent(scenes, sceneIndex, nextHeading, nextBody);
       setScriptText(nextText);
       schedulePersistScript(nextText);
     },
-    [scenes, schedulePersistScript]
+    [composerStreaming, isGeneratingScript, scenes, schedulePersistScript]
   );
 
   const handleAddScene = useCallback(() => {
+    if (isGeneratingScript || composerStreaming) return;
     const template = createNextSceneTemplate(scenes.length);
     const nextScenes = [...scenes, template];
     const nextText = rebuildScriptFromScenes(nextScenes);
     setScriptText(nextText);
     setActiveSceneIndex(nextScenes.length - 1);
     schedulePersistScript(nextText);
-  }, [scenes, schedulePersistScript]);
+  }, [composerStreaming, isGeneratingScript, scenes, schedulePersistScript]);
 
   // Silently ensure a linked ScriptTask ID exists for downstream asset/storyboard/media commands
   const resolveTaskId = useCallback(async (): Promise<string | null> => {
@@ -1163,13 +1241,8 @@ export function App() {
 
   // One-click screenplay generation from Slate opening page
   const handleGenerateScriptFromSlate = useCallback(
-    async (input: {
-      projectId?: string;
-      title: string;
-      duration: string;
-      genres: string[];
-      concept: string;
-    }) => {
+    async (input: SlateGenerateInput) => {
+      lastSlateInputRef.current = input;
       if (!isTauri()) {
         setPrefillProject(null);
         setActiveProjectId(input.projectId || `preview-${Date.now()}`);
@@ -1177,6 +1250,7 @@ export function App() {
         setScriptText(PREVIEW_SAMPLE_SCRIPT);
         setAssetBible(EMPTY_BIBLE);
         setShots([]);
+        setComposerError(null);
         setWorkspaceMode('table');
         return;
       }
@@ -1188,9 +1262,14 @@ export function App() {
         return;
       }
 
+      cancelPendingSave();
+      setComposerError(null);
+      setComposerErrorCanRetrySlate(false);
       setIsGeneratingScript(true);
+      let targetProjectId: string | null = input.projectId || null;
+      let streamedText = '';
+
       try {
-        let targetProjectId = input.projectId || null;
         let targetTaskId: string | null = null;
 
         if (targetProjectId) {
@@ -1216,6 +1295,10 @@ export function App() {
           targetTaskId = created.linkedScriptTaskId || null;
         }
 
+        lastSlateInputRef.current = { ...input, projectId: targetProjectId };
+        activeProjectIdRef.current = targetProjectId;
+        activeProjectTitleRef.current = input.title || '未命名剧本';
+
         setPrefillProject(null);
         setActiveProjectId(targetProjectId);
         setActiveTaskId(targetTaskId);
@@ -1226,6 +1309,7 @@ export function App() {
         setShots([]);
         setMediaGenerations([]);
         setReviewResult(null);
+        setSaveStatus('idle');
         setScriptText('');
         setWorkspaceMode('table');
 
@@ -1238,7 +1322,6 @@ export function App() {
         setComposerLabel('正在起草完整中文剧本');
 
         const genreLabel = input.genres.length > 0 ? input.genres.join('、') : '剧情';
-        let streamedText = '';
         const handle = streamPiGeneration({
           sessionKey: `slate-script:${targetProjectId}`,
           provider: activeProvider,
@@ -1260,10 +1343,13 @@ export function App() {
               timestamp: Date.now(),
             },
           ],
-          onThinkingDelta: (_d, acc) => setComposerThinking(acc),
+          onThinkingDelta: (_d, acc) => {
+            if (activeProjectIdRef.current !== targetProjectId) return;
+            setComposerThinking(acc);
+          },
           onTextDelta: (_d, acc) => {
             streamedText = acc;
-            setComposerPreviewText(acc);
+            if (activeProjectIdRef.current !== targetProjectId) return;
             setScriptText(acc);
           },
         });
@@ -1271,10 +1357,40 @@ export function App() {
 
         const res = await handle.promise;
         await refreshUsage();
+        cancelPendingSave();
 
-        const finalScript = res.text.trim();
-        if (res.status === 'done' && finalScript) {
-          setScriptText(finalScript);
+        const isStillActive = activeProjectIdRef.current === targetProjectId;
+        const finalScript = (res.text || streamedText || '').trim();
+
+        if (res.status === 'done') {
+          if (!finalScript) {
+            const msg = '模型未返回任何剧本正文，请检查模型配置或点击重试。';
+            if (isStillActive) {
+              setComposerError(msg);
+              setComposerErrorCanRetrySlate(true);
+              setSaveStatus('idle');
+            }
+            showToast(msg, 'error');
+            return;
+          }
+
+          if (finalScript.length < MIN_VALID_SCRIPT_CHARS) {
+            const msg = `生成内容异常过短（仅 ${finalScript.length} 字：“${finalScript}”），可能被服务商中断或截断，未自动覆盖保存。请检查模型后重试。`;
+            if (isStillActive) {
+              setScriptText(finalScript);
+              setComposerError(msg);
+              setComposerErrorCanRetrySlate(true);
+              setSaveStatus('idle');
+            }
+            showToast(msg, 'error');
+            return;
+          }
+
+          if (isStillActive) {
+            setScriptText(finalScript);
+            setComposerError(null);
+            setComposerErrorCanRetrySlate(false);
+          }
           await screenplayUpdateStepStructured({
             projectId: targetProjectId,
             stepNumber: 5,
@@ -1283,29 +1399,52 @@ export function App() {
           if (targetTaskId) {
             await updateScriptBody(targetTaskId, finalScript).catch(() => {});
           }
-          setSaveStatus('saved');
-          if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
-          saveSavedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 1800);
+          if (isStillActive) {
+            setSaveStatus('saved');
+            if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
+            saveSavedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 1800);
+          }
           showToast(`《${input.title}》初稿已完成`, 'ok');
         } else if (res.status === 'aborted') {
-          const partial = finalScript || streamedText.trim();
-          if (partial) {
-            setScriptText(partial);
+          if (finalScript.length >= MIN_VALID_SCRIPT_CHARS) {
+            if (isStillActive) {
+              setScriptText(finalScript);
+              setComposerError('已停止生成，当前草稿已暂存，可点击重试重新生成。');
+              setComposerErrorCanRetrySlate(true);
+            }
             await screenplayUpdateStepStructured({
               projectId: targetProjectId,
               stepNumber: 5,
-              structured: { content: partial },
+              structured: { content: finalScript },
             }).catch(() => {});
+            showToast('已停止生成剧本，已保留当前草稿', 'info');
+          } else {
+            if (isStillActive) {
+              setScriptText('');
+              setComposerError('已停止生成，未保存过短的片段。可点击重试重新生成。');
+              setComposerErrorCanRetrySlate(true);
+              setSaveStatus('idle');
+            }
+            showToast('已停止生成剧本', 'info');
           }
-          showToast('已停止生成剧本', 'info');
-        } else {
-          showToast('未能生成剧本内容，请重试', 'warn');
         }
       } catch (err) {
-        showToast(
-          `生成剧本失败：${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        cancelPendingSave();
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const partial = streamedText.trim();
+        const displayMsg =
+          partial.length > 0 && partial.length < MIN_VALID_SCRIPT_CHARS
+            ? `生成剧本在收到“${partial}”后中断：${rawMsg}（未自动保存）`
+            : `生成剧本失败：${rawMsg}`;
+        if (!targetProjectId || activeProjectIdRef.current === targetProjectId) {
+          setComposerError(displayMsg);
+          setComposerErrorCanRetrySlate(true);
+          setSaveStatus('idle');
+          if (partial.length < MIN_VALID_SCRIPT_CHARS) {
+            setScriptText('');
+          }
+        }
+        showToast(displayMsg, 'error');
       } finally {
         composerHandleRef.current = null;
         setComposerStreaming(false);
@@ -1319,6 +1458,7 @@ export function App() {
       activeModel,
       activeProvider,
       anyConnected,
+      cancelPendingSave,
       refreshRecentProjects,
       refreshUsage,
       showToast,
@@ -1427,7 +1567,10 @@ export function App() {
           void (async () => {
             try {
               const archive = buildArchiveFromAgentArtifacts({
-                title: agentMetaRef.current.title || activeProjectTitle || '制片 Agent 项目',
+                title:
+                  agentMetaRef.current.title ||
+                  activeProjectTitleRef.current ||
+                  '制片 Agent 项目',
                 concept: agentMetaRef.current.concept,
                 duration: agentMetaRef.current.duration,
                 artifacts: evt.artifacts,
@@ -1484,7 +1627,7 @@ export function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [activeProjectTitle, openProject, refreshRecentProjects, refreshUsage, showToast]);
+  }, [openProject, refreshRecentProjects, refreshUsage, showToast]);
 
   const handleStartAgentRun = useCallback(
     (input: { title: string; duration: string; genres: string[]; concept: string }) => {
@@ -1582,6 +1725,10 @@ export function App() {
         setPiModalOpen(true);
         return;
       }
+      const targetProjectId = activeProjectId;
+      cancelPendingSave();
+      setComposerError(null);
+      setComposerErrorCanRetrySlate(false);
       setComposerStreaming(true);
       setIsGlobalStreaming(true);
       setComposerThinking('');
@@ -1589,7 +1736,7 @@ export function App() {
       setComposerLabel(`Pi 导演正在处理${scene.label}`);
 
       const handle = streamPiGeneration({
-        sessionKey: `director:${activeProjectId || 'draft'}:scene:${scene.index}`,
+        sessionKey: `director:${targetProjectId || 'draft'}:scene:${scene.index}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
@@ -1608,25 +1755,42 @@ export function App() {
             timestamp: Date.now(),
           },
         ],
-        onThinkingDelta: (_d, acc) => setComposerThinking(acc),
-        onTextDelta: (_d, acc) => setComposerPreviewText(acc),
+        onThinkingDelta: (_d, acc) => {
+          if (activeProjectIdRef.current !== targetProjectId) return;
+          setComposerThinking(acc);
+        },
+        onTextDelta: (_d, acc) => {
+          if (activeProjectIdRef.current !== targetProjectId) return;
+          setComposerPreviewText(acc);
+        },
       });
       composerHandleRef.current = handle;
 
       try {
         const res = await handle.promise;
-        if (res.status === 'done' && res.text.trim()) {
-          handleChangeSceneContent(scene.index, scene.heading, res.text.trim());
-          showToast(`已将 Pi 修改写入${scene.label}`, 'ok');
+        await refreshUsage();
+        if (activeProjectIdRef.current !== targetProjectId) return;
+        if (res.status === 'done') {
+          const nextBody = res.text.trim();
+          if (!nextBody) {
+            const msg = '模型未返回修改后的正文，原内容已保留，请重试。';
+            setComposerError(msg);
+            showToast(msg, 'warn');
+          } else {
+            const nextText = replaceSceneContent(scenes, scene.index, scene.heading, nextBody);
+            setScriptText(nextText);
+            schedulePersistScript(nextText);
+            showToast(`已将 Pi 修改写入${scene.label}`, 'ok');
+          }
         } else if (res.status === 'aborted') {
           showToast('已中止导演指令', 'info');
         }
-        await refreshUsage();
       } catch (err) {
-        showToast(
-          `Pi 导演执行失败：${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        if (activeProjectIdRef.current === targetProjectId) {
+          const msg = `Pi 导演执行失败：${err instanceof Error ? err.message : String(err)}`;
+          setComposerError(msg);
+          showToast(msg, 'error');
+        }
       } finally {
         composerHandleRef.current = null;
         setComposerStreaming(false);
@@ -1640,8 +1804,10 @@ export function App() {
       activeProjectId,
       activeProvider,
       anyConnected,
-      handleChangeSceneContent,
+      cancelPendingSave,
       refreshUsage,
+      scenes,
+      schedulePersistScript,
       showToast,
       temperature,
       thinkingLevel,
@@ -1687,12 +1853,15 @@ export function App() {
       setPiModalOpen(true);
       return;
     }
+    const targetProjectId = activeProjectId;
+    setComposerError(null);
+    setComposerErrorCanRetrySlate(false);
     setIsExtractingAssets(true);
     setIsGlobalStreaming(true);
 
     const tid = await resolveTaskId();
     const handle = streamPiGeneration({
-      sessionKey: `assets:${tid || activeProjectId || 'draft'}`,
+      sessionKey: `assets:${tid || targetProjectId || 'draft'}`,
       provider: activeProvider,
       modelId: activeModel,
       thinkingLevel,
@@ -1718,7 +1887,9 @@ export function App() {
       if (res.status === 'aborted') return;
       const parsed = extractJsonFromAiText(res.text);
       if (!parsed) {
-        showToast('未能解析模型返回的资产 JSON，请重试', 'error');
+        const msg = '未能解析模型返回的角色与场景 JSON，请重试。';
+        if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
+        showToast(msg, 'error');
         return;
       }
       const nextBible: AssetBibleState = {
@@ -1726,7 +1897,9 @@ export function App() {
         scenes: normalizeAssetArray(parsed.scenes),
         props: normalizeAssetArray(parsed.props),
       };
-      setAssetBible(nextBible);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setAssetBible(nextBible);
+      }
       if (tid && isTauri()) {
         await updateAssets(
           tid,
@@ -1740,10 +1913,9 @@ export function App() {
         'ok'
       );
     } catch (err) {
-      showToast(
-        `资产提取失败：${err instanceof Error ? err.message : String(err)}`,
-        'error'
-      );
+      const msg = `资产提取失败：${err instanceof Error ? err.message : String(err)}`;
+      if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
+      showToast(msg, 'error');
     } finally {
       setIsExtractingAssets(false);
       setIsGlobalStreaming(false);
@@ -1777,12 +1949,15 @@ export function App() {
         return;
       }
 
+      const targetProjectId = activeProjectId;
+      setComposerError(null);
+      setComposerErrorCanRetrySlate(false);
       setIsGeneratingShots(true);
       setIsGlobalStreaming(true);
       const tid = await resolveTaskId();
 
       const handle = streamPiGeneration({
-        sessionKey: `shots:${tid || activeProjectId || 'draft'}:${targetScene ? targetScene.index : 'all'}`,
+        sessionKey: `shots:${tid || targetProjectId || 'draft'}:${targetScene ? targetScene.index : 'all'}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
@@ -1811,16 +1986,17 @@ export function App() {
         const parsed = extractJsonFromAiText(res.text);
         const rawUnits = Array.isArray(parsed?.units) ? parsed.units : [];
         if (rawUnits.length === 0) {
-          showToast('未能解析分镜 JSON，请重试', 'error');
+          const msg = '未能解析分镜 JSON，请重试。';
+          if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
+          showToast(msg, 'error');
           return;
         }
 
-        const baseOffset = targetScene ? shots.length : 0;
         const generated: ShotCardData[] = rawUnits.map((raw, idx) => {
           const obj = (raw ?? {}) as Record<string, unknown>;
           return {
-            unitIndex: baseOffset + idx,
-            title: String(obj.title || `镜头 ${baseOffset + idx + 1}`),
+            unitIndex: idx,
+            title: String(obj.title || `镜头 ${idx + 1}`),
             durationSec: Number(obj.durationSec) || 10,
             subShotCount: Number(obj.subShotCount) || 3,
             sceneType: String(obj.sceneType || '叙事'),
@@ -1832,15 +2008,18 @@ export function App() {
           };
         });
 
-        const nextShots = targetScene
-          ? [
-              ...shots.filter((s) => s.sceneIndexHint !== targetScene.index),
-              ...generated,
-            ].map((s, idx) => ({ ...s, unitIndex: idx }))
-          : generated;
-
-        setShots(nextShots);
-        if (tid) saveShotsToLocal(tid, nextShots);
+        if (activeProjectIdRef.current === targetProjectId) {
+          setShots((prev) => {
+            const nextShots = targetScene
+              ? [
+                  ...prev.filter((s) => s.sceneIndexHint !== targetScene.index),
+                  ...generated,
+                ].map((s, idx) => ({ ...s, unitIndex: idx }))
+              : generated;
+            if (tid) saveShotsToLocal(tid, nextShots);
+            return nextShots;
+          });
+        }
         showToast(
           targetScene
             ? `已为${targetScene.label}生成 ${generated.length} 个分镜`
@@ -1848,10 +2027,9 @@ export function App() {
           'ok'
         );
       } catch (err) {
-        showToast(
-          `生成分镜失败：${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        const msg = `生成分镜失败：${err instanceof Error ? err.message : String(err)}`;
+        if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
+        showToast(msg, 'error');
       } finally {
         setIsGeneratingShots(false);
         setIsGlobalStreaming(false);
@@ -1865,7 +2043,6 @@ export function App() {
       refreshUsage,
       resolveTaskId,
       scriptText,
-      shots,
       showToast,
       temperature,
       thinkingLevel,
@@ -1885,6 +2062,9 @@ export function App() {
       return;
     }
 
+    const targetProjectId = activeProjectId;
+    setComposerError(null);
+    setComposerErrorCanRetrySlate(false);
     setIsExtractingAssets(true);
     setIsGeneratingShots(true);
     setIsGlobalStreaming(true);
@@ -1895,7 +2075,7 @@ export function App() {
 
       // Step 1: Extract characters, scenes & props
       const assetHandle = streamPiGeneration({
-        sessionKey: `assets:${tid || activeProjectId || 'draft'}`,
+        sessionKey: `assets:${tid || targetProjectId || 'draft'}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
@@ -1926,7 +2106,9 @@ export function App() {
           scenes: normalizeAssetArray(parsedAssets.scenes),
           props: normalizeAssetArray(parsedAssets.props),
         };
-        setAssetBible(extractedBible);
+        if (activeProjectIdRef.current === targetProjectId) {
+          setAssetBible(extractedBible);
+        }
         if (tid && isTauri()) {
           await updateAssets(
             tid,
@@ -1939,6 +2121,8 @@ export function App() {
           `已整理 ${extractedBible.characters.length} 角色 · ${extractedBible.scenes.length} 场景 · ${extractedBible.props.length} 道具，正在生成分镜…`,
           'info'
         );
+      } else {
+        showToast('角色与场景 JSON 未能解析，将继续尝试生成分镜', 'warn');
       }
       setIsExtractingAssets(false);
 
@@ -1958,7 +2142,7 @@ export function App() {
         .join('\n');
 
       const shotHandle = streamPiGeneration({
-        sessionKey: `shots:${tid || activeProjectId || 'draft'}:all`,
+        sessionKey: `shots:${tid || targetProjectId || 'draft'}:all`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
@@ -1988,7 +2172,9 @@ export function App() {
       const parsedShots = extractJsonFromAiText(shotRes.text);
       const rawUnits = Array.isArray(parsedShots?.units) ? parsedShots.units : [];
       if (rawUnits.length === 0) {
-        showToast('未能解析分镜 JSON，请点击重新生成重试', 'warn');
+        const msg = '未能解析分镜 JSON，请点击重新生成重试。';
+        if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
+        showToast(msg, 'warn');
         return;
       }
 
@@ -2009,14 +2195,15 @@ export function App() {
         };
       });
 
-      setShots(generated);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setShots(generated);
+      }
       if (tid) saveShotsToLocal(tid, generated);
       showToast(`已生成 ${generated.length} 个分镜`, 'ok');
     } catch (err) {
-      showToast(
-        `生成角色与分镜失败：${err instanceof Error ? err.message : String(err)}`,
-        'error'
-      );
+      const msg = `生成角色与分镜失败：${err instanceof Error ? err.message : String(err)}`;
+      if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
+      showToast(msg, 'error');
     } finally {
       setIsExtractingAssets(false);
       setIsGeneratingShots(false);
@@ -2089,11 +2276,29 @@ export function App() {
       try {
         const res = await handle.promise;
         await refreshUsage();
+        if (res.status === 'aborted') {
+          setShots((prev) =>
+            prev.map((s) =>
+              s.unitIndex === shot.unitIndex ? { ...s, status: 'done' } : s
+            )
+          );
+          showToast('已中止镜头重写', 'info');
+          return;
+        }
         const parsed = extractJsonFromAiText(res.text);
         const nextCopy =
           typeof parsed?.copyArea === 'string' && parsed.copyArea.trim()
             ? parsed.copyArea.trim()
             : res.text.trim();
+        if (!nextCopy) {
+          setShots((prev) =>
+            prev.map((s) =>
+              s.unitIndex === shot.unitIndex ? { ...s, status: 'failed' } : s
+            )
+          );
+          showToast('重写返回了空内容，已保留原提示词', 'warn');
+          return;
+        }
         const nextNote =
           typeof parsed?.noteArea === 'string' ? parsed.noteArea : shot.noteArea;
 
@@ -2440,6 +2645,7 @@ export function App() {
   const showSetupBanner =
     workspaceMode !== 'slate' &&
     isTauri() &&
+    piStateLoaded &&
     ((sidecarStatus && !sidecarStatus.running) || !anyConnected);
 
   return (
@@ -2613,10 +2819,21 @@ export function App() {
                   setPiModalSection('media');
                   setPiModalOpen(true);
                 }}
+                isGeneratingScript={isGeneratingScript}
                 composerStreaming={composerStreaming}
                 composerThinking={composerThinking}
                 composerPreviewText={composerPreviewText}
                 composerLabel={composerLabel}
+                composerError={composerError}
+                onDismissComposerError={() => {
+                  setComposerError(null);
+                  setComposerErrorCanRetrySlate(false);
+                }}
+                onRetryGenerate={
+                  composerErrorCanRetrySlate && lastSlateInputRef.current
+                    ? () => void handleGenerateScriptFromSlate(lastSlateInputRef.current!)
+                    : undefined
+                }
                 onRunDirectorCommand={(inst, scene) => void handleRunDirectorCommand(inst, scene)}
                 onAbortComposer={handleAbortComposer}
                 providerConnected={anyConnected}
@@ -2784,7 +3001,7 @@ export function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 8, scale: 0.98 }}
               transition={{ duration: 0.18, ease: DIRECTOR_EASE }}
-              className={`no-print fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-[6px] border px-3.5 py-2 text-[12px] shadow-[0_8px_24px_rgba(0,0,0,0.12)] print:hidden ${
+              className={`no-print fixed bottom-5 right-5 z-50 flex max-w-[420px] items-center gap-2 rounded-[6px] border px-3.5 py-2 text-[12px] shadow-[0_8px_24px_rgba(0,0,0,0.12)] print:hidden ${
                 toast.tone === 'ok'
                   ? 'border-[var(--color-ok)]/30 bg-[var(--color-ok-soft)] text-[var(--color-ok)]'
                   : toast.tone === 'warn'
@@ -2794,7 +3011,17 @@ export function App() {
                       : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-ink)]'
               }`}
             >
-              <span>{toast.message}</span>
+              <span className="break-words">{toast.message}</span>
+              {toast.tone === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => setToast(null)}
+                  aria-label="关闭提示"
+                  className="ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded opacity-75 hover:opacity-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
             </motion.div>
           )}
         </AnimatePresence>

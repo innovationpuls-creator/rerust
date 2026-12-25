@@ -1418,7 +1418,14 @@ mod cmd {
         pi_state: State<'_, PiState>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        pi_state.post_json("/api/auth/test", &payload).await
+        // Give Node's 20s AUTH_TEST_TIMEOUT_MS headroom so it returns structured JSON
+        pi_state
+            .post_json_with_timeout(
+                "/api/auth/test",
+                &payload,
+                std::time::Duration::from_secs(30),
+            )
+            .await
     }
 
     #[tauri::command]
@@ -1796,7 +1803,7 @@ mod cmd {
         pi_state
             .stream_sse("/api/agent/run", &payload, |event| {
                 if let Some(ev_type) = event.get("type").and_then(|v| v.as_str()) {
-                    if matches!(ev_type, "run_done" | "run_aborted" | "run_error") {
+                    if matches!(ev_type, "run_done" | "run_aborted" | "run_error" | "error") {
                         terminal_event = Some(event.clone());
                     }
                 }
@@ -1855,7 +1862,7 @@ mod cmd {
                 Ok(final_event)
             }
             "run_aborted" => Ok(final_event),
-            "run_error" => {
+            "run_error" | "error" => {
                 let msg = final_event
                     .get("error")
                     .and_then(|v| v.as_str())

@@ -132,7 +132,11 @@ export class AuthStore {
     try {
       const content = readFileSync(this.filePath, "utf8");
       return normalizeState(JSON.parse(content));
-    } catch {
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      process.stderr.write(
+        `[auth-store] Failed to load pi-auth.json (${reason}); using default state\n`,
+      );
       return defaultState();
     }
   }
