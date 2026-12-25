@@ -143,6 +143,28 @@ function getOAuthProviderMap() {
   return map;
 }
 
+function getCatalogModels(provider) {
+  const models = getModels(provider);
+  if (
+    provider === "openai-codex" &&
+    !models.some((m) => m.id === "gpt-6-luna") &&
+    models.length > 0
+  ) {
+    const template = models[0];
+    return [
+      {
+        ...template,
+        id: "gpt-6-luna",
+        name: "GPT-6 Luna",
+        reasoning: true,
+        input: ["text", "image"],
+      },
+      ...models,
+    ];
+  }
+  return models;
+}
+
 export function listProviders(authStore) {
   const oauthMap = getOAuthProviderMap();
   const ids = getSortedProviderIds();
@@ -169,7 +191,7 @@ export function listProviders(authStore) {
         authType = "api_key";
       }
     } else {
-      modelCount = getModels(id).length;
+      modelCount = getCatalogModels(id).length;
       if (cred?.type === "oauth") {
         connected = true;
         authType = "oauth";
@@ -233,7 +255,7 @@ export function listModels(provider, authStore) {
     return [];
   }
 
-  let models = getModels(provider);
+  let models = getCatalogModels(provider);
   if (cred?.type === "oauth") {
     const oauthProvider = getOAuthProvider(provider);
     if (oauthProvider?.modifyModels) {
@@ -278,7 +300,7 @@ export function resolveModel(provider, modelId, cred, overrides = {}) {
     throw createHttpError(404, `Unknown provider: ${provider}`);
   }
 
-  const models = getModels(provider);
+  const models = getCatalogModels(provider);
   const requestedId =
     (typeof modelId === "string" && modelId.trim()) ||
     cred?.defaultModel ||

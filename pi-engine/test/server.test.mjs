@@ -171,6 +171,17 @@ test("GET /api/models returns model metadata and rejects missing/unknown provide
   assert.equal(typeof first.maxTokens, "number");
   assert.equal(typeof first.cost.input, "number");
   assert.equal(typeof first.cost.output, "number");
+
+  const codexRes = await apiFetch("/api/models?provider=openai-codex", {
+    headers: authHeaders(),
+  });
+  assert.equal(codexRes.status, 200);
+  const codexData = await codexRes.json();
+  const luna = codexData.models.find((m) => m.id === "gpt-6-luna");
+  assert.ok(luna, "openai-codex catalog should include gpt-6-luna");
+  assert.equal(codexData.models[0].id, "gpt-6-luna");
+  assert.equal(luna.name, "GPT-6 Luna");
+  assert.equal(luna.reasoning, true);
 });
 
 test("POST /api/auth/apikey saves with 0o600 mode, updates status, and DELETE removes it", async () => {
