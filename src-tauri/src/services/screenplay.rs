@@ -256,7 +256,7 @@ pub fn finalize_to_script_task(
             doctor,
             linked_script_task_id: rec.linked_script_task_id.clone(),
         },
-    );
+    )?;
 
     screenplay_store::set_linked_script_task_id(project_id, &result.task_id)?;
 

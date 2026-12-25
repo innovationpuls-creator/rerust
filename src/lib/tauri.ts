@@ -385,6 +385,19 @@ export function seedanceListUnits(taskId: string): Promise<SeedanceUnit[]> {
   });
 }
 
+/**
+ * Save units in one transaction. `replace` also removes the task's other units; `migrate` writes shots
+ * from localStorage only when the database has none or holds older ones.
+ */
+export function seedanceSaveUnits(payload: {
+  taskId: string;
+  mode: 'replace' | 'upsert' | 'migrate';
+  units: SeedanceUnit[];
+  localUpdatedAt?: string | null;
+}): Promise<'saved' | 'keptExisting' | 'taskMissing'> {
+  return invoke('seedance_save_units', { payload });
+}
+
 export function runPromptQualityCheck(taskId: string): Promise<MediaReviewResult> {
   return invoke<MediaReviewResult>('run_prompt_quality_check', { taskId });
 }
@@ -480,7 +493,7 @@ export function screenplayRenameProject(payload: {
 
 export function screenplayFinalizeToScriptTask(payload: {
   projectId: string;
-}): Promise<{ taskId: string; projectId?: string; [key: string]: unknown }> {
+}): Promise<{ scriptTaskId: string; projectId?: string; [key: string]: unknown }> {
   return invoke('screenplay_finalize_to_script_task', { payload });
 }
 

@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -2365,30 +2365,32 @@ pub struct FinalizeScreenplayResult {
     pub was_create: bool,
 }
 
-pub fn finalize_screenplay(conn: &Connection, input: &FinalizeScreenplayInput) -> FinalizeScreenplayResult {
+/// Finalize into the linked script task when it still exists, so its assets and shots stay attached.
+pub fn finalize_screenplay(
+    conn: &Connection,
+    input: &FinalizeScreenplayInput,
+) -> Result<FinalizeScreenplayResult, String> {
     let t = now();
-    let task_id = uuid();
-    let was_create = input.linked_script_task_id.is_none();
 
-    let mut project_id = String::new();
-    let res = (|| -> rusqlite::Result<()> {
+    (|| -> rusqlite::Result<FinalizeScreenplayResult> {
         let tx = conn.unchecked_transaction()?;
-        project_id = match input.linked_script_task_id.as_ref().and_then(|linked| {
-            tx.query_row(
-                "SELECT project_id FROM script_tasks WHERE id = ?1",
-                params![linked],
-                |row| row.get::<_, String>(0),
+        let linked: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, project_id FROM script_tasks WHERE id = ?1",
+                params![input.linked_script_task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok()
-        }) {
-            Some(pid) => pid,
+            .optional()?;
+        let was_create = linked.is_none();
+        let (task_id, project_id) = match linked {
+            Some(ids) => ids,
             None => {
                 let pid = uuid();
                 tx.execute(
                     "INSERT INTO projects (id, name, module_type, status, created_at, updated_at) VALUES (?1, ?2, 'script', 'active', ?3, ?4)",
                     params![pid, input.project_name, t, t],
                 )?;
-                pid
+                (uuid(), pid)
             }
         };
 
@@ -2412,18 +2414,14 @@ pub fn finalize_screenplay(conn: &Connection, input: &FinalizeScreenplayInput) -
              VALUES (?1, ?2, '[]', ?3, ?4, ?5, ?6)",
             params![uuid(), task_id, script_body, script_body, raw.to_string(), t],
         )?;
-        tx.commit()
-    })();
-
-    if let Err(e) = res {
-        log::error!("finalize_screenplay failed: {}", e);
-    }
-
-    FinalizeScreenplayResult {
-        project_id,
-        task_id,
-        was_create,
-    }
+        tx.commit()?;
+        Ok(FinalizeScreenplayResult {
+            project_id,
+            task_id,
+            was_create,
+        })
+    })()
+    .map_err(|e| format!("剧本定稿失败：{}", e))
 }
 
 // ── Seedance ──
@@ -4412,9 +4410,16 @@ mod tests {
                 doctor: None,
                 linked_script_task_id: None,
             },
-        );
+        )
+        .unwrap();
         assert!(created.was_create);
         assert!(!created.project_id.is_empty());
+        update_assets(&conn, &created.task_id, r#"[{"name":"陈叔"}]"#, "[]", "[]");
+        conn.execute(
+            "INSERT INTO seedance_units (id, task_id, unit_index, created_at, updated_at) VALUES ('u1', ?1, 0, 't', 't')",
+            params![created.task_id],
+        )
+        .unwrap();
 
         let linked = finalize_screenplay(
             &conn,
@@ -4424,11 +4429,43 @@ mod tests {
                 concept: Some("概念2".into()),
                 scenes: vec![serde_json::json!({ "header": "S2", "body": "内容2" })],
                 doctor: None,
-                linked_script_task_id: Some(created.task_id),
+                linked_script_task_id: Some(created.task_id.clone()),
             },
-        );
+        )
+        .unwrap();
         assert!(!linked.was_create);
         assert_eq!(linked.project_id, created.project_id);
+        assert_eq!(linked.task_id, created.task_id);
+        let tasks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM script_tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 1);
+        let body: String = conn
+            .query_row(
+                "SELECT script_body FROM script_outputs WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![created.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(body.contains("内容2"));
+        assert_eq!(get_assets_by_task(&conn, &linked.task_id).len(), 1);
+        assert_eq!(seedance_list_units(&conn, &linked.task_id).len(), 1);
+
+        // A linked task that is gone is replaced by a new one
+        let recreated = finalize_screenplay(
+            &conn,
+            &FinalizeScreenplayInput {
+                project_name: "测试电影3".into(),
+                duration: "5分钟".into(),
+                concept: None,
+                scenes: vec![],
+                doctor: None,
+                linked_script_task_id: Some("gone".into()),
+            },
+        )
+        .unwrap();
+        assert!(recreated.was_create);
+        assert_ne!(recreated.task_id, "gone");
     }
 
     #[test]

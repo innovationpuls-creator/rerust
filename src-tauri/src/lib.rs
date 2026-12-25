@@ -10,7 +10,7 @@ use tauri::Manager;
 mod cmd {
     use crate::db::crud;
     use crate::pi_sidecar::{self, PiSidecar};
-    use crate::services::{self, screenplay, screenplay_store};
+    use crate::services::{self, screenplay, screenplay_store, seedance_store};
     use futures::StreamExt;
     use rusqlite::Connection;
     use std::sync::{Arc, Mutex};
@@ -869,7 +869,15 @@ mod cmd {
         payload: serde_json::Value,
     ) -> Result<Vec<serde_json::Value>, String> {
         let task_id = payload["taskId"].as_str().unwrap_or("");
-        with_db(&state, |c| crud::seedance_list_units(c, task_id))
+        with_db(&state, |c| seedance_store::try_list_units(c, task_id))?
+    }
+
+    #[tauri::command]
+    pub fn seedance_save_units(
+        state: State<'_, DbState>,
+        payload: seedance_store::SaveUnitsInput,
+    ) -> Result<seedance_store::SaveOutcome, String> {
+        with_db(&state, |c| seedance_store::save_units(c, &payload))?
     }
 
     #[tauri::command]
@@ -2253,6 +2261,7 @@ pub fn run() {
             cmd::seedance_run_unit,
             cmd::seedance_run_all,
             cmd::seedance_list_units,
+            cmd::seedance_save_units,
             cmd::seedance_get_unit,
             cmd::set_auth_token,
             cmd::auth_login,
