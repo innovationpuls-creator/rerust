@@ -1,7 +1,8 @@
 import { screenplayGetProject, screenplayUpdateStepStructured, updateScriptBody } from './tauri';
 import type { ScreenplayProject } from '../types/cineforge';
 
-// The project file holds the script; its linked task in SQLite keeps a copy that exports and backend jobs read.
+// The project file holds the script: an edit is saved once it is written there. The linked task in SQLite
+// keeps a copy for backend jobs, which refreshing and exporting bring up to date again when it fails.
 
 export interface ScriptEdit {
   projectId: string;
@@ -22,6 +23,17 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** The linked task of a project no longer exists, so nothing can be copied to it. */
+export class MissingTaskError extends Error {
+  constructor() {
+    super('项目关联的剧本任务已不存在');
+  }
+}
+
+async function writeTaskCopy(taskId: string, text: string): Promise<void> {
+  if (!(await updateScriptBody(taskId, text))) throw new MissingTaskError();
+}
+
 /** Keep an edit for the next flush. */
 export function stageScript(edit: ScriptEdit): void {
   pendingEdits.set(edit.projectId, edit);
@@ -37,16 +49,19 @@ export function hasUnsavedScript(projectId: string): boolean {
 }
 
 // Flushes that have not started yet, so typing during a slow or failing write queues only one more
-const queuedFlushes = new Map<string, Promise<void>>();
+const queuedFlushes = new Map<string, Promise<unknown>>();
 
-/** Write a project's unsaved edit now. Rejects, and keeps it for the next flush, when the write fails. */
-export function flushScript(projectId: string): Promise<void> {
+/**
+ * Write a project's unsaved edit now. Rejects, and keeps it for the next flush, when the write fails.
+ * Resolves to the error when the edit is saved but could not be copied to the linked task, else to null.
+ */
+export function flushScript(projectId: string): Promise<unknown> {
   const queued = queuedFlushes.get(projectId);
   if (queued) return queued;
   const flush = enqueue(async () => {
     queuedFlushes.delete(projectId);
     const edit = pendingEdits.get(projectId);
-    if (!edit) return;
+    if (!edit) return null;
     try {
       const { success } = await screenplayUpdateStepStructured({
         projectId,
@@ -54,12 +69,16 @@ export function flushScript(projectId: string): Promise<void> {
         structured: { content: edit.text },
       });
       if (!success) throw new Error('剧本文件写入失败');
-      if (edit.taskId) await updateScriptBody(edit.taskId, edit.text);
     } catch (err) {
-      if (!pendingEdits.has(projectId)) return; // The project was deleted meanwhile
+      if (!pendingEdits.has(projectId)) return null; // The project was deleted meanwhile
       throw err;
     }
     if (pendingEdits.get(projectId) === edit) pendingEdits.delete(projectId);
+    if (!edit.taskId) return null;
+    return writeTaskCopy(edit.taskId, edit.text).then(
+      () => null,
+      (err: unknown) => err
+    );
   });
   queuedFlushes.set(projectId, flush);
   return flush;
@@ -73,7 +92,7 @@ export async function readProject(
   return { project, edit: pendingEdits.get(projectId) ?? null };
 }
 
-/** Copy a project's script into its linked task. An edit made meanwhile wins. */
+/** Copy a project's script into its linked task. An edit made meanwhile wins. Rejects when it fails. */
 export function copyScriptToTask(projectId: string, taskId: string, text: string): Promise<void> {
-  return enqueue(() => updateScriptBody(taskId, pendingEdits.get(projectId)?.text ?? text));
+  return enqueue(() => writeTaskCopy(taskId, pendingEdits.get(projectId)?.text ?? text));
 }

@@ -47,6 +47,7 @@ import {
   discardScript,
   flushScript,
   hasUnsavedScript,
+  MissingTaskError,
   readProject,
   stageScript,
   type ScriptEdit,
@@ -547,6 +548,7 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
   const saveSavedTimerRef = useRef<number | null>(null);
   const scriptSaveFailedRef = useRef(false);
+  const scriptCopyFailedRef = useRef(false);
   const piRefreshSeqRef = useRef(0);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const activeProjectTitleRef = useRef<string | null>(activeProjectTitle);
@@ -652,6 +654,20 @@ export function App() {
     return () => void flushShots(activeTaskId).catch(reportShotSaveError);
   }, [activeTaskId, reportShotSaveError]);
 
+  /** Report the result of copying a saved script to its task, once per run of failures. Null means it worked. */
+  const reportScriptCopy = useCallback(
+    (err: unknown) => {
+      if (err && !scriptCopyFailedRef.current) {
+        showToast(
+          `剧本已保存，但没能同步到关联的剧本任务：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      }
+      scriptCopyFailedRef.current = Boolean(err);
+    },
+    [showToast]
+  );
+
   /** Save a script edit now. False means it is kept for the next save; the user is told once per run of failures. */
   const saveScript = useCallback(
     async (edit: ScriptEdit): Promise<boolean> => {
@@ -661,7 +677,7 @@ export function App() {
       stageScript(edit);
       showStatus('saving');
       try {
-        await flushScript(edit.projectId);
+        reportScriptCopy(await flushScript(edit.projectId));
       } catch (err) {
         showStatus('failed');
         if (!scriptSaveFailedRef.current) {
@@ -684,17 +700,7 @@ export function App() {
       );
       return true;
     },
-    [showToast]
-  );
-
-  const reportScriptCopyError = useCallback(
-    (err: unknown) => {
-      showToast(
-        `剧本已保存，但没能同步到关联的剧本任务：${err instanceof Error ? err.message : String(err)}`,
-        'error'
-      );
-    },
-    [showToast]
+    [reportScriptCopy, showToast]
   );
 
   const handleToggleTheme = useCallback(() => {
@@ -954,7 +960,10 @@ export function App() {
       return false;
     }
     if (activeTaskId && text.trim()) {
-      await copyScriptToTask(activeProjectId, activeTaskId, text).catch(reportScriptCopyError);
+      await copyScriptToTask(activeProjectId, activeTaskId, text).then(
+        () => reportScriptCopy(null),
+        reportScriptCopy
+      );
     }
     await refreshRecentProjects();
     return true;
@@ -963,7 +972,7 @@ export function App() {
     activeTaskId,
     refreshRecentProjects,
     reloadActiveProject,
-    reportScriptCopyError,
+    reportScriptCopy,
     showToast,
   ]);
 
@@ -1102,7 +1111,10 @@ export function App() {
     const id = await ensureLinkedTaskId(activeProjectId, activeTaskId);
     if (id) {
       if (scriptText.trim()) {
-        await copyScriptToTask(activeProjectId, id, scriptText).catch(reportScriptCopyError);
+        await copyScriptToTask(activeProjectId, id, scriptText).then(
+          () => reportScriptCopy(null),
+          reportScriptCopy
+        );
       }
       if (activeProjectIdRef.current === activeProjectId) {
         setActiveTaskId(id);
@@ -1112,7 +1124,7 @@ export function App() {
       if (shots.length > 0) await persistShots(id, (taskId) => saveAllShots(taskId, shots));
     }
     return id;
-  }, [activeProjectId, activeTaskId, persistShots, reportScriptCopyError, scriptText, shots]);
+  }, [activeProjectId, activeTaskId, persistShots, reportScriptCopy, scriptText, shots]);
 
   // Change Pi defaults
   const handleChangeDefaults = useCallback(
@@ -2545,6 +2557,7 @@ export function App() {
     }
     try {
       let taskId = activeTaskId;
+      let isTaskMissing = false;
       if (activeProjectId) {
         const script = await reloadActiveProject();
         // Shots can only be saved, and exported, with a task
@@ -2552,9 +2565,15 @@ export function App() {
           taskId = await resolveTaskId();
           if (!taskId) throw new Error('未能关联剧本任务，分镜还没有保存');
         }
-        if (taskId && script.trim()) await copyScriptToTask(activeProjectId, taskId, script);
+        if (taskId && script.trim()) {
+          // Without its task, a project still exports what its file holds. Any other error stops the export.
+          await copyScriptToTask(activeProjectId, taskId, script).catch((err) => {
+            if (!(err instanceof MissingTaskError)) throw err;
+            isTaskMissing = true;
+          });
+        }
       }
-      if (taskId) await flushShots(taskId);
+      if (taskId && !isTaskMissing) await flushShots(taskId);
       const archive = await exportProjectArchive(
         activeProjectId ?? undefined,
         taskId ?? undefined
@@ -2565,7 +2584,12 @@ export function App() {
         extensions: ['json'],
         content: JSON.stringify(archive, null, 2),
       });
-      if (!res.cancelled) showToast('已导出工程归档', 'ok');
+      if (res.cancelled) return;
+      if (isTaskMissing && shots.length > 0) {
+        showToast('已导出工程归档，但不含分镜：项目关联的剧本任务已不存在，分镜没有保存', 'warn');
+      } else {
+        showToast('已导出工程归档', 'ok');
+      }
     } catch (err) {
       showToast(
         `导出归档失败：${err instanceof Error ? err.message : String(err)}`,

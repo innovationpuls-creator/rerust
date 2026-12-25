@@ -535,10 +535,11 @@ pub fn save_script_generation(
     }
 }
 
-/// Save the latest script text of a task. `raw_response` keeps what the model originally returned.
-pub fn update_script_body(conn: &Connection, task_id: &str, new_body: &str) -> Result<(), String> {
+/// Save the latest script text of a task. Returns false when the task does not exist.
+/// `raw_response` keeps what the model originally returned.
+pub fn update_script_body(conn: &Connection, task_id: &str, new_body: &str) -> Result<bool, String> {
     let t = now();
-    let task_exists = (|| -> rusqlite::Result<bool> {
+    (|| -> rusqlite::Result<bool> {
         let tx = conn.unchecked_transaction()?;
         let tasks = tx.execute(
             "UPDATE script_tasks SET updated_at = ?1 WHERE id = ?2",
@@ -558,13 +559,7 @@ pub fn update_script_body(conn: &Connection, task_id: &str, new_body: &str) -> R
         tx.commit()?;
         Ok(true)
     })()
-    .map_err(|e| format!("保存剧本失败：{}", e))?;
-
-    if task_exists {
-        Ok(())
-    } else {
-        Err("项目关联的剧本任务已不存在".to_string())
-    }
+    .map_err(|e| format!("保存剧本失败：{}", e))
 }
 
 fn insert_script_body(
@@ -5482,7 +5477,7 @@ mod tests {
         };
 
         // A task without any output gets its first row
-        update_script_body(&conn, &task_id, "初稿").unwrap();
+        assert!(update_script_body(&conn, &task_id, "初稿").unwrap());
         assert_eq!(bodies(), [("初稿".to_string(), None)]);
 
         // With several rows only the newest changes, and the model's response stays
@@ -5492,7 +5487,7 @@ mod tests {
             params![task_id],
         )
         .unwrap();
-        update_script_body(&conn, &task_id, "二稿改").unwrap();
+        assert!(update_script_body(&conn, &task_id, "二稿改").unwrap());
         assert_eq!(
             bodies(),
             [
@@ -5501,8 +5496,11 @@ mod tests {
             ]
         );
 
-        assert!(update_script_body(&conn, "missing", "丢失").is_err());
+        // A missing task is an answer, a database error is not
+        assert!(!update_script_body(&conn, "missing", "丢失").unwrap());
         assert_eq!(bodies().len(), 2);
+        conn.execute_batch("DROP TABLE script_outputs").unwrap();
+        assert!(update_script_body(&conn, &task_id, "三稿").is_err());
     }
 
     #[test]
@@ -5536,6 +5534,12 @@ mod tests {
             assert_eq!(archive["scriptTask"]["id"], task_id);
             assert_eq!(archive["screenplayProject"]["projectId"], sp_id);
         }
+
+        // When the task is gone, the screenplay record is still exported
+        delete_script_task(&conn, task_id);
+        let archive = export_project_archive(&conn, Some(&sp_id), Some(task_id)).unwrap();
+        assert!(archive["scriptTask"].is_null());
+        assert_eq!(archive["screenplayProject"]["projectId"], sp_id);
 
         assert!(export_project_archive(&conn, Some("sp_missing"), None).is_err());
     }
@@ -5685,7 +5689,7 @@ mod tests {
         ));
         let task_id = draft_task(&conn).task_id;
         screenplay_store::set_linked_script_task_id(&sp_id, &task_id).unwrap();
-        update_script_body(&conn, &task_id, "第一场 · 站台\n\n定稿").unwrap();
+        assert!(update_script_body(&conn, &task_id, "第一场 · 站台\n\n定稿").unwrap());
         update_assets(&conn, &task_id, r#"[{"name":"林晚"}]"#, r#"[{"name":"站台"}]"#, r#"[{"name":"怀表"}]"#);
         let t = now();
         conn.execute(

@@ -338,7 +338,7 @@ mod cmd {
         state: State<'_, DbState>,
         task_id: String,
         new_body: String,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         with_db(&state, |c| crud::update_script_body(c, &task_id, &new_body))?
     }
 

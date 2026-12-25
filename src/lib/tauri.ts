@@ -346,8 +346,9 @@ export function saveScriptDraft(payload: {
   return invoke('save_script_draft', { payload });
 }
 
-export function updateScriptBody(taskId: string, newBody: string): Promise<void> {
-  return invoke<void>('update_script_body', { taskId, newBody });
+/** Resolves to false when the task does not exist. */
+export function updateScriptBody(taskId: string, newBody: string): Promise<boolean> {
+  return invoke<boolean>('update_script_body', { taskId, newBody });
 }
 
 export function deleteScriptTask(
