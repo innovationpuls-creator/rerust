@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/nicedoc/tauri/HEAD/tooling/cli/config.schema.json",
   "productName": "CineForge",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "identifier": "com.cineforge.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -15,9 +15,11 @@
         "title": "创剧 CineForge",
         "width": 1440,
         "height": 900,
-        "minWidth": 1200,
-        "minHeight": 760,
-        "center": true
+        "minWidth": 1160,
+        "minHeight": 740,
+        "center": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {

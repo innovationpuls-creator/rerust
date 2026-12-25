@@ -1,6 +1,6 @@
 {
   "name": "cineforge-desktop",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -16,6 +16,7 @@
     "@tauri-apps/plugin-fs": "~2.5.0",
     "@tauri-apps/plugin-shell": "~2.3.5",
     "lucide-react": "^0.511.0",
+    "motion": "^15.0.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

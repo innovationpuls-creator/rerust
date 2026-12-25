@@ -5163,6 +5163,10 @@ mod tests {
 
     #[test]
     fn project_archive_export_import_roundtrip_with_fresh_ids() {
+        let tmp_dir = std::env::temp_dir().join(format!("cineforge-archive-test-{}", uuid()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let prev_dir = crate::services::screenplay_store::set_test_dir(Some(tmp_dir.clone()));
+
         let conn = setup_memory_db();
         let gen = save_script_generation(
             &conn,
@@ -5276,5 +5280,8 @@ mod tests {
         assert!(import_project_archive(&conn, "[]").is_err());
         assert!(import_project_archive(&conn, "{}").is_err());
         assert!(export_project_archive(&conn, None, None).is_err());
+
+        crate::services::screenplay_store::set_test_dir(prev_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

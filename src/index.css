@@ -145,6 +145,81 @@ body,
   box-shadow: var(--shadow-card);
 }
 
+/* Tactile paper grain overlay — whisper-quiet archival warmth */
+.paper-grain {
+  background-image: radial-gradient(rgba(28, 25, 23, 0.045) 0.5px, transparent 0.5px);
+  background-size: 16px 16px;
+}
+
+[data-theme="dark"] .paper-grain {
+  background-image: radial-gradient(rgba(229, 231, 235, 0.032) 0.5px, transparent 0.5px);
+  background-size: 18px 18px;
+}
+
+/* Translucent frosted surface for floating modals and topbar */
+.glass-panel {
+  background-color: color-mix(in srgb, var(--color-surface) 92%, transparent);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+}
+
+.glass-bar {
+  background-color: color-mix(in srgb, var(--color-paper) 86%, transparent);
+  backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+}
+
+/* Matched asset highlight ring — warm vermilion ink circle */
+@keyframes ink-ring-ping {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 40%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-accent) 0%, transparent);
+  }
+}
+
+.asset-matched-glow {
+  animation: ink-ring-ping 0.72s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+/* Viewfinder corner brackets for empty 16:9 shot frames */
+.viewfinder-frame {
+  position: relative;
+}
+
+.viewfinder-frame::before,
+.viewfinder-frame::after {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  border-color: var(--color-border-strong);
+}
+
+.viewfinder-frame::before {
+  top: 10px;
+  left: 10px;
+  border-top: 1.5px solid;
+  border-left: 1.5px solid;
+}
+
+.viewfinder-frame::after {
+  bottom: 10px;
+  right: 10px;
+  border-bottom: 1.5px solid;
+  border-right: 1.5px solid;
+}
+
+/* Subtle Tauri overlay titlebar drag hygiene */
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] a,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] select {
+  -webkit-app-region: no-drag;
+}
+
 /* Status Pill Utilities */
 .status-ok {
   background-color: var(--color-ok-soft);

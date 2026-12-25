@@ -1,3 +1,49 @@
+export type WorkspaceMode = 'slate' | 'table' | 'contact_sheet';
+
+export type AssetCategory = 'characters' | 'scenes' | 'props';
+
+export interface AssetItem {
+  id: string;
+  name: string;
+  subtitle?: string;
+  description: string;
+  visualPrompt?: string;
+}
+
+export interface AssetBibleState {
+  characters: AssetItem[];
+  scenes: AssetItem[];
+  props: AssetItem[];
+}
+
+export interface ParsedScene {
+  id: string;
+  index: number;
+  label: string;
+  heading: string;
+  intExt: string;
+  location: string;
+  timeOfDay: string;
+  body: string;
+  rawStart: number;
+  rawEnd: number;
+  estimatedSec: number;
+}
+
+export interface ShotCardData {
+  unitIndex: number;
+  title: string;
+  durationSec: number;
+  subShotCount: number;
+  sceneType: string;
+  summary: string;
+  copyArea: string;
+  noteArea: string;
+  status: 'pending' | 'running' | 'done' | 'failed';
+  errorMessage?: string;
+  sceneIndexHint?: number | null;
+}
+
 export type WorkflowTab =
   | 'screenplay'
   | 'assets'
