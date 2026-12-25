@@ -20,7 +20,8 @@ mod cmd {
     type DbState = Arc<Mutex<Connection>>;
     type PiState = Arc<PiSidecar>;
 
-    const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
+    // Project archives carry their images inline
+    const MAX_TEXT_FILE_BYTES: u64 = 200 * 1024 * 1024;
     const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
     fn with_db<F, R>(state: &DbState, f: F) -> Result<R, String>
@@ -333,8 +334,12 @@ mod cmd {
     }
 
     #[tauri::command]
-    pub fn update_script_body(state: State<'_, DbState>, task_id: String, new_body: String) {
-        with_db(&state, |c| crud::update_script_body(c, &task_id, &new_body)).ok();
+    pub fn update_script_body(
+        state: State<'_, DbState>,
+        task_id: String,
+        new_body: String,
+    ) -> Result<(), String> {
+        with_db(&state, |c| crud::update_script_body(c, &task_id, &new_body))?
     }
 
     #[tauri::command]
@@ -2044,7 +2049,7 @@ mod cmd {
                 return serde_json::json!({
                     "cancelled": true,
                     "content": "",
-                    "error": "文件超过 10 MB 大小限制",
+                    "error": "文件超过 200 MB 大小限制",
                 });
             }
             match std::fs::read_to_string(&path) {

@@ -59,6 +59,9 @@ export function extractBestScriptText(
         return { text: active.output || '', sourceStep: stepNum, source: 'project' };
       }
       if (active?.structured) {
+        // A step that was cleared has no script
+        const { content } = active.structured as { content?: unknown };
+        if (typeof content === 'string' && !content.trim()) continue;
         const serialized =
           typeof active.structured === 'string'
             ? active.structured

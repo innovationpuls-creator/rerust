@@ -43,6 +43,15 @@ import {
   toSeedanceUnits,
 } from './lib/scenes';
 import {
+  copyScriptToTask,
+  discardScript,
+  flushScript,
+  hasUnsavedScript,
+  readProject,
+  stageScript,
+  type ScriptEdit,
+} from './lib/script-store';
+import {
   beginShotJob,
   flushShots,
   loadShots,
@@ -80,10 +89,8 @@ import {
   screenplayDeleteProject,
   screenplayGetProject,
   screenplayListRecentProjects,
-  screenplayUpdateStepStructured,
   selectTextFile,
   updateAssets,
-  updateScriptBody,
 } from './lib/tauri';
 import type {
   AgentEvent,
@@ -102,7 +109,6 @@ import type {
   PiUsageSummary,
   ScreenplayProject,
   ScreenplayProjectSummary,
-  ScriptTaskDetail,
   ShotCardData,
   ThemeMode,
   ThinkingLevel,
@@ -437,7 +443,6 @@ export function App() {
   });
   const [activeProject, setActiveProject] = useState<ScreenplayProject | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [activeTask, setActiveTask] = useState<ScriptTaskDetail | null>(null);
   const [activeProjectTitle, setActiveProjectTitle] = useState<string | null>(() => {
     if (previewMode === 'script' || previewMode === 'desk' || previewMode === 'media') {
       return '末班地铁的失物招领';
@@ -454,7 +459,7 @@ export function App() {
   });
   const [sourceStep, setSourceStep] = useState<number | null>(5);
   const [activeSceneIndex, setActiveSceneIndex] = useState<number>(0);
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
 
   // Visual assets, shots, quality review & media generations
   const [assetBible, setAssetBible] = useState<AssetBibleState>(() =>
@@ -540,8 +545,8 @@ export function App() {
 
   // Refs
   const toastTimerRef = useRef<number | null>(null);
-  const saveTimerRef = useRef<number | null>(null);
   const saveSavedTimerRef = useRef<number | null>(null);
+  const scriptSaveFailedRef = useRef(false);
   const piRefreshSeqRef = useRef(0);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const activeProjectTitleRef = useRef<string | null>(activeProjectTitle);
@@ -572,7 +577,6 @@ export function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
       if (composerHandleRef.current) {
         void composerHandleRef.current.abort();
@@ -648,6 +652,51 @@ export function App() {
     return () => void flushShots(activeTaskId).catch(reportShotSaveError);
   }, [activeTaskId, reportShotSaveError]);
 
+  /** Save a script edit now. False means it is kept for the next save; the user is told once per run of failures. */
+  const saveScript = useCallback(
+    async (edit: ScriptEdit): Promise<boolean> => {
+      const showStatus = (status: 'saving' | 'saved' | 'failed') => {
+        if (activeProjectIdRef.current === edit.projectId) setSaveStatus(status);
+      };
+      stageScript(edit);
+      showStatus('saving');
+      try {
+        await flushScript(edit.projectId);
+      } catch (err) {
+        showStatus('failed');
+        if (!scriptSaveFailedRef.current) {
+          showToast(
+            `剧本没有保存成功，改动暂时只在界面上：${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
+        scriptSaveFailedRef.current = true;
+        return false;
+      }
+      scriptSaveFailedRef.current = false;
+      // A newer edit reports for itself
+      if (hasUnsavedScript(edit.projectId)) return true;
+      showStatus('saved');
+      if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
+      saveSavedTimerRef.current = window.setTimeout(
+        () => setSaveStatus((prev) => (prev === 'saved' ? 'idle' : prev)),
+        1800
+      );
+      return true;
+    },
+    [showToast]
+  );
+
+  const reportScriptCopyError = useCallback(
+    (err: unknown) => {
+      showToast(
+        `剧本已保存，但没能同步到关联的剧本任务：${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    },
+    [showToast]
+  );
+
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
@@ -681,17 +730,6 @@ export function App() {
     } catch {
       setRecentProjects([]);
       return [];
-    }
-  }, []);
-
-  const cancelPendingSave = useCallback(() => {
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (saveSavedTimerRef.current) {
-      window.clearTimeout(saveSavedTimerRef.current);
-      saveSavedTimerRef.current = null;
     }
   }, []);
 
@@ -770,7 +808,6 @@ export function App() {
 
   const loadTaskRelatedData = useCallback(async (projectId: string, taskId: string | null) => {
     if (!taskId || !isTauri()) {
-      setActiveTask(null);
       setAssetBible(EMPTY_BIBLE);
       setShots([]);
       setMediaGenerations([]);
@@ -793,7 +830,6 @@ export function App() {
     // Another project was opened meanwhile
     if (activeProjectIdRef.current !== projectId) return null;
 
-    setActiveTask(taskRes);
     setAssetBible(parseAssetRecordsToBible(assetRes));
     setShots(shotRes);
     setMediaGenerations(mediaRes);
@@ -816,7 +852,18 @@ export function App() {
       }
 
       try {
-        const proj = await screenplayGetProject(projectId);
+        const outgoingId = activeProjectIdRef.current;
+        if (outgoingId && outgoingId !== projectId) {
+          await flushScript(outgoingId).catch((err) =>
+            showToast(
+              `上一个项目的剧本还没有保存成功，重新打开它时会再试：${err instanceof Error ? err.message : String(err)}`,
+              'error'
+            )
+          );
+        }
+        // An edit that still cannot be saved is shown as unsaved below
+        await flushScript(projectId).catch(() => {});
+        const { project: proj, edit } = await readProject(projectId);
         if (!proj) {
           showToast('未找到该项目数据', 'warn');
           return;
@@ -824,7 +871,12 @@ export function App() {
         const resolvedTitle =
           proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本';
         const linkedId = proj.linkedScriptTaskId || options?.fallbackTaskId || null;
+        const stored = extractBestScriptText(proj, null);
+        let text = edit?.text ?? cleanExtractedScriptText(stored.text);
 
+        // Set the script together with the project, so typing never saves one project's text into another
+        setScriptText(text);
+        setSourceStep(edit?.stepNumber ?? stored.sourceStep ?? 5);
         setActiveProjectId(proj.projectId);
         activeProjectIdRef.current = proj.projectId;
         setActiveProject(proj);
@@ -834,19 +886,18 @@ export function App() {
         setComposerError(null);
         setComposerErrorCanRetrySlate(false);
         setActiveSceneIndex(0);
-        cancelPendingSave();
-        setSaveStatus('idle');
+        setSaveStatus(edit ? 'failed' : 'idle');
         setActiveTaskId(linkedId);
         setShots([]);
 
         const taskRes = await loadTaskRelatedData(proj.projectId, linkedId);
         if (activeProjectIdRef.current !== proj.projectId) return;
-        const extracted = extractBestScriptText(proj, taskRes);
-        const cleanedText = cleanExtractedScriptText(extracted.text);
-        setScriptText(cleanedText);
-        setSourceStep(extracted.sourceStep ?? 5);
+        if (!text.trim()) {
+          text = cleanExtractedScriptText(extractBestScriptText(null, taskRes).text);
+          setScriptText(text);
+        }
 
-        const isEmpty = cleanedText.trim().length === 0;
+        const isEmpty = text.trim().length === 0;
         if (options?.redirectEmptyToSlate && isEmpty) {
           setPrefillProject({
             projectId: proj.projectId,
@@ -871,21 +922,55 @@ export function App() {
     [loadTaskRelatedData, showToast]
   );
 
-  const refreshActiveProject = useCallback(async () => {
-    if (!activeProjectId || !isTauri()) return;
-    try {
-      const proj = await screenplayGetProject(activeProjectId);
-      if (!proj) return;
+  /** Save, then show what is stored. Returns the stored script. Throws when any of it fails. */
+  const reloadActiveProject = useCallback(async (): Promise<string> => {
+    if (!activeProjectId) return '';
+    await flushScript(activeProjectId);
+    scriptSaveFailedRef.current = false;
+    const { project: proj, edit } = await readProject(activeProjectId);
+    if (!proj) throw new Error('未找到该项目数据');
+    const stored = extractBestScriptText(proj, null);
+    const text = edit?.text ?? cleanExtractedScriptText(stored.text);
+    if (activeProjectIdRef.current === activeProjectId) {
+      setSaveStatus((prev) => (prev === 'failed' ? 'idle' : prev));
       setActiveProject(proj);
       setActiveProjectTitle(proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本');
-      const extracted = extractBestScriptText(proj, activeTask);
-      setScriptText(cleanExtractedScriptText(extracted.text));
-      setSourceStep(extracted.sourceStep ?? 5);
-      await refreshRecentProjects();
-    } catch {
-      // Ignore refresh errors
+      if (text.trim()) {
+        setScriptText(text);
+        setSourceStep(edit?.stepNumber ?? stored.sourceStep ?? 5);
+      }
     }
-  }, [activeProjectId, activeTask, refreshRecentProjects]);
+    return text;
+  }, [activeProjectId]);
+
+  /** Bring the main view and the linked task up to date. False means the view may be behind; the user is told. */
+  const refreshActiveProject = useCallback(async (): Promise<boolean> => {
+    if (!activeProjectId || !isTauri()) return true;
+    let text: string;
+    try {
+      text = await reloadActiveProject();
+    } catch (err) {
+      showToast(`刷新项目失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      return false;
+    }
+    if (activeTaskId && text.trim()) {
+      await copyScriptToTask(activeProjectId, activeTaskId, text).catch(reportScriptCopyError);
+    }
+    await refreshRecentProjects();
+    return true;
+  }, [
+    activeProjectId,
+    activeTaskId,
+    refreshRecentProjects,
+    reloadActiveProject,
+    reportScriptCopyError,
+    showToast,
+  ]);
+
+  // The drawer edits its own copy of the steps, so it has to start from the latest ones
+  const openArchiveDrawer = useCallback(async () => {
+    if (await refreshActiveProject()) setArchiveDrawerOpen(true);
+  }, [refreshActiveProject]);
 
   // Initial mount bootstrap — smart startup landing
   useEffect(() => {
@@ -935,8 +1020,6 @@ export function App() {
           setPiModalOpen(false);
         } else if (visualBibleOpen) {
           setVisualBibleOpen(false);
-        } else if (archiveDrawerOpen) {
-          setArchiveDrawerOpen(false);
         }
         return;
       }
@@ -954,7 +1037,9 @@ export function App() {
         setPiModalOpen(true);
       } else if (e.key === '\\') {
         e.preventDefault();
-        setArchiveDrawerOpen((prev) => !prev);
+        // The drawer closes itself, after saving
+        if (archiveDrawerOpen) window.dispatchEvent(new CustomEvent('cineforge:escape'));
+        else void openArchiveDrawer();
       } else if (e.key === '1' && activeProjectId) {
         e.preventDefault();
         setWorkspaceMode('table');
@@ -966,37 +1051,28 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeProjectId, archiveDrawerOpen, commandPaletteOpen, lightboxMedia, piModalOpen, visualBibleOpen]);
+  }, [
+    activeProjectId,
+    archiveDrawerOpen,
+    commandPaletteOpen,
+    lightboxMedia,
+    openArchiveDrawer,
+    piModalOpen,
+    visualBibleOpen,
+  ]);
 
-  // Persist script text changes with debounce
-  const schedulePersistScript = useCallback(
+  // Saved on every change, without a delay: macOS gives the page no chance to save on Cmd+Q
+  const persistScript = useCallback(
     (nextText: string) => {
       if (!isTauri() || !activeProjectId) return;
-      setSaveStatus('saving');
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
-
-      saveTimerRef.current = window.setTimeout(() => {
-        void (async () => {
-          try {
-            const stepNum = sourceStep ?? 5;
-            await screenplayUpdateStepStructured({
-              projectId: activeProjectId,
-              stepNumber: stepNum,
-              structured: { content: nextText },
-            });
-            if (activeTaskId) {
-              await updateScriptBody(activeTaskId, nextText).catch(() => {});
-            }
-            setSaveStatus('saved');
-            saveSavedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 1800);
-          } catch {
-            setSaveStatus('idle');
-          }
-        })();
-      }, 650);
+      void saveScript({
+        projectId: activeProjectId,
+        taskId: activeTaskId,
+        stepNumber: sourceStep ?? 5,
+        text: nextText,
+      });
     },
-    [activeProjectId, activeTaskId, sourceStep]
+    [activeProjectId, activeTaskId, saveScript, sourceStep]
   );
 
   const handleChangeSceneContent = useCallback(
@@ -1004,9 +1080,9 @@ export function App() {
       if (isGeneratingScript || composerStreaming) return;
       const nextText = replaceSceneContent(scenes, sceneIndex, nextHeading, nextBody);
       setScriptText(nextText);
-      schedulePersistScript(nextText);
+      persistScript(nextText);
     },
-    [composerStreaming, isGeneratingScript, scenes, schedulePersistScript]
+    [composerStreaming, isGeneratingScript, scenes, persistScript]
   );
 
   const handleAddScene = useCallback(() => {
@@ -1016,8 +1092,8 @@ export function App() {
     const nextText = rebuildScriptFromScenes(nextScenes);
     setScriptText(nextText);
     setActiveSceneIndex(nextScenes.length - 1);
-    schedulePersistScript(nextText);
-  }, [composerStreaming, isGeneratingScript, scenes, schedulePersistScript]);
+    persistScript(nextText);
+  }, [composerStreaming, isGeneratingScript, scenes, persistScript]);
 
   // Silently ensure a linked ScriptTask ID exists for downstream asset/storyboard/media commands
   const resolveTaskId = useCallback(async (): Promise<string | null> => {
@@ -1026,7 +1102,7 @@ export function App() {
     const id = await ensureLinkedTaskId(activeProjectId, activeTaskId);
     if (id) {
       if (scriptText.trim()) {
-        await updateScriptBody(id, scriptText).catch(() => {});
+        await copyScriptToTask(activeProjectId, id, scriptText).catch(reportScriptCopyError);
       }
       if (activeProjectIdRef.current === activeProjectId) {
         setActiveTaskId(id);
@@ -1036,7 +1112,7 @@ export function App() {
       if (shots.length > 0) await persistShots(id, (taskId) => saveAllShots(taskId, shots));
     }
     return id;
-  }, [activeProjectId, activeTaskId, persistShots, scriptText, shots]);
+  }, [activeProjectId, activeTaskId, persistShots, reportScriptCopyError, scriptText, shots]);
 
   // Change Pi defaults
   const handleChangeDefaults = useCallback(
@@ -1104,15 +1180,16 @@ export function App() {
           projectId = created.projectId;
         }
         const initialDraft = `第一场 · 开场 · 夜 · 内\n\n${input.concept}`;
-        await screenplayUpdateStepStructured({
+        const saved = await saveScript({
           projectId,
+          taskId: null,
           stepNumber: 5,
-          structured: { content: initialDraft },
-        }).catch(() => {});
+          text: initialDraft,
+        });
         setPrefillProject(null);
         await refreshRecentProjects();
         await openProject(projectId, { switchToTable: true });
-        showToast(`已打开《${input.title}》`, 'ok');
+        if (saved) showToast(`已打开《${input.title}》`, 'ok');
       } catch (err) {
         showToast(
           `创建故事失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1120,7 +1197,7 @@ export function App() {
         );
       }
     },
-    [openProject, refreshRecentProjects, showToast]
+    [openProject, refreshRecentProjects, saveScript, showToast]
   );
 
   // One-click screenplay generation from Slate opening page
@@ -1146,7 +1223,6 @@ export function App() {
         return;
       }
 
-      cancelPendingSave();
       setComposerError(null);
       setComposerErrorCanRetrySlate(false);
       setIsGeneratingScript(true);
@@ -1245,7 +1321,6 @@ export function App() {
 
         const res = await handle.promise;
         await refreshUsage();
-        cancelPendingSave();
 
         const isStillActive = activeProjectIdRef.current === targetProjectId;
         const finalScript = (res.text || streamedText || '').trim();
@@ -1279,33 +1354,32 @@ export function App() {
             setComposerError(null);
             setComposerErrorCanRetrySlate(false);
           }
-          await screenplayUpdateStepStructured({
+          const saved = await saveScript({
             projectId: targetProjectId,
+            taskId: targetTaskId,
             stepNumber: 5,
-            structured: { content: finalScript },
-          }).catch(() => {});
-          if (targetTaskId) {
-            await updateScriptBody(targetTaskId, finalScript).catch(() => {});
-          }
-          if (isStillActive) {
-            setSaveStatus('saved');
-            if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
-            saveSavedTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 1800);
-          }
-          showToast(`《${input.title}》初稿已完成`, 'ok');
+            text: finalScript,
+          });
+          if (saved) showToast(`《${input.title}》初稿已完成`, 'ok');
+          else showToast(`《${input.title}》初稿已写好，但没有保存成功，请先不要关闭应用`, 'error');
         } else if (res.status === 'aborted') {
           if (finalScript.length >= MIN_VALID_SCRIPT_CHARS) {
-            if (isStillActive) {
-              setScriptText(finalScript);
-              setComposerError('已停止生成，当前草稿已暂存，可点击重试重新生成。');
+            if (isStillActive) setScriptText(finalScript);
+            const saved = await saveScript({
+              projectId: targetProjectId,
+              taskId: targetTaskId,
+              stepNumber: 5,
+              text: finalScript,
+            });
+            if (activeProjectIdRef.current === targetProjectId) {
+              setComposerError(
+                saved
+                  ? '已停止生成，当前草稿已暂存，可点击重试重新生成。'
+                  : '已停止生成，但当前草稿没有保存成功，请先不要关闭应用。'
+              );
               setComposerErrorCanRetrySlate(true);
             }
-            await screenplayUpdateStepStructured({
-              projectId: targetProjectId,
-              stepNumber: 5,
-              structured: { content: finalScript },
-            }).catch(() => {});
-            showToast('已停止生成剧本，已保留当前草稿', 'info');
+            if (saved) showToast('已停止生成剧本，已保留当前草稿', 'info');
           } else {
             if (isStillActive) {
               setScriptText('');
@@ -1317,7 +1391,6 @@ export function App() {
           }
         }
       } catch (err) {
-        cancelPendingSave();
         const rawMsg = err instanceof Error ? err.message : String(err);
         const partial = streamedText.trim();
         const displayMsg =
@@ -1346,10 +1419,10 @@ export function App() {
       activeModel,
       activeProvider,
       anyConnected,
-      cancelPendingSave,
       loadTaskRelatedData,
       refreshRecentProjects,
       refreshUsage,
+      saveScript,
       showToast,
       temperature,
       thinkingLevel,
@@ -1361,6 +1434,7 @@ export function App() {
       if (!isTauri()) return;
       try {
         await screenplayDeleteProject(projectId);
+        discardScript(projectId);
         const list = await refreshRecentProjects();
         if (activeProjectId === projectId) {
           if (list.length > 0) {
@@ -1617,7 +1691,6 @@ export function App() {
         return;
       }
       const targetProjectId = activeProjectId;
-      cancelPendingSave();
       setComposerError(null);
       setComposerErrorCanRetrySlate(false);
       setComposerStreaming(true);
@@ -1672,7 +1745,7 @@ export function App() {
           } else {
             const nextText = replaceSceneContent(scenes, scene.index, scene.heading, nextBody);
             setScriptText(nextText);
-            schedulePersistScript(nextText);
+            persistScript(nextText);
             showToast(`已将 Pi 修改写入${scene.label}`, 'ok');
           }
         } else if (res.status === 'aborted') {
@@ -1699,10 +1772,9 @@ export function App() {
       activeProvider,
       anyConnected,
       assetBible,
-      cancelPendingSave,
       refreshUsage,
       scenes,
-      schedulePersistScript,
+      persistScript,
       showToast,
       temperature,
       thinkingLevel,
@@ -2472,9 +2544,20 @@ export function App() {
       return;
     }
     try {
+      let taskId = activeTaskId;
+      if (activeProjectId) {
+        const script = await reloadActiveProject();
+        // Shots can only be saved, and exported, with a task
+        if (!taskId && shots.length > 0) {
+          taskId = await resolveTaskId();
+          if (!taskId) throw new Error('未能关联剧本任务，分镜还没有保存');
+        }
+        if (taskId && script.trim()) await copyScriptToTask(activeProjectId, taskId, script);
+      }
+      if (taskId) await flushShots(taskId);
       const archive = await exportProjectArchive(
         activeProjectId ?? undefined,
-        activeTaskId ?? undefined
+        taskId ?? undefined
       );
       const res = await exportTextWithDialog({
         defaultName: `${activeProjectTitle || 'project'}.cineforge.json`,
@@ -2489,7 +2572,15 @@ export function App() {
         'error'
       );
     }
-  }, [activeProjectId, activeProjectTitle, activeTaskId, showToast]);
+  }, [
+    activeProjectId,
+    activeProjectTitle,
+    activeTaskId,
+    reloadActiveProject,
+    resolveTaskId,
+    shots.length,
+    showToast,
+  ]);
 
   const performArchiveImport = useCallback(
     async (jsonText: string) => {
@@ -2521,6 +2612,7 @@ export function App() {
     if (isTauri()) {
       try {
         const picked = await selectTextFile();
+        if (picked.error) throw new Error(picked.error);
         if (picked.cancelled || !picked.content) return;
         await performArchiveImport(picked.content);
       } catch (err) {
@@ -2579,7 +2671,7 @@ export function App() {
             setPrefillProject(null);
             setWorkspaceMode('slate');
           }}
-          onOpenArchiveDrawer={() => setArchiveDrawerOpen(true)}
+          onOpenArchiveDrawer={() => void openArchiveDrawer()}
           onExportFountain={() => void handleExportFountain()}
           onExportPdf={handleExportPdf}
           onExportCsv={() => void handleExportCsv()}
@@ -2827,7 +2919,7 @@ export function App() {
             setWorkspaceMode('slate');
           }}
           onChangeMode={setWorkspaceMode}
-          onOpenArchiveDrawer={() => setArchiveDrawerOpen(true)}
+          onOpenArchiveDrawer={() => void openArchiveDrawer()}
           onOpenVisualBible={handleOpenVisualBible}
           onOpenPiModal={(section) => {
             setPiModalSection(section || 'model');

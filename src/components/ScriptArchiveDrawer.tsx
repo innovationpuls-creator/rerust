@@ -44,7 +44,8 @@ export interface ScriptArchiveDrawerProps {
   open: boolean;
   onClose: () => void;
   project: ScreenplayProject | null;
-  onRefreshProject: () => Promise<void>;
+  /** Resolves to false, after telling the user, when the main view could not be updated. */
+  onRefreshProject: () => Promise<boolean>;
   activeProvider: string | null;
   activeModel: string | null;
   thinkingLevel: ThinkingLevel;
@@ -253,11 +254,18 @@ export function ScriptArchiveDrawer({
   const autosaveTimerRef = useRef<number | null>(null);
   const prevProjectIdRef = useRef<string | null>(null);
   const dirtyStepsRef = useRef<Record<number, boolean>>({});
+  const draftsRef = useRef<Record<number, string>>({});
   const wasOpenRef = useRef(false);
+  // Autosaves do not reach the main view until the next refresh
+  const needsRefreshRef = useRef(false);
 
   useEffect(() => {
     dirtyStepsRef.current = dirtySteps;
   }, [dirtySteps]);
+
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
 
   const currentStepDef = SCREENPLAY_STEPS[activeStep - 1] ?? SCREENPLAY_STEPS[0];
   const currentContent = drafts[activeStep] ?? '';
@@ -316,14 +324,6 @@ export function ScriptArchiveDrawer({
       });
     }
   }, [project, open]);
-
-  // Global Escape handler
-  useEffect(() => {
-    if (!open) return;
-    const onEsc = () => onClose();
-    window.addEventListener('cineforge:escape', onEsc);
-    return () => window.removeEventListener('cineforge:escape', onEsc);
-  }, [open, onClose]);
 
   // Cleanup timer & stream when drawer closes or unmounts
   useEffect(() => {
@@ -396,6 +396,13 @@ export function ScriptArchiveDrawer({
     }
   }, [open, versionsOpen, project, activeStep, loadVersions]);
 
+  const refreshProject = useCallback(async (): Promise<boolean> => {
+    needsRefreshRef.current = false;
+    const refreshed = await onRefreshProject();
+    if (!refreshed) needsRefreshRef.current = true;
+    return refreshed;
+  }, [onRefreshProject]);
+
   const persistStep = useCallback(
     async (
       pid: string,
@@ -403,6 +410,15 @@ export function ScriptArchiveDrawer({
       text: string,
       opts?: { createVersion?: boolean; label?: string; refresh?: boolean }
     ): Promise<boolean> => {
+      const reportFailure = () => {
+        // Generated text is not marked as an edit until its save fails
+        if (prevProjectIdRef.current === pid) {
+          setDirtySteps((prev) => ({ ...prev, [stepNum]: true }));
+        }
+        setSaveState('dirty');
+        onToast('保存失败，请重试', 'error');
+        return false;
+      };
       setSaveState('saving');
       try {
         const res = await screenplayUpdateStepStructured({
@@ -416,29 +432,52 @@ export function ScriptArchiveDrawer({
           createVersion: opts?.createVersion,
           label: opts?.label,
         });
-        if (res && res.success === false) {
-          setSaveState('dirty');
-          onToast('保存失败，请重试', 'error');
-          return false;
+        if (res && res.success === false) return reportFailure();
+        needsRefreshRef.current = true;
+        // Text typed during the save, or another project's step, is not what was saved
+        if (prevProjectIdRef.current === pid && draftsRef.current[stepNum] === text) {
+          setDirtySteps((prev) => {
+            const next = { ...prev };
+            delete next[stepNum];
+            return next;
+          });
+          setSaveState('saved');
         }
-        setDirtySteps((prev) => {
-          const next = { ...prev };
-          delete next[stepNum];
-          return next;
-        });
-        setSaveState('saved');
-        if (opts?.refresh) {
-          await onRefreshProject();
-        }
+        if (opts?.refresh) await refreshProject();
         return true;
       } catch {
-        setSaveState('dirty');
-        onToast('保存失败，请重试', 'error');
-        return false;
+        return reportFailure();
       }
     },
-    [onRefreshProject, onToast]
+    [onToast, refreshProject]
   );
+
+  /** Save every edit and show it in the main view. False means something is still unsaved; the user is told. */
+  const flushEdits = useCallback(async (): Promise<boolean> => {
+    if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
+    if (project) {
+      for (const step of Object.keys(dirtyStepsRef.current).map(Number)) {
+        if (!(await persistStep(project.projectId, step, draftsRef.current[step] ?? ''))) return false;
+      }
+    }
+    return !needsRefreshRef.current || refreshProject();
+  }, [persistStep, project, refreshProject]);
+
+  const handleClose = useCallback(async () => {
+    if (await flushEdits()) onClose();
+  }, [flushEdits, onClose]);
+
+  const handleExportArchive = async () => {
+    if (await flushEdits()) onExportArchive();
+  };
+
+  // Global Escape handler
+  useEffect(() => {
+    if (!open) return;
+    const onEsc = () => void handleClose();
+    window.addEventListener('cineforge:escape', onEsc);
+    return () => window.removeEventListener('cineforge:escape', onEsc);
+  }, [open, handleClose]);
 
   const handleContentChange = (nextValue: string) => {
     setDrafts((prev) => ({ ...prev, [activeStep]: nextValue }));
@@ -479,7 +518,7 @@ export function ScriptArchiveDrawer({
         stepNumber: activeStep,
         nextStep,
       });
-      await onRefreshProject();
+      await refreshProject();
       if (activeStep < 8) {
         setActiveStep(nextStep);
         onToast(
@@ -510,7 +549,7 @@ export function ScriptArchiveDrawer({
         delete next[activeStep];
         return next;
       });
-      await onRefreshProject();
+      await refreshProject();
       await loadVersions(project.projectId, activeStep);
       onToast('已恢复所选历史版本', 'ok');
     } catch (err) {
@@ -590,6 +629,7 @@ export function ScriptArchiveDrawer({
       const durationSec = (Date.now() - streamStartRef.current) / 1000;
       setStreamDurationSec(durationSec);
       const finalText = result.text || '';
+      let saved = true;
 
       if (result.thinking) {
         setThinkingText(result.thinking);
@@ -601,7 +641,7 @@ export function ScriptArchiveDrawer({
             ? `${baseContent.replace(/\s+$/, '')}\n\n${finalText.replace(/^\s+/, '')}`
             : finalText;
         setDrafts((prev) => ({ ...prev, [activeStep]: merged }));
-        await persistStep(project.projectId, activeStep, merged, {
+        saved = await persistStep(project.projectId, activeStep, merged, {
           createVersion: true,
           label: `${activeModel || 'AI'} · ${new Date().toLocaleTimeString('zh-CN', {
             hour12: false,
@@ -629,7 +669,7 @@ export function ScriptArchiveDrawer({
       if (result.status === 'aborted') {
         onToast('已中断当前生成', 'info');
       } else if (finalText.trim()) {
-        onToast('已生成新版本并保存至档案', 'ok');
+        if (saved) onToast('已生成新版本并保存至档案', 'ok');
       } else {
         onToast('模型返回了空内容，请重试', 'warn');
       }
@@ -659,7 +699,7 @@ export function ScriptArchiveDrawer({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.2, ease: DIRECTOR_EASE }}
-            onClick={onClose}
+            onClick={() => void handleClose()}
             className="absolute inset-0 bg-black/30 backdrop-blur-[2px]"
           />
 
@@ -698,7 +738,7 @@ export function ScriptArchiveDrawer({
 
               <button
                 type="button"
-                onClick={onClose}
+                onClick={() => void handleClose()}
                 aria-label="关闭历史与草稿"
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] cursor-pointer"
               >
@@ -733,7 +773,7 @@ export function ScriptArchiveDrawer({
                 <button
                   type="button"
                   disabled={!project}
-                  onClick={onExportArchive}
+                  onClick={() => void handleExportArchive()}
                   className="inline-flex h-7 items-center gap-1.5 rounded-[4px] border border-[var(--color-border)] bg-[var(--color-surface)] px-2.5 text-[12px] text-[var(--color-ink)] transition-colors hover:bg-[var(--color-paper-muted)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
                 >
                   <FileArchive className="h-3.5 w-3.5 text-[var(--color-ink-muted)]" />

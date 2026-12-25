@@ -64,8 +64,15 @@ fn build_scenes_from_matches(script_text: &str, matches: &[regex_lite::Match<'_>
 }
 
 pub fn extract_best_script_from_record(rec: &screenplay_store::ProjectRecord) -> Option<String> {
-    const PRIORITY_STEPS: [u8; 8] = [8, 5, 4, 3, 2, 1, 6, 7];
-    for step in PRIORITY_STEPS {
+    extract_script_from_steps(rec, &[8, 5, 4, 3, 2, 1, 6, 7])
+}
+
+/// The active text of the first of these steps that has any.
+pub fn extract_script_from_steps(
+    rec: &screenplay_store::ProjectRecord,
+    steps: &[u8],
+) -> Option<String> {
+    for step in steps {
         let Some(bucket) = rec.steps.get(&step.to_string()) else {
             continue;
         };

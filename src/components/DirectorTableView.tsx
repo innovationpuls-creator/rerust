@@ -45,7 +45,7 @@ export interface DirectorTableViewProps {
   onSelectScene: (index: number) => void;
   onAddScene: () => void;
   onChangeSceneContent: (sceneIndex: number, nextHeading: string, nextBody: string) => void;
-  saveStatus: 'idle' | 'saving' | 'saved';
+  saveStatus: 'idle' | 'saving' | 'saved' | 'failed';
   assetBible: AssetBibleState;
   shots: ShotCardData[];
   mediaGenerations: MediaGenerationRecord[];
@@ -303,6 +303,8 @@ export function DirectorTableView({
                   '起草中…'
                 ) : saveStatus === 'saving' ? (
                   '保存中…'
+                ) : saveStatus === 'failed' ? (
+                  <span className="text-[var(--color-danger)]">未保存</span>
                 ) : saveStatus === 'saved' ? (
                   <>
                     <Check className="h-3 w-3 text-[var(--color-ok)]" />
@@ -319,6 +321,8 @@ export function DirectorTableView({
                 '起草中…'
               ) : saveStatus === 'saving' ? (
                 '保存中…'
+              ) : saveStatus === 'failed' ? (
+                <span className="text-[var(--color-danger)]">未保存</span>
               ) : (
                 <>
                   <Check className="h-3 w-3 text-[var(--color-ok)]" />
