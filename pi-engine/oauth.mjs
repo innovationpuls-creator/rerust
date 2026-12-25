@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getOAuthProvider, getOAuthProviders } from "@mariozechner/pi-ai/oauth";
-import { createHttpError, sanitizeSecret } from "./providers.mjs";
+import { createHttpError, listModels, sanitizeSecret } from "./providers.mjs";
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const MAX_SESSIONS = 50;
@@ -142,6 +142,14 @@ export class OAuthSessionManager {
       .then(() => provider.login(callbacks))
       .then((creds) => {
         this.authStore.setOAuth(provider.id, creds);
+        const models = listModels(provider.id, this.authStore);
+        const activeModel = models?.[0]?.id ?? null;
+        const currentState = this.authStore.getState();
+        this.authStore.setDefaults({
+          activeProvider: provider.id,
+          activeModel,
+          thinkingLevel: currentState.thinkingLevel || "medium",
+        });
         session.awaitingPrompt = false;
         session.promptMessage = null;
         session.pendingPrompt = null;

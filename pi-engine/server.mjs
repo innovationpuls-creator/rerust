@@ -511,6 +511,47 @@ async function handleAuthTest(body) {
   }
 }
 
+async function handleSaveApiKey(req, res) {
+  const body = await readJsonBody(req);
+  const provider =
+    typeof body.provider === "string" ? body.provider.trim() : "";
+  if (!provider) {
+    return sendJson(res, 400, { error: "provider is required" });
+  }
+  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+  const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+  if (provider !== CUSTOM_PROVIDER_ID && !apiKey) {
+    return sendJson(res, 400, { error: "apiKey is required" });
+  }
+  if (provider === CUSTOM_PROVIDER_ID && !apiKey && !baseUrl) {
+    return sendJson(res, 400, {
+      error: "apiKey or baseUrl is required for custom provider",
+    });
+  }
+  const defaultModel =
+    typeof body.defaultModel === "string" && body.defaultModel.trim()
+      ? body.defaultModel.trim()
+      : undefined;
+  const currentState = authStore.getState();
+  authStore.setApiKey(provider, {
+    apiKey,
+    baseUrl: baseUrl || undefined,
+    defaultModel,
+  });
+  if (
+    !currentState.activeProvider ||
+    currentState.activeProvider === provider ||
+    defaultModel !== undefined
+  ) {
+    const firstModelId = listModels(provider, authStore)?.[0]?.id ?? null;
+    authStore.setDefaults({
+      activeProvider: provider,
+      activeModel: defaultModel || firstModelId,
+    });
+  }
+  return sendJson(res, 200, { ok: true, provider });
+}
+
 async function route(req, res) {
   const url = new URL(req.url || "/", "http://127.0.0.1");
   const pathname = url.pathname;
@@ -552,29 +593,7 @@ async function route(req, res) {
   }
 
   if (method === "POST" && pathname === "/api/auth/apikey") {
-    const body = await readJsonBody(req);
-    const provider =
-      typeof body.provider === "string" ? body.provider.trim() : "";
-    if (!provider) {
-      return sendJson(res, 400, { error: "provider is required" });
-    }
-    const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-    const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
-    if (provider !== CUSTOM_PROVIDER_ID && !apiKey) {
-      return sendJson(res, 400, { error: "apiKey is required" });
-    }
-    if (provider === CUSTOM_PROVIDER_ID && !apiKey && !baseUrl) {
-      return sendJson(res, 400, {
-        error: "apiKey or baseUrl is required for custom provider",
-      });
-    }
-    authStore.setApiKey(provider, {
-      apiKey,
-      baseUrl: baseUrl || undefined,
-      defaultModel:
-        typeof body.defaultModel === "string" ? body.defaultModel.trim() : undefined,
-    });
-    return sendJson(res, 200, { ok: true, provider });
+    return handleSaveApiKey(req, res);
   }
 
   if (method === "DELETE" && pathname.startsWith("/api/auth/")) {

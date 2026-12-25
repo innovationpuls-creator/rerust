@@ -1419,3 +1419,206 @@ test("POST /api/stream and /api/agent/run with openai-codex gpt-6-luna use SSE, 
     fs.rmSync(codexTmpDir, { recursive: true, force: true });
   }
 });
+
+test("OAuth completion auto-switches activeProvider and activeModel, overriding stale provider and preserving thinkingLevel", async () => {
+  const { registerOAuthProvider, resetOAuthProviders } = await import(
+    "@mariozechner/pi-ai/oauth"
+  );
+  const { AuthStore } = await import("../auth-store.mjs");
+  const { OAuthSessionManager } = await import("../oauth.mjs");
+  const { listModels } = await import("../providers.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cineforge-oauth-activate-"));
+  const store = new AuthStore(tmpDir);
+  const manager = new OAuthSessionManager(store);
+
+  const waitForCompletion = async (mgr, sessionId) => {
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const snap = mgr.getSession(sessionId);
+      if (snap.status === "completed" || snap.status === "error") {
+        return snap;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error(`Timed out waiting for OAuth session ${sessionId}`);
+  };
+
+  try {
+    // Seed a stale active deepseek credential & non-default thinkingLevel
+    store.setApiKey("deepseek", {
+      apiKey: "sk-stale-deepseek-key",
+      defaultModel: "deepseek-chat",
+    });
+    store.setDefaults({
+      activeProvider: "deepseek",
+      activeModel: "deepseek-chat",
+      thinkingLevel: "high",
+    });
+
+    registerOAuthProvider({
+      id: "openai-codex",
+      name: "Mock ChatGPT Codex",
+      login: async () => ({
+        access: "mock-codex-access",
+        refresh: "mock-codex-refresh",
+        expires: Date.now() + 3_600_000,
+        accountId: "acct_mock",
+      }),
+      refreshToken: async (c) => c,
+      getApiKey: (c) => c.access,
+    });
+
+    const codexStart = await manager.startSession("openai-codex");
+    const codexDone = await waitForCompletion(manager, codexStart.sessionId);
+    assert.equal(codexDone.status, "completed");
+
+    const afterCodex = store.getState();
+    assert.equal(afterCodex.activeProvider, "openai-codex");
+    assert.equal(afterCodex.activeModel, "gpt-6-luna");
+    assert.equal(afterCodex.thinkingLevel, "high");
+    assert.equal(afterCodex.credentials["openai-codex"].type, "oauth");
+
+    // Verify anthropic OAuth switches to its first catalog model and keeps default "medium" when unset
+    const freshDir = fs.mkdtempSync(path.join(os.tmpdir(), "cineforge-oauth-anthropic-"));
+    try {
+      const freshStore = new AuthStore(freshDir);
+      const freshManager = new OAuthSessionManager(freshStore);
+      registerOAuthProvider({
+        id: "anthropic",
+        name: "Mock Anthropic",
+        login: async () => ({
+          access: "mock-anthropic-access",
+          refresh: "mock-anthropic-refresh",
+          expires: Date.now() + 3_600_000,
+        }),
+        refreshToken: async (c) => c,
+        getApiKey: (c) => c.access,
+      });
+
+      const anthropicStart = await freshManager.startSession("anthropic");
+      const anthropicDone = await waitForCompletion(freshManager, anthropicStart.sessionId);
+      assert.equal(anthropicDone.status, "completed");
+
+      const afterAnthropic = freshStore.getState();
+      const expectedFirstAnthropic = listModels("anthropic", freshStore)?.[0]?.id;
+      assert.ok(expectedFirstAnthropic);
+      assert.equal(afterAnthropic.activeProvider, "anthropic");
+      assert.equal(afterAnthropic.activeModel, expectedFirstAnthropic);
+      assert.equal(afterAnthropic.thinkingLevel, "medium");
+    } finally {
+      fs.rmSync(freshDir, { recursive: true, force: true });
+    }
+  } finally {
+    resetOAuthProviders();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/auth/apikey auto-activates provider and model when unset, matching, or defaultModel is passed", async () => {
+  const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), "cineforge-apikey-activate-"));
+  const isoToken = "iso-apikey-test-token";
+  const isoChild = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...process.env,
+      PI_ENGINE_TOKEN: isoToken,
+      PI_ENGINE_DATA_DIR: isoDir,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  try {
+    const line = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("iso server timeout")), 10_000);
+      isoChild.stdout.setEncoding("utf8");
+      isoChild.stdout.on("data", (d) => {
+        buf += d;
+        const idx = buf.indexOf("\n");
+        if (idx !== -1) {
+          clearTimeout(timer);
+          resolve(buf.slice(0, idx));
+        }
+      });
+      isoChild.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`iso server exited ${code}`));
+      });
+    });
+    const { port } = JSON.parse(line);
+    const isoUrl = `http://127.0.0.1:${port}`;
+    const headers = {
+      Authorization: `Bearer ${isoToken}`,
+      "Content-Type": "application/json",
+    };
+
+    const getStatus = async () => (await fetch(`${isoUrl}/api/auth/status`, { headers })).json();
+    const getFirstModel = async (provider) => {
+      const json = await (
+        await fetch(`${isoUrl}/api/models?provider=${encodeURIComponent(provider)}`, { headers })
+      ).json();
+      return json.models[0]?.id;
+    };
+
+    // Initial state has no activeProvider
+    const initial = await getStatus();
+    assert.equal(initial.activeProvider, null);
+    assert.equal(initial.activeModel, null);
+
+    // 1. activeProvider is null -> auto-activates deepseek + first catalog model
+    const firstDeepseekModel = await getFirstModel("deepseek");
+    const r1 = await fetch(`${isoUrl}/api/auth/apikey`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider: "deepseek", apiKey: "sk-ds-1" }),
+    });
+    assert.equal(r1.status, 200);
+    const s1 = await getStatus();
+    assert.equal(s1.activeProvider, "deepseek");
+    assert.equal(s1.activeModel, firstDeepseekModel);
+
+    // 2. Saving a different provider without defaultModel preserves current activeProvider
+    const r2 = await fetch(`${isoUrl}/api/auth/apikey`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider: "openai", apiKey: "sk-oai-1" }),
+    });
+    assert.equal(r2.status, 200);
+    const s2 = await getStatus();
+    assert.equal(s2.activeProvider, "deepseek");
+    assert.equal(s2.activeModel, firstDeepseekModel);
+
+    // 3. Saving a different provider WITH explicit defaultModel switches activeProvider + activeModel
+    const r3 = await fetch(`${isoUrl}/api/auth/apikey`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        provider: "anthropic",
+        apiKey: "sk-ant-1",
+        defaultModel: "claude-sonnet-4-5",
+      }),
+    });
+    assert.equal(r3.status, 200);
+    const s3 = await getStatus();
+    assert.equal(s3.activeProvider, "anthropic");
+    assert.equal(s3.activeModel, "claude-sonnet-4-5");
+
+    // 4. Re-saving the currently active provider without defaultModel resets activeModel to first catalog model
+    const firstAnthropicModel = await getFirstModel("anthropic");
+    const r4 = await fetch(`${isoUrl}/api/auth/apikey`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ provider: "anthropic", apiKey: "sk-ant-2" }),
+    });
+    assert.equal(r4.status, 200);
+    const s4 = await getStatus();
+    assert.equal(s4.activeProvider, "anthropic");
+    assert.equal(s4.activeModel, firstAnthropicModel);
+  } finally {
+    await new Promise((resolve) => {
+      isoChild.once("exit", resolve);
+      isoChild.kill("SIGTERM");
+    });
+    fs.rmSync(isoDir, { recursive: true, force: true });
+  }
+});
