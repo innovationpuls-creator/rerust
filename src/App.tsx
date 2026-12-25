@@ -1200,6 +1200,10 @@ export function App() {
         void refreshRecentProjects();
         // An existing task keeps its assets and shots; show them instead of an empty storyboard
         if (targetTaskId) await loadTaskRelatedData(targetProjectId, targetTaskId);
+        if (activeProjectIdRef.current !== targetProjectId) {
+          showToast('已切换到其他项目，没有开始生成剧本', 'info');
+          return;
+        }
 
         setComposerStreaming(true);
         setIsGlobalStreaming(true);
@@ -1842,35 +1846,35 @@ export function App() {
         showToast('这个项目的分镜正在生成或重写，请等它完成', 'warn');
         return;
       }
-      setComposerError(null);
-      setComposerErrorCanRetrySlate(false);
-      setIsGeneratingShots(true);
-      setIsGlobalStreaming(true);
-      const tid = await resolveTaskId();
-      const { systemPrompt, userPrompt } = buildSeedanceStoryboardPrompts({
-        scriptText,
-        targetScene,
-        assetBible,
-        existingShotCount: shots.length,
-      });
-
-      const handle = streamPiGeneration({
-        sessionKey: `shots:${tid || targetProjectId || 'draft'}:${targetScene ? targetScene.index : 'all'}`,
-        provider: activeProvider,
-        modelId: activeModel,
-        thinkingLevel,
-        temperature,
-        systemPrompt,
-        messages: [
-          {
-            role: 'user',
-            content: userPrompt,
-            timestamp: Date.now(),
-          },
-        ],
-      });
-
       try {
+        setComposerError(null);
+        setComposerErrorCanRetrySlate(false);
+        setIsGeneratingShots(true);
+        setIsGlobalStreaming(true);
+        const tid = await resolveTaskId();
+        const { systemPrompt, userPrompt } = buildSeedanceStoryboardPrompts({
+          scriptText,
+          targetScene,
+          assetBible,
+          existingShotCount: shots.length,
+        });
+
+        const handle = streamPiGeneration({
+          sessionKey: `shots:${tid || targetProjectId || 'draft'}:${targetScene ? targetScene.index : 'all'}`,
+          provider: activeProvider,
+          modelId: activeModel,
+          thinkingLevel,
+          temperature,
+          systemPrompt,
+          messages: [
+            {
+              role: 'user',
+              content: userPrompt,
+              timestamp: Date.now(),
+            },
+          ],
+        });
+
         const res = await handle.promise;
         await refreshUsage();
         if (res.status === 'aborted') return;
@@ -2129,51 +2133,50 @@ export function App() {
       }
 
       const targetProjectId = activeProjectId;
-      const endJob = beginShotJob(targetProjectId, 'rewrite');
-      if (!endJob) {
-        showToast('分镜正在生成，请等它完成后再重写', 'warn');
-        return;
-      }
       const updateShot = (patch: Partial<ShotCardData>) => {
         if (activeProjectIdRef.current !== targetProjectId) return;
         setShots((prev) =>
           prev.map((s) => (s.unitIndex === shot.unitIndex ? { ...s, ...patch } : s))
         );
       };
-
-      updateShot({ status: 'running' });
-      setIsGlobalStreaming(true);
-      const tid = await resolveTaskId();
-
-      const parentScene =
-        (typeof shot.sceneIndexHint === 'number'
-          ? scenes.find((s) => s.index === shot.sceneIndexHint)
-          : undefined) ||
-        scenes[activeSceneIndex] ||
-        null;
-      const { systemPrompt, userPrompt } = buildSingleShotRewritePrompts({
-        shot,
-        scene: parentScene,
-        assetBible,
-      });
-
-      const handle = streamPiGeneration({
-        sessionKey: `rewrite-shot:${tid || 'draft'}:${shot.unitIndex}`,
-        provider: activeProvider,
-        modelId: activeModel,
-        thinkingLevel,
-        temperature,
-        systemPrompt,
-        messages: [
-          {
-            role: 'user',
-            content: userPrompt,
-            timestamp: Date.now(),
-          },
-        ],
-      });
-
+      const endJob = beginShotJob(targetProjectId, 'rewrite');
+      if (!endJob) {
+        showToast('分镜正在生成，请等它完成后再重写', 'warn');
+        return;
+      }
       try {
+        updateShot({ status: 'running' });
+        setIsGlobalStreaming(true);
+        const tid = await resolveTaskId();
+
+        const parentScene =
+          (typeof shot.sceneIndexHint === 'number'
+            ? scenes.find((s) => s.index === shot.sceneIndexHint)
+            : undefined) ||
+          scenes[activeSceneIndex] ||
+          null;
+        const { systemPrompt, userPrompt } = buildSingleShotRewritePrompts({
+          shot,
+          scene: parentScene,
+          assetBible,
+        });
+
+        const handle = streamPiGeneration({
+          sessionKey: `rewrite-shot:${tid || 'draft'}:${shot.unitIndex}`,
+          provider: activeProvider,
+          modelId: activeModel,
+          thinkingLevel,
+          temperature,
+          systemPrompt,
+          messages: [
+            {
+              role: 'user',
+              content: userPrompt,
+              timestamp: Date.now(),
+            },
+          ],
+        });
+
         const res = await handle.promise;
         await refreshUsage();
         if (res.status === 'aborted') {

@@ -120,9 +120,15 @@ function addPending(taskId: string, shots: ShotCardData[], replaceAll: boolean):
   pendingWrites.set(taskId, { replaceAll: replaceAll || Boolean(earlier?.replaceAll), units });
 }
 
+// Flushes that have not started yet, so typing during a slow or failing write queues only one more
+const queuedFlushes = new Map<string, Promise<void>>();
+
 /** Write a task's unsaved units now. Rejects, and keeps them for the next save, when the write fails. */
 export function flushShots(taskId: string): Promise<void> {
-  return enqueue(async () => {
+  const queued = queuedFlushes.get(taskId);
+  if (queued) return queued;
+  const flush = enqueue(async () => {
+    queuedFlushes.delete(taskId);
     if (!pendingWrites.has(taskId)) return;
     // Until the old local shots are in, writing a single unit would make the partial set look newest
     await migrateLocalShots(taskId);
@@ -135,6 +141,8 @@ export function flushShots(taskId: string): Promise<void> {
     });
     if (pendingWrites.get(taskId) === write) pendingWrites.delete(taskId);
   });
+  queuedFlushes.set(taskId, flush);
+  return flush;
 }
 
 /** Save a freshly generated storyboard, removing shots that are no longer in it. */
@@ -182,5 +190,10 @@ export function beginShotJob(
   const running = shotJobs.get(key) ?? 0;
   if (running < 0 || (kind === 'generate' && running > 0)) return null;
   shotJobs.set(key, kind === 'generate' ? -1 : running + 1);
-  return () => shotJobs.set(key, kind === 'generate' ? 0 : (shotJobs.get(key) ?? 1) - 1);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    shotJobs.set(key, kind === 'generate' ? 0 : (shotJobs.get(key) ?? 1) - 1);
+  };
 }
