@@ -4414,6 +4414,12 @@ mod tests {
         .unwrap();
         assert!(created.was_create);
         assert!(!created.project_id.is_empty());
+        update_assets(&conn, &created.task_id, r#"[{"name":"陈叔"}]"#, "[]", "[]");
+        conn.execute(
+            "INSERT INTO seedance_units (id, task_id, unit_index, created_at, updated_at) VALUES ('u1', ?1, 0, 't', 't')",
+            params![created.task_id],
+        )
+        .unwrap();
 
         let linked = finalize_screenplay(
             &conn,
@@ -4442,6 +4448,24 @@ mod tests {
             )
             .unwrap();
         assert!(body.contains("内容2"));
+        assert_eq!(get_assets_by_task(&conn, &linked.task_id).len(), 1);
+        assert_eq!(seedance_list_units(&conn, &linked.task_id).len(), 1);
+
+        // A linked task that is gone is replaced by a new one
+        let recreated = finalize_screenplay(
+            &conn,
+            &FinalizeScreenplayInput {
+                project_name: "测试电影3".into(),
+                duration: "5分钟".into(),
+                concept: None,
+                scenes: vec![],
+                doctor: None,
+                linked_script_task_id: Some("gone".into()),
+            },
+        )
+        .unwrap();
+        assert!(recreated.was_create);
+        assert_ne!(recreated.task_id, "gone");
     }
 
     #[test]

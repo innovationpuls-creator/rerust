@@ -43,13 +43,14 @@ import {
   toSeedanceUnits,
 } from './lib/scenes';
 import {
+  beginShotJob,
   flushShots,
   loadShots,
   migrateAllLocalShots,
   readLocalShots,
   saveAllShots,
   saveShot,
-  saveShotSoon,
+  stageShots,
 } from './lib/storyboard-store';
 import {
   exportProjectArchive,
@@ -622,13 +623,16 @@ export function App() {
     [showToast]
   );
 
-  /** Save a full storyboard; on failure the user is told and false is returned. */
-  const persistAllShots = useCallback(
-    async (taskId: string | null, nextShots: ShotCardData[]): Promise<boolean> => {
+  /** Run a shot save; when it fails or the project has no task, the user is told and false is returned. */
+  const persistShots = useCallback(
+    async (
+      taskId: string | null,
+      save: (taskId: string) => Promise<void>
+    ): Promise<boolean> => {
       if (!isTauri()) return true;
       try {
         if (!taskId) throw new Error('未能关联剧本任务');
-        await saveAllShots(taskId, nextShots);
+        await save(taskId);
         return true;
       } catch (err) {
         reportShotSaveError(err);
@@ -638,7 +642,7 @@ export function App() {
     [reportShotSaveError]
   );
 
-  // Save pending text edits when the project changes or the app unmounts
+  // Retry shots that failed to save when the project changes or the app unmounts
   useEffect(() => {
     if (!activeTaskId) return;
     return () => void flushShots(activeTaskId).catch(reportShotSaveError);
@@ -1029,10 +1033,10 @@ export function App() {
         setActiveProject((prev) => (prev ? { ...prev, linkedScriptTaskId: id } : prev));
       }
       // Shots generated while the project had no task could not be saved until now
-      if (shots.length > 0) await persistAllShots(id, shots);
+      if (shots.length > 0) await persistShots(id, (taskId) => saveAllShots(taskId, shots));
     }
     return id;
-  }, [activeProjectId, activeTaskId, persistAllShots, scriptText, shots]);
+  }, [activeProjectId, activeTaskId, persistShots, scriptText, shots]);
 
   // Change Pi defaults
   const handleChangeDefaults = useCallback(
@@ -1194,6 +1198,8 @@ export function App() {
         setWorkspaceMode('table');
 
         void refreshRecentProjects();
+        // An existing task keeps its assets and shots; show them instead of an empty storyboard
+        if (targetTaskId) await loadTaskRelatedData(targetProjectId, targetTaskId);
 
         setComposerStreaming(true);
         setIsGlobalStreaming(true);
@@ -1337,6 +1343,7 @@ export function App() {
       activeProvider,
       anyConnected,
       cancelPendingSave,
+      loadTaskRelatedData,
       refreshRecentProjects,
       refreshUsage,
       showToast,
@@ -1830,6 +1837,11 @@ export function App() {
       }
 
       const targetProjectId = activeProjectId;
+      const endJob = beginShotJob(targetProjectId, 'generate');
+      if (!endJob) {
+        showToast('这个项目的分镜正在生成或重写，请等它完成', 'warn');
+        return;
+      }
       setComposerError(null);
       setComposerErrorCanRetrySlate(false);
       setIsGeneratingShots(true);
@@ -1891,16 +1903,16 @@ export function App() {
           };
         });
 
-        let nextShots = generated;
-        if (targetScene) {
-          const currentShots = tid ? await loadShots(tid) : shots;
-          nextShots = [
-            ...currentShots.filter((s) => s.sceneIndexHint !== targetScene.index),
-            ...generated,
-          ].map((s, idx) => ({ ...s, unitIndex: idx }));
-        }
+        const applyGenerated = (current: ShotCardData[]) =>
+          targetScene
+            ? [
+                ...current.filter((s) => s.sceneIndexHint !== targetScene.index),
+                ...generated,
+              ].map((s, idx) => ({ ...s, unitIndex: idx }))
+            : generated;
+        const nextShots = tid ? await stageShots(tid, applyGenerated) : applyGenerated(shots);
         if (activeProjectIdRef.current === targetProjectId) setShots(nextShots);
-        if (!(await persistAllShots(tid, nextShots))) return;
+        if (!(await persistShots(tid, flushShots))) return;
         showToast(
           targetScene
             ? `已为${targetScene.label}生成 ${generated.length} 个分镜`
@@ -1912,6 +1924,7 @@ export function App() {
         if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
         showToast(msg, 'error');
       } finally {
+        endJob();
         setIsGeneratingShots(false);
         setIsGlobalStreaming(false);
       }
@@ -1922,7 +1935,7 @@ export function App() {
       activeProvider,
       anyConnected,
       assetBible,
-      persistAllShots,
+      persistShots,
       refreshUsage,
       resolveTaskId,
       scriptText,
@@ -1947,6 +1960,11 @@ export function App() {
     }
 
     const targetProjectId = activeProjectId;
+    const endJob = beginShotJob(targetProjectId, 'generate');
+    if (!endJob) {
+      showToast('这个项目的分镜正在生成或重写，请等它完成', 'warn');
+      return;
+    }
     setComposerError(null);
     setComposerErrorCanRetrySlate(false);
     setIsExtractingAssets(true);
@@ -2063,13 +2081,14 @@ export function App() {
       if (activeProjectIdRef.current === targetProjectId) {
         setShots(generated);
       }
-      if (!(await persistAllShots(tid, generated))) return;
+      if (!(await persistShots(tid, (id) => saveAllShots(id, generated)))) return;
       showToast(`已生成 ${generated.length} 个分镜`, 'ok');
     } catch (err) {
       const msg = `生成角色与分镜失败：${err instanceof Error ? err.message : String(err)}`;
       if (activeProjectIdRef.current === targetProjectId) setComposerError(msg);
       showToast(msg, 'error');
     } finally {
+      endJob();
       setIsExtractingAssets(false);
       setIsGeneratingShots(false);
       setIsGlobalStreaming(false);
@@ -2080,7 +2099,7 @@ export function App() {
     activeProvider,
     anyConnected,
     assetBible,
-    persistAllShots,
+    persistShots,
     refreshUsage,
     resolveTaskId,
     scriptText,
@@ -2096,11 +2115,9 @@ export function App() {
       setShots((prev) =>
         prev.map((s) => (s.unitIndex === unitIndex ? { ...s, copyArea: nextCopy } : s))
       );
-      if (activeTaskId) {
-        saveShotSoon(activeTaskId, { ...shot, copyArea: nextCopy }, reportShotSaveError);
-      }
+      void persistShots(activeTaskId, (id) => saveShot(id, { ...shot, copyArea: nextCopy }));
     },
-    [activeTaskId, reportShotSaveError, shots]
+    [activeTaskId, persistShots, shots]
   );
 
   const handleRewriteShot = useCallback(
@@ -2112,7 +2129,11 @@ export function App() {
       }
 
       const targetProjectId = activeProjectId;
-      const targetTaskId = activeTaskId;
+      const endJob = beginShotJob(targetProjectId, 'rewrite');
+      if (!endJob) {
+        showToast('分镜正在生成，请等它完成后再重写', 'warn');
+        return;
+      }
       const updateShot = (patch: Partial<ShotCardData>) => {
         if (activeProjectIdRef.current !== targetProjectId) return;
         setShots((prev) =>
@@ -2122,6 +2143,7 @@ export function App() {
 
       updateShot({ status: 'running' });
       setIsGlobalStreaming(true);
+      const tid = await resolveTaskId();
 
       const parentScene =
         (typeof shot.sceneIndexHint === 'number'
@@ -2136,7 +2158,7 @@ export function App() {
       });
 
       const handle = streamPiGeneration({
-        sessionKey: `rewrite-shot:${activeTaskId || 'draft'}:${shot.unitIndex}`,
+        sessionKey: `rewrite-shot:${tid || 'draft'}:${shot.unitIndex}`,
         provider: activeProvider,
         modelId: activeModel,
         thinkingLevel,
@@ -2174,14 +2196,7 @@ export function App() {
 
         const patch = { copyArea: nextCopy, noteArea: nextNote, status: 'done' as const };
         updateShot(patch);
-        if (targetTaskId) {
-          try {
-            await saveShot(targetTaskId, { ...shot, ...patch });
-          } catch (err) {
-            reportShotSaveError(err);
-            return;
-          }
-        }
+        if (!(await persistShots(tid, (id) => saveShot(id, { ...shot, ...patch })))) return;
         showToast(`已重写镜头 ${String(shot.unitIndex + 1).padStart(2, '0')}`, 'ok');
       } catch (err) {
         updateShot({ status: 'failed' });
@@ -2190,6 +2205,7 @@ export function App() {
           'error'
         );
       } finally {
+        endJob();
         setIsGlobalStreaming(false);
       }
     },
@@ -2198,11 +2214,11 @@ export function App() {
       activeProjectId,
       activeProvider,
       activeSceneIndex,
-      activeTaskId,
       anyConnected,
       assetBible,
+      persistShots,
       refreshUsage,
-      reportShotSaveError,
+      resolveTaskId,
       scenes,
       showToast,
       temperature,

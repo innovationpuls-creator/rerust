@@ -6,7 +6,6 @@ import type { SeedanceUnit, ShotCardData } from '../types/cineforge';
 // they are moved into SQLite once, and the original text is kept under the backup key.
 const LOCAL_PREFIX = 'cineforge:seedance:';
 const BACKUP_PREFIX = 'cineforge:seedance-backup:';
-const EDIT_DEBOUNCE_MS = 500;
 
 /** Parse shots saved in localStorage by any earlier version. Null means there is nothing usable. */
 export function parseLocalShots(
@@ -49,7 +48,6 @@ interface PendingWrite {
 
 // Unsaved units per task. They stay here when a save fails, so the next save of that task includes them.
 const pendingWrites = new Map<string, PendingWrite>();
-const editTimers = new Map<string, number>();
 
 // Storyboard reads, writes and migrations run one at a time
 let queue: Promise<unknown> = Promise.resolve();
@@ -60,11 +58,14 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Runs inside the queue. The backend decides, in its write transaction, whether the local shots win. */
-async function migrateLocalShots(taskId: string): Promise<void> {
+/**
+ * Runs inside the queue. The backend decides, in its write transaction, whether the local shots win.
+ * Returns false when usable local shots have to stay where they are because their task is gone.
+ */
+async function migrateLocalShots(taskId: string): Promise<boolean> {
   const raw = window.localStorage.getItem(LOCAL_PREFIX + taskId);
   const local = parseLocalShots(raw);
-  if (!raw || !local) return;
+  if (!raw || !local) return true;
 
   const outcome = await seedanceSaveUnits({
     taskId,
@@ -72,13 +73,14 @@ async function migrateLocalShots(taskId: string): Promise<void> {
     units: toSeedanceUnits(local.shots, taskId),
     localUpdatedAt: local.updatedAt,
   });
-  if (outcome === 'taskMissing') return;
+  if (outcome === 'taskMissing') return false;
   try {
     window.localStorage.setItem(BACKUP_PREFIX + taskId, raw);
   } catch {
-    return; // No room for the backup: keep the original. SQLite is newer now, so it wins next time.
+    return true; // No room for the backup: keep the original. SQLite is newer now, so it wins next time.
   }
   window.localStorage.removeItem(LOCAL_PREFIX + taskId);
+  return true;
 }
 
 /** Move every task's local shots into SQLite. Returns how many tasks failed; their local copy is untouched. */
@@ -92,21 +94,23 @@ export async function migrateAllLocalShots(): Promise<number> {
   return results.filter((r) => r.status === 'rejected').length;
 }
 
-/** Load a task's shots, including edits that are not saved yet. */
-export function loadShots(taskId: string): Promise<ShotCardData[]> {
-  return enqueue(async () => {
-    await migrateLocalShots(taskId);
-    const stored = await seedanceListUnits(taskId);
-    const pending = pendingWrites.get(taskId);
-    if (!pending) return mapSeedanceDbUnits(stored);
+/** Runs inside the queue. Includes edits that are not saved yet. */
+async function readShots(taskId: string): Promise<ShotCardData[]> {
+  if (!(await migrateLocalShots(taskId))) throw new Error('项目关联的剧本任务已不存在');
+  const stored = await seedanceListUnits(taskId);
+  const pending = pendingWrites.get(taskId);
+  if (!pending) return mapSeedanceDbUnits(stored);
 
-    const units = new Map<number, SeedanceUnit>();
-    if (!pending.replaceAll) stored.forEach((unit) => units.set(unit.unitIndex ?? 0, unit));
-    pending.units.forEach((unit, index) => units.set(index, unit));
-    return mapSeedanceDbUnits(
-      [...units.entries()].sort(([a], [b]) => a - b).map(([, unit]) => unit)
-    );
-  });
+  const units = new Map<number, SeedanceUnit>();
+  if (!pending.replaceAll) stored.forEach((unit) => units.set(unit.unitIndex ?? 0, unit));
+  pending.units.forEach((unit, index) => units.set(index, unit));
+  return mapSeedanceDbUnits(
+    [...units.entries()].sort(([a], [b]) => a - b).map(([, unit]) => unit)
+  );
+}
+
+export function loadShots(taskId: string): Promise<ShotCardData[]> {
+  return enqueue(() => readShots(taskId));
 }
 
 function addPending(taskId: string, shots: ShotCardData[], replaceAll: boolean): void {
@@ -118,8 +122,6 @@ function addPending(taskId: string, shots: ShotCardData[], replaceAll: boolean):
 
 /** Write a task's unsaved units now. Rejects, and keeps them for the next save, when the write fails. */
 export function flushShots(taskId: string): Promise<void> {
-  window.clearTimeout(editTimers.get(taskId));
-  editTimers.delete(taskId);
   return enqueue(async () => {
     if (!pendingWrites.has(taskId)) return;
     // Until the old local shots are in, writing a single unit would make the partial set look newest
@@ -141,21 +143,44 @@ export function saveAllShots(taskId: string, shots: ShotCardData[]): Promise<voi
   return flushShots(taskId);
 }
 
+/**
+ * Rebuild the storyboard from its latest shots, unsaved edits included, and stage the result.
+ * Nothing can slip in between reading and staging. Call flushShots to write it.
+ */
+export function stageShots(
+  taskId: string,
+  update: (current: ShotCardData[]) => ShotCardData[]
+): Promise<ShotCardData[]> {
+  return enqueue(async () => {
+    const next = update(await readShots(taskId));
+    addPending(taskId, next, true);
+    return next;
+  });
+}
+
+/**
+ * Save one shot. Text edits call this on every change, without a delay: macOS gives the page no chance
+ * to save on Cmd+Q. Changes made during a write are written together by the next one.
+ */
 export function saveShot(taskId: string, shot: ShotCardData): Promise<void> {
   addPending(taskId, [shot], false);
   return flushShots(taskId);
 }
 
-/** Save a shot once typing pauses. */
-export function saveShotSoon(
-  taskId: string,
-  shot: ShotCardData,
-  onError: (err: unknown) => void
-): void {
-  addPending(taskId, [shot], false);
-  window.clearTimeout(editTimers.get(taskId));
-  editTimers.set(
-    taskId,
-    window.setTimeout(() => void flushShots(taskId).catch(onError), EDIT_DEBOUNCE_MS)
-  );
+// Running shot jobs per project: the number of rewrites, or -1 while shots are being generated
+const shotJobs = new Map<string, number>();
+
+/**
+ * Shots are matched by position, so a generation must not overlap a rewrite in the same project.
+ * Returns the function that ends the job, or null when it may not start now.
+ */
+export function beginShotJob(
+  projectId: string | null,
+  kind: 'generate' | 'rewrite'
+): (() => void) | null {
+  const key = projectId ?? '';
+  const running = shotJobs.get(key) ?? 0;
+  if (running < 0 || (kind === 'generate' && running > 0)) return null;
+  shotJobs.set(key, kind === 'generate' ? -1 : running + 1);
+  return () => shotJobs.set(key, kind === 'generate' ? 0 : (shotJobs.get(key) ?? 1) - 1);
 }

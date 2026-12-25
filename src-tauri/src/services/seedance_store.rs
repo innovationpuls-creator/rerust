@@ -272,21 +272,23 @@ fn local_units_win(
     task_id: &str,
     local_updated_at: Option<&str>,
 ) -> Result<bool, String> {
-    let newest: Option<String> = conn
-        .query_row(
-            "SELECT MAX(updated_at) FROM seedance_units WHERE task_id = ?1",
-            params![task_id],
-            |row| row.get(0),
-        )
-        .map_err(|e| format!("Failed to read seedance_units: {}", e))?;
-    let Some(newest) = newest else {
+    let read_error = |e: rusqlite::Error| format!("Failed to read seedance_units: {}", e);
+    let mut stmt = conn
+        .prepare("SELECT updated_at FROM seedance_units WHERE task_id = ?1")
+        .map_err(read_error)?;
+    let rows = stmt
+        .query_map(params![task_id], |row| row.get::<_, String>(0))
+        .map_err(read_error)?;
+    let stored = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(read_error)?;
+    if stored.is_empty() {
         return Ok(true);
-    };
+    }
+    // Imported archives keep their own timestamp format, so compare instants instead of text
     let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
-    Ok(match (local_updated_at.and_then(parse), parse(&newest)) {
-        (Some(local), Some(stored)) => local > stored,
-        _ => false,
-    })
+    let Some(local) = local_updated_at.and_then(parse) else {
+        return Ok(false);
+    };
+    Ok(stored.iter().all(|s| parse(s).is_some_and(|t| local > t)))
 }
 
 /// Save storyboard units for a task in one transaction: either all of them are stored or nothing changes.
@@ -307,7 +309,9 @@ pub fn save_units(conn: &Connection, input: &SaveUnitsInput) -> Result<SaveOutco
         if !task_exists {
             return Ok(SaveOutcome::TaskMissing);
         }
-        if !local_units_win(&tx, task_id, input.local_updated_at.as_deref())? {
+        if input.units.is_empty()
+            || !local_units_win(&tx, task_id, input.local_updated_at.as_deref())?
+        {
             return Ok(SaveOutcome::KeptExisting);
         }
     } else if !task_exists {
@@ -537,6 +541,13 @@ mod tests {
             let result = save_units(&conn, &input(mode, &units, Some("2026-02-01T00:00:00.000Z")));
             assert!(result.is_err(), "{mode}");
             assert_eq!(stored(&conn), rows(&[(0, "a"), (1, "b")]), "{mode}");
+
+            // A unit that is rejected before it reaches SQLite rolls back the ones before it too
+            let ok_units = [(0, "new"), (1, "new"), (2, "new")];
+            let mut bad_note = input(mode, &ok_units, Some("2026-02-01T00:00:00.000Z"));
+            bad_note.units[1].note_area_json = "{broken".into();
+            assert!(save_units(&conn, &bad_note).is_err(), "{mode}");
+            assert_eq!(stored(&conn), rows(&[(0, "a"), (1, "b")]), "{mode}");
         }
     }
 
@@ -575,6 +586,36 @@ mod tests {
                 assert_eq!(outcome, SaveOutcome::KeptExisting, "{local_time:?}");
                 assert_eq!(stored(&conn), rows(&[(0, "db"), (1, "db"), (2, "db")]));
             }
+        }
+    }
+
+    #[test]
+    fn migration_compares_instants_and_never_empties_the_storyboard() {
+        let local = [(0, "local")];
+        for (stored_time, wins) in [
+            // Sorts after the local time as text, but is an earlier instant
+            ("2026-01-03T06:00:00+08:00", true),
+            // Sorts before the local time as text, but is a later instant
+            ("2026-01-02T22:00:00-08:00", false),
+            ("2026-01-01 00:00:00", false),
+        ] {
+            let conn = setup_task_db();
+            save_units(&conn, &input("replace", &[(0, "db"), (1, "db")], None)).unwrap();
+            set_updated_at(&conn, "2026-01-01T00:00:00.000Z");
+            conn.execute(
+                "UPDATE seedance_units SET updated_at = ?1 WHERE unit_index = 1",
+                params![stored_time],
+            )
+            .unwrap();
+
+            let local_time = Some("2026-01-03T00:00:00.000Z");
+            let empty = input("migrate", &[], local_time);
+            assert_eq!(save_units(&conn, &empty), Ok(SaveOutcome::KeptExisting));
+            assert_eq!(stored(&conn).len(), 2);
+
+            let outcome = save_units(&conn, &input("migrate", &local, local_time)).unwrap();
+            assert_eq!(outcome == SaveOutcome::Saved, wins, "{stored_time}");
+            assert_eq!(stored(&conn).len(), if wins { 1 } else { 2 }, "{stored_time}");
         }
     }
 
