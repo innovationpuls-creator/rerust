@@ -16,13 +16,14 @@ Engineering guide for **CineForge（创剧）v3.4.0** — a Tauri 2 desktop stud
 │   ├── lib/                   # Logic without React, with unit tests beside it (*.test.ts)
 │   │   ├── tauri.ts           # Wrappers for every Tauri command the UI uses
 │   │   ├── script-store.ts    # Save queue for the script and the other steps of a project
-│   │   └── storyboard-store.ts# Save queue for shots, and migration of old localStorage shots
+│   │   ├── storyboard-store.ts# Save queue for shots, and migration of old localStorage shots
+│   │   └── video-jobs.ts      # Follows video jobs until they end
 │   └── types/                 # Shared TypeScript interfaces
 ├── pi-engine/                 # Managed local Node ESM sidecar (@mariozechner/pi-ai + pi-agent-core)
 │   ├── server.mjs             # Loopback HTTP/SSE server (Bearer token auth); start here
 │   └── test/                  # node --test unit tests
 ├── src-tauri/                 # Tauri 2 Rust core + SQLite (WAL)
-│   ├── tauri.conf.json        # Window, bundle, resources (../pi-engine), frontendDist (../dist)
+│   ├── tauri.conf.json        # Window, asset protocol scope, resources (../pi-engine), frontendDist (../dist)
 │   ├── capabilities/          # Tauri capability permissions
 │   └── src/
 │       ├── lib.rs             # Tauri command registration & app lifecycle
@@ -84,6 +85,8 @@ hdiutil create -volname "CineForge" \
 7. **Human gates**: The agent pipeline must keep its explicit approval step after each stage.
 8. **Script writes go through `script-store.ts`**: Stage and flush edits there; never call `screenplayUpdateStepStructured` or `updateScriptBody` for an edit from a component. The project file is the source of truth, the SQLite task holds a copy.
 9. **Shots go through `storyboard-store.ts` into SQLite**: localStorage only holds shots of earlier versions until they are migrated.
+10. **A cancelled job stays cancelled**: In the sidecar, in SQLite and in the UI. A late answer from the upstream must never bring it back.
+11. **The asset protocol stays limited to videos**: `assetProtocol.scope` in `tauri.conf.json` allows only `$APPDATA/pi-engine/generated-media/videos/*`. Images are shown from the `dataUrl` in SQLite.
 
 ## CI
 
