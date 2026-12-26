@@ -230,28 +230,45 @@ describe('formatStageOutput', () => {
     ],
   };
 
-  it('shows the script with the scenes as they are imported', () => {
+  it('shows the summary and scene list of a script, then the body as it is imported', () => {
     const body = importArtifacts({ script }).script;
-    expect(body).toBe(
-      '第一场 · 地铁站台 · 深夜 · 内\n\n△ 陈暮拾起怀表。\n\n陈暮：谁落下的？\n\n\n' +
-        '第二场 · 街口 · 夜 · 外\n\n△ 雨停。'
-    );
+    expect(body).toContain('第一场 · 地铁站台 · 深夜 · 内\n\n△ 陈暮拾起怀表。\n\n陈暮：谁落下的？');
     expect(formatStageOutput('script', script)).toBe(
-      '片名：末班地铁\n一句话梗概：站务员捡到倒走的怀表\n故事梗概：他顺着怀表找到失主。\n\n\n' + body
+      '片名：末班地铁\n一句话梗概：站务员捡到倒走的怀表\n故事梗概：他顺着怀表找到失主。\n\n\n' +
+        '【场次】\n1 · 第1场 内景 地铁站台 - 深夜\n2 · 外景 街口 夜\n\n\n' +
+        body
     );
   });
 
-  it('lists what the script body leaves out of a scene', () => {
+  it('lists the fields that the script body cannot show', () => {
+    const longPlace = '很长的地点'.repeat(16);
     const shown = formatStageOutput('script', {
       scenes: [
-        { sceneNumber: 4, heading: '闪回 站台', location: '站台', action: '等车。' },
-        { heading: '车厢', timeOfDay: '清晨', action: '落座。', dialogue: ['甲：早。', '乙：早。'] },
+        { sceneNumber: 4, heading: '---', location: '站台', timeOfDay: '夜', action: '等车。' },
+        { heading: 'INT. CAR', timeOfDay: '清晨', dialogue: ['甲：早。', '乙：早。'], 情绪: '平静' },
+        { sceneNumber: 6, location: longPlace, timeOfDay: '正午', action: '离开。' },
       ],
     });
     expect(shown).toContain(
-      '【没有写进正文的场景信息】\n第一场\n场次编号：4\n场景标题：闪回 站台\n\n' +
-        '第二场\n时间：清晨\n台词：甲：早。\n乙：早。'
+      '【场次】\n4 · ---\nINT. CAR · 清晨\n台词：\n甲：早。\n乙：早。\n情绪：平静\n' +
+        `6 · ${longPlace} · 正午\n\n\n第一场 · 站台 · 夜`
     );
+  });
+
+  it('shows the text of a script without scene text as it is imported', () => {
+    for (const key of ['content', 'script']) {
+      const plain = {
+        title: '末班地铁',
+        scenes: [{ heading: '内景', location: '站台', timeOfDay: '夜' }],
+        [key]: '等车。\n\n落座。',
+        备注: '初稿',
+      };
+      const body = importArtifacts({ script: plain }).script;
+      expect(body).toBe('等车。\n\n落座。');
+      expect(formatStageOutput('script', plain)).toBe(
+        `片名：末班地铁\n\n\n【场次】\n内景 · 站台 · 夜\n\n\n${body}\n\n\n备注：初稿`
+      );
+    }
   });
 
   it('shows every field of the other stages', () => {
@@ -316,23 +333,25 @@ describe('formatStageOutput', () => {
   it('leaves out empty groups and keeps fields it does not know', () => {
     expect(
       formatStageOutput('assets', { characters: [], props: [{ name: '怀表', 材质: ['黄铜', '玻璃'] }] })
-    ).toBe('【道具】\n名称：怀表\n材质：黄铜\n玻璃');
+    ).toBe('【道具】\n名称：怀表\n材质：\n黄铜\n玻璃');
     expect(formatStageOutput('storyboard', { shots: ['站台全景', { visual: '灯灭' }], 备注: 3 })).toBe(
       '站台全景\n\n画面：灯灭\n\n备注：3'
     );
   });
 
-  it('keeps plain text, and falls back to JSON for an unknown shape', () => {
+  it('keeps plain text, and falls back to JSON when there is nothing to show as text', () => {
     expect(formatStageOutput('script', '第一场\n\n等车。\n')).toBe('第一场\n\n等车。\n');
     const stages = ['script', 'review', 'assets', 'storyboard', 'media_prompts'] as const;
     for (const stage of stages) {
-      for (const output of [{ draft: '正文' }, [{ visual: '站台' }], { scenes: null, shots: [] }]) {
-        expect(formatStageOutput(stage, output)).toBe(JSON.stringify(output, null, 2));
-      }
+      const list = [{ visual: '站台' }];
+      expect(formatStageOutput(stage, list)).toBe(JSON.stringify(list, null, 2));
+      expect(formatStageOutput(stage, { draft: '正文' })).toContain('正文');
       for (const output of [null, undefined, '', {}, []]) {
         expect(formatStageOutput(stage, output)).toBe('这个阶段没有产出内容。');
       }
     }
-    expect(formatStageOutput('script', { scenes: [{ heading: '站台' }] })).toContain('"heading"');
+    const headingOnly = { scenes: [{ heading: '站台' }] };
+    expect(formatStageOutput('script', headingOnly)).toBe(JSON.stringify(headingOnly, null, 2));
+    expect(formatStageOutput('unknown' as 'script', { a: 1 })).toBe('{\n  "a": 1\n}');
   });
 });

@@ -242,11 +242,14 @@ function showValue(value: unknown): string {
   return isTextList ? value.join('\n').trim() : JSON.stringify(value, null, 2);
 }
 
-/** One line for each filled field, the labelled ones first. */
+/** Each filled field with its label, the labelled ones first. */
 function showFields(item: unknown, labels: Record<string, string> = {}): string {
   if (!isRecord(item)) return showValue(item);
   return Object.keys({ ...labels, ...item })
-    .map((key) => showValue(item[key]) && `${labels[key] ?? key}：${showValue(item[key])}`)
+    .map((key) => {
+      const value = showValue(item[key]);
+      return value && `${labels[key] ?? key}：${value.includes('\n') ? '\n' : ''}${value}`;
+    })
     .filter(Boolean)
     .join('\n');
 }
@@ -254,57 +257,46 @@ function showFields(item: unknown, labels: Record<string, string> = {}): string 
 function showSection(
   title: string,
   items: unknown,
-  showItem: (item: unknown, idx: number) => string
+  showItem: (item: unknown, idx: number) => string,
+  separator = '\n\n'
 ): string {
-  const body = joinText(toList(items).map(showItem), '\n\n');
+  const body = joinText(toList(items).map(showItem), separator);
   return body && `【${title}】\n${body}`;
 }
 
-/** Whether the heading in the script body says this too, as "内景 站台 - 夜" is in "第一场 · 站台 · 夜 · 内". */
-function isInHeading(value: string, heading: string): boolean {
-  return value
-    .split(/[^\p{L}\p{N}]+/u)
-    .map((part) =>
-      part
-        .replace(/^([内外])景$/, '$1')
-        .replace(/^第(\d+)场$/, (_, num) => formatChineseSceneLabel(Number(num)))
-    )
-    .every((part) => heading.includes(part));
+/** The number and heading of a scene as the model wrote them, and what the script body does not show. */
+function showSceneLine(scene: unknown, idx: number, isInBody: boolean): string {
+  if (!isRecord(scene)) return showValue(scene);
+  const { sceneNumber, heading, location, timeOfDay } = scene;
+  // The heading in the body needs a location to show the time, and is cut at 72 characters
+  const isPlaceInBody =
+    isInBody && text(location) && toSceneHeading(scene, idx).length < 72;
+  const line = [showValue(sceneNumber), showValue(heading)];
+  if (!isPlaceInBody) line.push(text(location), text(timeOfDay));
+  const labels = { location: '地点', timeOfDay: '时间', action: '动作', dialogue: '台词' };
+  const rest = Object.entries(scene).filter(
+    ([key, value]) =>
+      !['sceneNumber', 'heading'].includes(key) && !(key in labels && typeof value === 'string')
+  );
+  return joinText([joinText(line, ' · '), showFields(Object.fromEntries(rest), labels)], '\n');
 }
 
-/** The fields of a scene that its text in the script body leaves out. */
-function showSceneRest(scene: unknown, idx: number): string {
-  const heading = toSceneHeading(asRecord(scene), idx);
-  const isInBody = ([key, value]: [string, unknown]) => {
-    if (key === 'sceneNumber') return toNumber(value) === idx + 1;
-    if (typeof value !== 'string') return false;
-    if (key === 'action' || key === 'dialogue') return true;
-    return ['heading', 'location', 'timeOfDay'].includes(key) && isInHeading(value, heading);
-  };
-  const rest = isRecord(scene)
-    ? Object.fromEntries(Object.entries(scene).filter((entry) => !isInBody(entry)))
-    : scene;
-  const fields = showFields(rest, {
-    sceneNumber: '场次编号',
-    heading: '场景标题',
-    location: '地点',
-    timeOfDay: '时间',
-    action: '动作',
-    dialogue: '台词',
-  });
-  return fields && `${formatChineseSceneLabel(idx + 1)}\n${fields}`;
-}
-
-function showScript({ title, logline, synopsis, scenes, ...rest }: JsonRecord): string {
-  if (!hasSceneText({ scenes })) return '';
+function showScript(script: JsonRecord): string {
+  const { title, logline, synopsis, scenes, ...rest } = script;
+  const hasScenesInBody = hasSceneText(script);
+  if (!hasScenesInBody) {
+    const bodyKey = ['content', 'script'].find((key) => text(script[key]));
+    if (!bodyKey) return '';
+    delete rest[bodyKey]; // Shown as the body
+  }
   return joinText(
     [
       showFields(
         { title, logline, synopsis },
         { title: '片名', logline: '一句话梗概', synopsis: '故事梗概' }
       ),
-      toScriptBody({ scenes }),
-      showSection('没有写进正文的场景信息', scenes, showSceneRest),
+      showSection('场次', scenes, (s, idx) => showSceneLine(s, idx, hasScenesInBody), '\n'),
+      toScriptBody(script),
       showFields(rest),
     ],
     '\n\n\n'
@@ -312,15 +304,12 @@ function showScript({ title, logline, synopsis, scenes, ...rest }: JsonRecord): 
 }
 
 function showReview({ score, summary, issues, suggestions, ...rest }: JsonRecord): string {
-  const showPoints = (title: string, points: unknown) => {
-    const lines = toList(points).map(showValue).filter(Boolean);
-    return lines.length > 0 && `【${title}】\n${lines.map((l, i) => `${i + 1}. ${l}`).join('\n')}`;
-  };
+  const showPoint = (point: unknown, idx: number) => showValue(point) && `${idx + 1}. ${showValue(point)}`;
   return joinText(
     [
       showFields({ score, summary }, { score: '评分', summary: '总评' }),
-      showPoints('问题', issues),
-      showPoints('修改建议', suggestions),
+      showSection('问题', issues, showPoint, '\n'),
+      showSection('修改建议', suggestions, showPoint, '\n'),
       showFields(rest),
     ],
     '\n\n'
@@ -345,8 +334,10 @@ function showAssets({ characters, scenes, props, ...rest }: JsonRecord): string 
 function showShot(item: unknown, labels: Record<string, string>): string {
   if (!isRecord(item)) return showValue(item);
   const { shotNumber, sceneNumber, durationSec, ...fields } = item;
-  const showCount = (before: string, value: unknown, after: string) =>
-    showValue(value) && `${before}${showValue(value)}${after}`;
+  const showCount = (before: string, value: unknown, after: string) => {
+    const count = showValue(value);
+    return count && `${before}${count}${after}`;
+  };
   const counts = [
     showCount('镜头 ', shotNumber, ''),
     showCount('第 ', sceneNumber, ' 场'),
@@ -362,29 +353,30 @@ function showShots(shots: unknown, labels: Record<string, string>, rest: JsonRec
 
 const SHOT_LABELS = { camera: '镜头语言', visual: '画面', dialogue: '台词', sound: '声音' };
 
-/** The list or text that a stage cannot do without. Without any of them the shape is unknown. */
-const STAGE_VIEWS: Record<
-  AgentStageId,
-  { keys: string[]; show: (output: JsonRecord) => string }
-> = {
-  script: { keys: ['scenes'], show: showScript },
-  review: { keys: ['score', 'summary', 'issues', 'suggestions'], show: showReview },
-  assets: { keys: ['characters', 'scenes', 'props'], show: showAssets },
-  storyboard: {
-    keys: ['shots'],
-    show: ({ shots, ...rest }) => showShots(shots, SHOT_LABELS, rest),
-  },
-  media_prompts: {
-    keys: ['prompts'],
-    show: ({ prompts, ...rest }) => showShots(prompts, PROMPT_LABELS, rest),
-  },
-};
+function showStage(stage: AgentStageId, output: JsonRecord): string {
+  switch (stage) {
+    case 'script':
+      return showScript(output);
+    case 'review':
+      return showReview(output);
+    case 'assets':
+      return showAssets(output);
+    case 'storyboard': {
+      const { shots, ...rest } = output;
+      return showShots(shots, SHOT_LABELS, rest);
+    }
+    case 'media_prompts': {
+      const { prompts, ...rest } = output;
+      return showShots(prompts, PROMPT_LABELS, rest);
+    }
+    default:
+      return '';
+  }
+}
 
-/** The output of a stage as text for a person: every filled field, or the JSON when the shape is unknown. */
+/** The output of a stage as text for a person: every filled field, or the JSON when it cannot be shown as text. */
 export function formatStageOutput(stage: AgentStageId, output: unknown): string {
   if (!showValue(output)) return '这个阶段没有产出内容。';
   if (typeof output === 'string') return output;
-  const { keys, show } = STAGE_VIEWS[stage];
-  const isKnown = isRecord(output) && keys.some((key) => showValue(output[key]));
-  return (isKnown && show(output)) || JSON.stringify(output, null, 2);
+  return showStage(stage, asRecord(output)) || JSON.stringify(output, null, 2);
 }
