@@ -618,6 +618,28 @@ test("POST /api/media/generate-video + GET /api/media/video-status/:jobId downlo
     assert.ok(fs.existsSync(completed.filePath));
     assert.deepEqual(fs.readFileSync(completed.filePath), fakeMp4);
 
+    const cancelRes = await apiFetch("/api/media/cancel", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ jobId: "job-mock-42" }),
+    });
+    assert.equal(cancelRes.status, 200);
+    assert.deepEqual(await cancelRes.json(), completed);
+    const emptyCancelRes = await apiFetch("/api/media/cancel", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: "{}",
+    });
+    assert.equal(emptyCancelRes.status, 400);
+
+    // An upstream may use slashes in its job ids
+    const slashRes = await apiFetch(
+      `/api/media/video-status/${encodeURIComponent("operations/job 7")}`,
+      { headers: authHeaders() },
+    );
+    assert.equal(slashRes.status, 200);
+    assert.equal((await slashRes.json()).jobId, "operations/job 7");
+
     // Ensure persisted job map does not leak videoKey
     const jobsFile = path.join(dataDir, "generated-media", "video-jobs.json");
     assert.ok(fs.existsSync(jobsFile));

@@ -208,6 +208,7 @@ export function piGenerateImage(payload: {
   provider?: string;
   taskId?: string;
   unitIndex?: number;
+  requestId?: string;
 }): Promise<MediaGenerationRecord> {
   return invoke<MediaGenerationRecord>('pi_generate_image', { payload });
 }
@@ -221,12 +222,20 @@ export function piGenerateVideo(payload: {
   provider?: string;
   taskId?: string;
   unitIndex?: number;
+  requestId?: string;
 }): Promise<VideoJobStatus> {
   return invoke<VideoJobStatus>('pi_generate_video', { payload });
 }
 
 export function piVideoStatus(jobId: string): Promise<VideoJobStatus> {
   return invoke<VideoJobStatus>('pi_video_status', { jobId });
+}
+
+/** Cancel a request that is still running, or a submitted video by its job id. */
+export function piCancelMedia(
+  target: { requestId: string } | { jobId: string }
+): Promise<VideoJobStatus> {
+  return invoke<VideoJobStatus>('pi_cancel_media', target);
 }
 
 export function listMediaGenerations(

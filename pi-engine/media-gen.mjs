@@ -4,10 +4,11 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   createHttpError,
@@ -19,13 +20,18 @@ const IMAGE_TIMEOUT_MS = 120_000;
 const VIDEO_SUBMIT_TIMEOUT_MS = 60_000;
 const VIDEO_POLL_TIMEOUT_MS = 30_000;
 const MEDIA_MODELS_TIMEOUT_MS = 25_000;
+const VIDEO_CANCEL_TIMEOUT_MS = 10_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
+// A new job may not be visible on every upstream node yet, so a 404 only counts as final after this
+const JOB_GONE_AFTER_MS = 10 * 60_000;
 const MAX_MEDIA_BYTES = 200 * 1024 * 1024;
 
 const IMAGE_MODEL_PATTERN =
   /image|flux|dall|imagen|sd|stable|midjourney|jimeng|kolors|cogview|ideogram|recraft|seedream|qwen-image|gpt-image/i;
 const VIDEO_MODEL_PATTERN =
   /video|sora|veo|seedance|kling|runway|luma|minimax|hailuo|wan|vidu|pika|cogvideo|jimeng|pixverse/i;
+
+const SAFE_JOB_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}$/;
 
 const ENDPOINT_SUFFIXES = [
   "/images/generations",
@@ -192,13 +198,24 @@ function normalizeJobStatus(rawStatus) {
   if (["completed", "succeeded", "success", "done", "finished"].includes(s)) {
     return "completed";
   }
-  if (["failed", "error", "cancelled", "canceled", "rejected"].includes(s)) {
+  if (["failed", "error", "rejected"].includes(s)) {
     return "failed";
+  }
+  if (["cancelled", "canceled"].includes(s)) {
+    return "cancelled";
   }
   if (["queued", "pending", "submitted", "created"].includes(s)) {
     return "queued";
   }
   return "processing";
+}
+
+/** The upstream chooses the job id, so it only becomes a file name when it is a plain one. */
+function videoFileName(jobId) {
+  const name = SAFE_JOB_ID_PATTERN.test(jobId)
+    ? jobId
+    : createHash("sha256").update(jobId).digest("hex");
+  return `${name}.mp4`;
 }
 
 function isLocalhostUrl(urlStr) {
@@ -463,6 +480,14 @@ export class MediaGenerator {
     this.videosDir = path.join(this.mediaRoot, "videos");
     this.jobsFilePath = path.join(this.mediaRoot, "video-jobs.json");
     this.jobs = this._loadJobs();
+    this.requests = new Map();
+  }
+
+  /** The abort switch of one generation request. A cancel can get here before the request itself does. */
+  _requestController(requestId) {
+    const controller = this.requests.get(requestId) ?? new AbortController();
+    if (requestId) this.requests.set(requestId, controller);
+    return controller;
   }
 
   _loadJobs() {
@@ -494,6 +519,26 @@ export class MediaGenerator {
     this.jobs.set(job.jobId, job);
     this._persistJobs();
     return { ...job };
+  }
+
+  /** Save what a status query found, unless the job was cancelled while the query was running. */
+  _saveProgress(job) {
+    const stored = this.jobs.get(job.jobId);
+    if (stored?.status !== "cancelled") return this._saveJob(job);
+    if (job.filePath) rmSync(job.filePath, { force: true });
+    return { ...stored };
+  }
+
+  /** Like _saveProgress, but a download that has to be tried again is an error of this status query. */
+  _saveDownload(job) {
+    const saved = this._saveProgress(job);
+    if (saved.downloadPending) throw createHttpError(502, saved.error);
+    return saved;
+  }
+
+  _findJob(jobId) {
+    if (!this.jobs.has(jobId)) this.jobs = this._loadJobs();
+    return this.jobs.get(jobId);
   }
 
   async listModels(payload = {}) {
@@ -620,6 +665,19 @@ export class MediaGenerator {
   }
 
   async generateImage(params = {}) {
+    const { signal } = this._requestController(params.requestId);
+    try {
+      return await this._generateImage(params, signal);
+    } catch (err) {
+      // The upstream may finish and bill an image it was already asked for
+      if (signal.aborted) return { id: randomUUID(), status: "cancelled", remoteCancelled: false };
+      throw err;
+    } finally {
+      this.requests.delete(params.requestId);
+    }
+  }
+
+  async _generateImage(params, cancelSignal) {
     const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
     if (!prompt) {
       throw createHttpError(400, "图像生成 prompt 不能为空。");
@@ -639,6 +697,8 @@ export class MediaGenerator {
       typeof params.style === "string" && params.style.trim()
         ? `${prompt}\nStyle: ${params.style.trim()}`
         : prompt;
+
+    if (cancelSignal.aborted) return { id: randomUUID(), status: "cancelled" };
 
     let imageBuffer;
     let headerContentType = "";
@@ -668,7 +728,7 @@ export class MediaGenerator {
             "x-goog-api-key": apiKey,
           },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+          signal: AbortSignal.any([cancelSignal, AbortSignal.timeout(IMAGE_TIMEOUT_MS)]),
         });
 
         if (!response.ok) {
@@ -720,7 +780,7 @@ export class MediaGenerator {
           method: "POST",
           headers,
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(IMAGE_TIMEOUT_MS),
+          signal: AbortSignal.any([cancelSignal, AbortSignal.timeout(IMAGE_TIMEOUT_MS)]),
         });
 
         if (!response.ok) {
@@ -739,7 +799,7 @@ export class MediaGenerator {
           const downloadUrl = validateHttpUrl(item.url.trim(), "图像下载地址");
           const imgRes = await fetch(downloadUrl, {
             method: "GET",
-            signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+            signal: AbortSignal.any([cancelSignal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]),
           });
           if (!imgRes.ok) {
             throw createHttpError(
@@ -806,15 +866,50 @@ export class MediaGenerator {
       signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     });
     if (!response.ok) {
-      throw createHttpError(
+      const err = createHttpError(
         502,
         `下载生成视频失败：${await parseErrorMessage(response, secrets)}`,
       );
+      err.retryable = response.status >= 500 || [408, 429].includes(response.status);
+      throw err;
     }
     const videoBuffer = await readResponseBuffer(response);
-    const filePath = path.join(this.videosDir, `${jobId}.mp4`);
+    const filePath = path.join(this.videosDir, videoFileName(jobId));
     writeFileAtomic(filePath, videoBuffer, 0o600);
     return filePath;
+  }
+
+  /** Fetch the file of a finished job. After a network or server problem, downloadPending asks for another try. */
+  async _downloadFinishedVideo(job, secrets) {
+    try {
+      const filePath = await this._downloadVideoToFile(job.jobId, job.videoUrl, secrets);
+      return {
+        ...job,
+        status: "completed",
+        filePath,
+        downloadPending: false,
+        error: "",
+        completedAt: Date.now(),
+      };
+    } catch (err) {
+      // Errors of our own carry a status; a failed or timed out fetch does not
+      const retry = !err?.status || Boolean(err.retryable);
+      return {
+        ...job,
+        status: retry ? "processing" : "failed",
+        downloadPending: retry,
+        error: sanitizeSecret(err instanceof Error ? err.message : String(err), secrets),
+      };
+    }
+  }
+
+  async _resolveJobAuth(job) {
+    const cfg = this.authStore.getMediaConfig();
+    const apiKey = await this._resolveApiKeyForMedia(cfg.videoKey, job.provider);
+    return {
+      secrets: [apiKey].filter(Boolean),
+      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    };
   }
 
   _buildStatusUrl(endpoint, remoteJobId, explicitStatusUrl) {
@@ -826,6 +921,16 @@ export class MediaGenerator {
   }
 
   async generateVideo(params = {}) {
+    const { signal } = this._requestController(params.requestId);
+    try {
+      const job = await this._generateVideo(params, signal);
+      return signal.aborted && job.jobId ? await this._cancelJob(job) : job;
+    } finally {
+      this.requests.delete(params.requestId);
+    }
+  }
+
+  async _generateVideo(params, cancelSignal) {
     const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
     if (!prompt) {
       throw createHttpError(400, "视频生成 prompt 不能为空。");
@@ -858,8 +963,11 @@ export class MediaGenerator {
       headers.Authorization = `Bearer ${apiKey}`;
     }
 
+    if (cancelSignal.aborted) return { status: "cancelled" };
+
     let data;
     try {
+      // Not aborted by a cancel: that would leave a paid job running whose id we never learn
       const response = await fetch(endpoint, {
         method: "POST",
         headers,
@@ -916,11 +1024,11 @@ export class MediaGenerator {
     }
 
     const jobId = String(remoteJobId || randomUUID());
-    let status = normalizeJobStatus(
+    const status = normalizeJobStatus(
       data?.status || data?.data?.status || (videoUrl ? "completed" : "queued"),
     );
     const createdAt = Date.now();
-    const job = {
+    let job = {
       jobId,
       remoteJobId: String(remoteJobId || jobId),
       provider,
@@ -948,17 +1056,8 @@ export class MediaGenerator {
       job.unitIndex = params.unitIndex;
     }
 
-    if (status === "completed" && job.videoUrl) {
-      try {
-        job.filePath = await this._downloadVideoToFile(jobId, job.videoUrl, secrets);
-        job.completedAt = Date.now();
-      } catch (err) {
-        job.status = "failed";
-        job.error = sanitizeSecret(
-          err instanceof Error ? err.message : String(err),
-          secrets,
-        );
-      }
+    if (status === "completed" && job.videoUrl && !cancelSignal.aborted) {
+      job = await this._downloadFinishedVideo(job, secrets);
     }
 
     return this._saveJob(job);
@@ -970,33 +1069,31 @@ export class MediaGenerator {
       throw createHttpError(400, "jobId 不能为空。");
     }
 
-    let job = this.jobs.get(cleanId);
+    const job = this._findJob(cleanId);
     if (!job) {
-      this.jobs = this._loadJobs();
-      job = this.jobs.get(cleanId);
-    }
-    if (!job) {
-      throw createHttpError(404, `未找到视频生成任务：${cleanId}`);
+      return { jobId: cleanId, status: "failed", error: "视频任务记录已丢失" };
     }
 
     if (job.status === "completed" && job.filePath && existsSync(job.filePath)) {
       return { ...job };
     }
-    if (job.status === "failed") {
+    if (job.status === "failed" || job.status === "cancelled") {
       return { ...job };
     }
 
-    const cfg = this.authStore.getMediaConfig();
-    const apiKey = await this._resolveApiKeyForMedia(cfg.videoKey, job.provider);
-    const secrets = [apiKey].filter(Boolean);
+    const { secrets, headers } = await this._resolveJobAuth(job);
 
     if (!job.statusUrl) {
-      return { ...job };
-    }
-
-    const headers = {};
-    if (apiKey) {
-      headers.Authorization = `Bearer ${apiKey}`;
+      if (job.status === "completed") return { ...job };
+      if (job.downloadPending) {
+        return this._saveDownload(await this._downloadFinishedVideo(job, secrets));
+      }
+      return this._saveProgress({
+        ...job,
+        status: "failed",
+        error: "上游没有返回任务 ID，无法查询这个视频的进度。",
+        updatedAt: Date.now(),
+      });
     }
 
     let data;
@@ -1007,6 +1104,17 @@ export class MediaGenerator {
         signal: AbortSignal.timeout(VIDEO_POLL_TIMEOUT_MS),
       });
 
+      if (
+        response.status === 410 ||
+        (response.status === 404 && Date.now() - job.createdAt > JOB_GONE_AFTER_MS)
+      ) {
+        return this._saveProgress({
+          ...job,
+          status: "failed",
+          error: "上游已找不到这个视频任务。",
+          updatedAt: Date.now(),
+        });
+      }
       if (!response.ok) {
         throw createHttpError(
           response.status >= 400 && response.status < 600 ? response.status : 502,
@@ -1049,10 +1157,11 @@ export class MediaGenerator {
       data?.message ||
       "";
 
-    const updated = {
+    let updated = {
       ...job,
       status: nextStatus,
       videoUrl: typeof nextVideoUrl === "string" ? nextVideoUrl : "",
+      downloadPending: false,
       updatedAt: Date.now(),
     };
 
@@ -1061,27 +1170,63 @@ export class MediaGenerator {
         upstreamError || "上游视频生成任务失败。",
         secrets,
       );
-      return this._saveJob(updated);
+    } else if (nextStatus === "completed" && updated.videoUrl && !updated.filePath) {
+      updated = await this._downloadFinishedVideo(updated, secrets);
     }
 
-    if (nextStatus === "completed" && updated.videoUrl && !updated.filePath) {
-      try {
-        updated.filePath = await this._downloadVideoToFile(
-          cleanId,
-          updated.videoUrl,
-          secrets,
-        );
-        updated.completedAt = Date.now();
-        updated.error = "";
-      } catch (err) {
-        updated.status = "failed";
-        updated.error = sanitizeSecret(
-          err instanceof Error ? err.message : String(err),
-          secrets,
-        );
+    return this._saveDownload(updated);
+  }
+
+  /**
+   * Cancel a request that is still running (requestId) or a submitted video (jobId).
+   * The local cancel always holds; remoteCancelled says whether the upstream accepted it too.
+   */
+  async cancel({ requestId, jobId } = {}) {
+    const cleanJobId = typeof jobId === "string" ? jobId.trim() : "";
+    if (!cleanJobId) {
+      if (typeof requestId !== "string" || !requestId) {
+        throw createHttpError(400, "requestId 或 jobId 不能为空。");
       }
+      this._requestController(requestId).abort();
+      return { requestId, status: "cancelled" };
     }
 
-    return this._saveJob(updated);
+    const job = this._findJob(cleanJobId);
+    if (!job) {
+      return { jobId: cleanJobId, status: "cancelled", remoteCancelled: false };
+    }
+    if (job.status === "completed" || job.status === "failed") {
+      return { ...job };
+    }
+    return this._cancelJob(job);
+  }
+
+  async _cancelJob(job) {
+    if (job.filePath) rmSync(job.filePath, { force: true });
+    const cancelled = this._saveJob({
+      ...job,
+      status: "cancelled",
+      filePath: "",
+      downloadPending: false,
+      updatedAt: Date.now(),
+    });
+    // A video the upstream has already made cannot be cancelled there any more
+    const finished = job.status === "completed" || job.downloadPending;
+    return { ...cancelled, remoteCancelled: !finished && (await this._cancelUpstream(job)) };
+  }
+
+  async _cancelUpstream(job) {
+    if (!job.statusUrl) return false;
+    try {
+      const { headers } = await this._resolveJobAuth(job);
+      const response = await fetch(validateHttpUrl(job.statusUrl, "视频任务取消地址"), {
+        method: "DELETE",
+        headers,
+        signal: AbortSignal.timeout(VIDEO_CANCEL_TIMEOUT_MS),
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
   }
 }
