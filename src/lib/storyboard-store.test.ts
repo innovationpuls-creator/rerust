@@ -9,7 +9,12 @@ import {
 } from './test-env';
 
 interface SaveUnits {
-  payload: { taskId: string; mode: 'replace' | 'upsert' | 'migrate'; units: SeedanceUnit[] };
+  payload: {
+    taskId: string;
+    mode: 'replace' | 'upsert' | 'migrate';
+    units: SeedanceUnit[];
+    localUpdatedAt?: string | null;
+  };
 }
 
 const LOCAL_KEY = 'cineforge:seedance:';
@@ -19,23 +24,32 @@ let store: typeof import('./storyboard-store');
 /** seedance_units in SQLite: task id to its units by index. A task that is not in here does not exist. */
 let tables: Record<string, Map<number, SeedanceUnit>>;
 
+/** Like save_units in seedance_store.rs, except that stored rows always count as newer than local shots. */
 function writeToTable({ payload: { taskId, mode, units } }: SaveUnits): string {
   const table = tables[taskId];
-  if (!table) return 'taskMissing';
+  if (!table) {
+    if (mode === 'migrate') return 'taskMissing';
+    throw new Error('分镜所属的剧本任务不存在');
+  }
   if (mode === 'migrate' && table.size > 0) return 'keptExisting';
   if (mode === 'replace') table.clear();
   units.forEach((unit) => table.set(unit.unitIndex ?? 0, unit));
   return 'saved';
 }
 
+function readTable(taskId: string): SeedanceUnit[] {
+  const rows = [...(tables[taskId] ?? [])];
+  return rows.sort(([a], [b]) => a - b).map(([, unit]) => unit);
+}
+
 const saveUnits = vi.fn(async (args: SaveUnits) => writeToTable(args));
-const listUnits = vi.fn(async ({ payload }: { payload: { taskId: string } }) => [
-  ...(tables[payload.taskId]?.values() ?? []),
-]);
+const listUnits = vi.fn(async ({ payload }: { payload: { taskId: string } }) =>
+  readTable(payload.taskId)
+);
 
 const savedModes = () => saveUnits.mock.calls.map(([{ payload }]) => payload.mode);
 const prompts = (shots: ShotCardData[]) => shots.map((s) => s.copyArea);
-const storedPrompts = (taskId: string) => [...tables[taskId].values()].map((u) => u.copyArea);
+const storedPrompts = (taskId: string) => readTable(taskId).map((u) => u.copyArea);
 
 function putLocalShots(taskId: string, shots: ShotCardData[]): string {
   const raw = JSON.stringify({ units: shots, updatedAt: '2026-01-01T00:00:00Z' });
@@ -61,6 +75,13 @@ describe('shots saved in localStorage by earlier versions', () => {
 
     expect(savedModes()).toEqual(['migrate', 'upsert']);
     expect(storedPrompts('t1')).toEqual(['提示词 1', '改过']);
+  });
+
+  it('are sent with the time they were saved, so the backend can tell which shots are newer', async () => {
+    putLocalShots('t1', [makeShot(0)]);
+    await store.loadShots('t1');
+
+    expect(saveUnits.mock.calls[0][0].payload.localUpdatedAt).toBe('2026-01-01T00:00:00Z');
   });
 
   it('are kept as a backup once they are in SQLite', async () => {
@@ -174,12 +195,22 @@ describe('loadShots', () => {
 });
 
 describe('stageShots', () => {
-  it('works on the shots as they are after an edit queued before it', async () => {
+  it('reads the shots only after an earlier change is staged, so both changes survive', async () => {
     await store.saveAllShots('t1', [makeShot(0), makeShot(1)]);
-    const edit = store.saveShot('t1', makeShot(0, { copyArea: '改过' }));
-    const staged = await store.stageShots('t1', (current) => [...current, makeShot(2)]);
-    await edit;
-    expect(prompts(staged)).toEqual(['改过', '提示词 2', '提示词 3']);
+    const hold = deferred();
+    listUnits.mockImplementationOnce(async ({ payload }) => {
+      await hold.promise;
+      return readTable(payload.taskId);
+    });
+    const first = store.stageShots('t1', ([, ...rest]) => [
+      makeShot(0, { copyArea: '改过' }),
+      ...rest,
+    ]);
+    const second = store.stageShots('t1', (current) => [...current, makeShot(2)]);
+    await vi.waitFor(() => expect(listUnits).toHaveBeenCalledTimes(1));
+    hold.resolve();
+    await first;
+    expect(prompts(await second)).toEqual(['改过', '提示词 2', '提示词 3']);
 
     await store.flushShots('t1');
     expect(storedPrompts('t1')).toEqual(['改过', '提示词 2', '提示词 3']);

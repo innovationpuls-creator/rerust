@@ -81,10 +81,10 @@ hdiutil create -volname "CineForge" \
 3. **Never hold `Mutex<Connection>` across `.await`**: Scope SQLite locks tightly inside synchronous blocks (e.g., `with_db`) and drop the guard before any async IPC, HTTP, or sidecar call.
 4. **Dual-theme CSS token discipline**: Follow **Stitch Option 3 — Quiet Daylight Editorial Studio** tokens defined in `src/index.css`. Use semantic CSS variables (`--color-paper`, `--color-paper-muted`, `--color-surface`, `--color-border`, `--color-ink`, `--color-ink-muted`, `--color-accent`, status tokens) so both warm paper light and dark editing room themes stay legible. Avoid hardcoding light-only hex colors in views or primitives.
 5. **Tauri JS/Rust minor version alignment**: Keep `@tauri-apps/api`, `@tauri-apps/cli`, and `@tauri-apps/plugin-*` minor versions in `package.json` aligned with the corresponding `tauri` and `tauri-plugin-*` crates in `src-tauri/Cargo.toml`.
-6. **Release version parity**: Keep the version string (`3.4.0`) synchronized across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
+6. **Release version parity**: Keep the version string (`3.4.0`) synchronized across `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
 7. **Human gates**: The agent pipeline must keep its explicit approval step after each stage.
 8. **Script writes go through `script-store.ts`**: Stage and flush edits there; never call `screenplayUpdateStepStructured` or `updateScriptBody` for an edit from a component. The project file is the source of truth, the SQLite task holds a copy.
-9. **Shots go through `storyboard-store.ts` into SQLite**: localStorage only holds shots of earlier versions until they are migrated.
+9. **Shots go through `storyboard-store.ts` into SQLite**: localStorage only holds shots of earlier versions until they are migrated, the backups of those shots, and the theme.
 10. **A cancelled job stays cancelled**: In the sidecar, in SQLite and in the UI. A late answer from the upstream must never bring it back.
 11. **The asset protocol stays limited to videos**: `assetProtocol.scope` in `tauri.conf.json` allows only `$APPDATA/pi-engine/generated-media/videos/*`. Images are shown from the `dataUrl` in SQLite.
 

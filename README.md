@@ -75,43 +75,26 @@
 - **Rust** stable（含 `clippy`）
 - **macOS**：桌面端只在 macOS 上检查和验证
 
-### 安装、开发与构建
+### 安装并启动
 
 ```bash
-# 1. 安装前端依赖
-npm install
+npm install                              # 前端依赖
+(cd pi-engine && npm install)            # 侧车依赖
+npm run dev                              # 启动桌面应用（开发模式）
+```
 
-# 2. 安装 Pi Engine 侧车依赖
-cd pi-engine && npm install && cd ..
+### 测试与构建
 
-# 3. 启动完整桌面开发模式（Vite + Rust + Pi Sidecar）
-npm run dev
-
-# 4. 仅构建前端静态产物（tsc --noEmit && vite build）
-npm run build:web
-
-# 5. 构建桌面生产安装包
-npm run build
-
-# 6. 运行前端单元测试
-npm test
-
-# 7. 运行 Pi Engine 单元测试
-(cd pi-engine && node --test)
-
-# 8. 运行 Rust 静态检查与单元测试
+```bash
+npm test                                 # 前端单元测试
+(cd pi-engine && node --test)            # 侧车单元测试
 (cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test)
+
+npm run build:web                        # 只做类型检查并构建前端
+npm run build                            # 构建桌面安装包
 ```
 
-### macOS `.dmg` 打包说明
-
-使用 `npm run build` 构建 `.app` 后，如需要手动封装或重新生成压缩镜像，可使用系统自带的 `hdiutil`：
-
-```bash
-hdiutil create -volname "CineForge" \
-  -srcfolder src-tauri/target/release/bundle/macos/CineForge.app \
-  -ov -format UDZO CineForge-3.4.0.dmg
-```
+手动封装 `.dmg` 的命令见 [CLAUDE.md](./CLAUDE.md#macos-dmg-packaging-note)。
 
 ## 键盘快捷键
 
@@ -130,38 +113,14 @@ macOS 用 `⌘`，其他系统用 `Ctrl`。
 
 ## 目录结构
 
-```text
-.
-├── .github/workflows/ci.yml   # 三项 CI：pi-engine、frontend、rust-tauri
-├── src/                       # React 前端
-│   ├── App.tsx                # 工作台外壳：状态、快捷键、各流程的编排
-│   ├── index.css              # 双主题设计令牌
-│   ├── components/            # 开始页、工作台、总览、抽屉、弹窗与分镜卡片
-│   ├── lib/                   # 不含 React 的逻辑，单元测试放在同名 .test.ts 里
-│   │   ├── tauri.ts           # 全部 Tauri 命令的封装
-│   │   ├── script-store.ts    # 剧本保存队列
-│   │   └── storyboard-store.ts# 分镜保存队列，以及旧版本地分镜的迁移
-│   └── types/                 # 前端共用类型
-├── pi-engine/                 # Node 侧车：模型、OAuth、Agent 管线、图视生成
-│   ├── server.mjs             # 127.0.0.1 HTTP/SSE 入口
-│   └── test/                  # node --test 单元测试
-├── src-tauri/                 # Tauri 2 / Rust 后端
-│   ├── tauri.conf.json        # 窗口、打包与资源
-│   ├── capabilities/          # 前端可用的 Tauri 权限
-│   └── src/
-│       ├── lib.rs             # 命令注册与生命周期
-│       ├── pi_sidecar.rs      # 侧车进程的启动、鉴权、转发与关闭
-│       ├── db/                # SQLite 表结构、读写与归档
-│       └── services/          # 项目文件存取与各业务服务
-├── dist/                      # 随版本提交的前端构建产物
-├── CLAUDE.md                  # 工程协作指南
-└── README.md
-```
+| 目录 | 内容 |
+|------|------|
+| `src/` | React 前端 |
+| `pi-engine/` | Node 侧车：模型、登录、Agent 管线、图视生成 |
+| `src-tauri/` | Tauri 2 / Rust 后端与 SQLite |
+| `dist/` | 随版本提交的前端构建产物 |
 
-## 版本与 CI
-
-- 当前版本：**v3.4.0**（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 保持一致）。
-- GitHub Actions CI（[`.github/workflows/ci.yml`](./.github/workflows/ci.yml)）在推送到 `master` 及 `pull_request` 时并行执行 `pi-engine` 测试、前端单元测试与类型检查和构建、macOS Rust `clippy` 与单元测试。
+详细目录、工程约定、需要同步的版本号文件和 CI 检查都在 [CLAUDE.md](./CLAUDE.md)。
 
 ## License
 

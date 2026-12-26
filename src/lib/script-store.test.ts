@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScreenplayProject, ScreenplayVersion } from '../types/cineforge';
 import type { ScriptEdit } from './script-store';
-import { deferred, setUpDesktop, tearDownDesktop } from './test-env';
+import { deferred, makeShot, setUpDesktop, tearDownDesktop } from './test-env';
 
 interface StepWrite {
   payload: {
@@ -67,6 +67,7 @@ const copyToTask = vi.fn(async ({ taskId, newBody }: { taskId: string; newBody: 
   taskScripts[taskId] = newBody;
   return true;
 });
+const saveShots = vi.fn(async () => 'saved');
 const readArchive = vi.fn(async ({ projectId }: { projectId: string }) => ({
   script: activeText(files[projectId]),
 }));
@@ -99,6 +100,7 @@ beforeEach(async () => {
     screenplay_get_project: getProject,
     screenplay_delete_project: removeProject,
     update_script_body: copyToTask,
+    seedance_save_units: saveShots,
     export_project_archive: readArchive,
   });
   store = await import('./script-store');
@@ -181,6 +183,15 @@ describe('flushScript', () => {
     expect(activeText(files.p1)).toBe('改写后又改');
   });
 
+  it('still creates the version of a labelled edit that is typed over before its write', async () => {
+    store.stageScript(edit('改写', { versionLabel: 'AI 改写' }));
+    store.stageScript(edit('改写后又改'));
+    await store.flushScript('p1');
+
+    expect(writeStep.mock.calls[0][0].payload.label).toBe('AI 改写');
+    expect(files.p1.steps[5].versions.map((v) => v.output)).toEqual(['旧稿', '改写后又改']);
+  });
+
   it('is not blocked by another project that cannot be saved', async () => {
     writeStep.mockRejectedValueOnce(new Error('磁盘已满'));
     store.stageScript(edit('甲'));
@@ -220,6 +231,20 @@ describe('exportProject', () => {
 
     await expect(store.exportProject('p1', 't1')).rejects.toThrow('数据库被占用');
     expect(readArchive).not.toHaveBeenCalled();
+  });
+
+  it('saves unsaved shots first, and reads no archive while that fails', async () => {
+    const { saveShot } = await import('./storyboard-store');
+    const error = new Error('数据库被占用');
+    saveShots.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await expect(saveShot('t1', makeShot(0))).rejects.toThrow();
+
+    await expect(store.exportProject('p1', 't1')).rejects.toThrow('数据库被占用');
+    expect(readArchive).not.toHaveBeenCalled();
+
+    await store.exportProject('p1', 't1');
+    expect(saveShots).toHaveBeenCalledTimes(3);
+    expect(readArchive).toHaveBeenCalledTimes(1);
   });
 
   it('still exports a project whose task no longer exists, and says so', async () => {

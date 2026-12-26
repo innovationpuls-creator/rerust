@@ -17,14 +17,16 @@ function importArtifacts(artifacts: AgentRunArtifacts) {
     genres: ['悬疑', '温情'],
     artifacts,
   }) as {
-    scriptTask: { genre: string };
-    scriptOutputs: Array<{ scriptBody: string }>;
+    scriptTask: { genre: string; reviewScore: number | null; reviewStatus: string | null };
+    scriptOutputs: Array<{ scriptBody: string; reviewJson: string | null }>;
     assets: AssetRecord[];
     seedanceUnits: SeedanceUnit[];
   };
-  const script = archive.scriptOutputs[0].scriptBody;
+  const { genre, reviewScore, reviewStatus } = archive.scriptTask;
+  const { scriptBody: script, reviewJson } = archive.scriptOutputs[0];
   return {
-    genre: archive.scriptTask.genre,
+    genre,
+    review: { reviewScore, reviewStatus, reviewJson },
     script,
     scenes: parseScreenplayScenes(script),
     bible: parseAssetRecordsToBible(archive.assets),
@@ -128,6 +130,31 @@ describe('buildArchiveFromAgentArtifacts', () => {
       matchShotsToScene(scene, scenes.length, shots).map((s) => s.unitIndex)
     );
     expect(shotsPerScene).toEqual([[0], [1]]);
+  });
+
+  it('keeps the review with its score', () => {
+    const review = { score: 91, summary: '节奏紧凑', issues: [], suggestions: ['收紧结尾'] };
+    expect(importArtifacts({ review }).review).toEqual({
+      reviewScore: 91,
+      reviewStatus: 'reviewed',
+      reviewJson: JSON.stringify(review),
+    });
+  });
+
+  it('reads place and time from the heading of a scene without a location', () => {
+    const { scenes } = importArtifacts({
+      script: { scenes: [{ heading: '第一场 · 旧书店 · 夜 · 内', action: '翻书。' }] },
+    });
+    expect(scenes).toMatchObject([
+      {
+        heading: '第一场 · 旧书店 · 夜 · 内',
+        label: '第一场',
+        location: '旧书店',
+        timeOfDay: '夜',
+        intExt: '内',
+        body: '翻书。',
+      },
+    ]);
   });
 
   it('links a shot by scene number, also when it is text, and leaves it unlinked without one', () => {
