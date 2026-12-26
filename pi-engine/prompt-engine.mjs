@@ -268,6 +268,7 @@ export function buildAgentStageUserPrompt(stage, context = {}) {
     if (artifacts.script && attempt > 1) {
       parts.push(
         `上一版本剧本（第 ${attempt - 1} 次）：\n${formatArtifact(artifacts.script)}`,
+        "必须返回完整剧本：即使只修改其中几场，scenes 也要包含全部场次，未修改的场次原样保留；sceneNumber 从 1 开始连续编号，删减场次后同样重新编号。",
       );
     }
     if (reworkFeedback) {

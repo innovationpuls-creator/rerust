@@ -1963,7 +1963,7 @@ export function PiControlModal({
                 <kbd className="rounded border border-[var(--color-border-strong)] bg-[var(--color-surface)] px-1.5 py-[1px] font-mono-tabular text-[10.5px] text-[var(--color-ink)]">
                   Esc
                 </kbd>{' '}
-                关闭 · 所有凭据加密或隔离保存于本机应用目录
+                关闭 · 凭据只保存在本机的应用目录，仅当前系统用户可读
               </span>
               <div className="flex items-center gap-2">
                 {section === 'media' ? (

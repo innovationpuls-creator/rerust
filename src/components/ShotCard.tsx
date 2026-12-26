@@ -157,13 +157,13 @@ export function ShotCard({
             )}
           </DarkroomMediaFrame>
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-b from-[var(--color-paper-muted)]/60 to-[var(--color-paper-muted)]/95 px-4 text-center">
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-gradient-to-b from-[var(--color-paper-muted)]/60 to-[var(--color-paper-muted)]/95 px-4 pb-3 pt-9 text-center">
             {generatingImage || generatingVideo ? (
               progress
             ) : (
               <>
                 <Film className="h-5 w-5 text-[var(--color-ink-muted)]/45" />
-                <p className="max-w-[260px] text-[12px] leading-relaxed text-[var(--color-ink-muted)]">
+                <p className="line-clamp-2 max-w-[260px] text-[12px] leading-relaxed text-[var(--color-ink-muted)]">
                   {shot.summary || '尚未生成画面，可直接生成首帧或视频'}
                 </p>
                 <div className="flex flex-wrap items-center justify-center gap-2">
