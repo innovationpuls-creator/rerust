@@ -23,6 +23,7 @@ import { EditorialButton, StatusPill } from './EditorialPrimitives';
 import { DIRECTOR_EASE, DRAWER_VARIANTS, FilmSprocketPulse } from '../lib/motion';
 import { formatTokens, streamPiGeneration, type StreamPiHandle } from '../lib/pi';
 import { buildStepWorkshopPrompts } from '../lib/prompt-engine';
+import { saveThen, withUnsavedEdits, type ScriptEdit } from '../lib/script-store';
 import {
   piGetContext,
   piSaveContext,
@@ -30,7 +31,6 @@ import {
   screenplayGetCachedSelfcheck,
   screenplayListVersions,
   screenplayRestoreVersion,
-  screenplayUpdateStepStructured,
 } from '../lib/tauri';
 import type {
   PiContext,
@@ -44,7 +44,11 @@ export interface ScriptArchiveDrawerProps {
   open: boolean;
   onClose: () => void;
   project: ScreenplayProject | null;
-  onRefreshProject: () => Promise<void>;
+  saveStatus: 'idle' | 'saving' | 'saved' | 'failed';
+  /** Resolves to false when something is still unsaved. It is kept and shown as unsaved. */
+  onSaveScript: (edit: ScriptEdit) => Promise<boolean>;
+  /** Resolves to false, after telling the user, when the project could not be read. */
+  onRefreshProject: () => Promise<boolean>;
   activeProvider: string | null;
   activeModel: string | null;
   thinkingLevel: ThinkingLevel;
@@ -211,6 +215,8 @@ export function ScriptArchiveDrawer({
   open,
   onClose,
   project,
+  saveStatus,
+  onSaveScript,
   onRefreshProject,
   activeProvider,
   activeModel,
@@ -227,8 +233,6 @@ export function ScriptArchiveDrawer({
 }: ScriptArchiveDrawerProps) {
   const [activeStep, setActiveStep] = useState<number>(1);
   const [drafts, setDrafts] = useState<Record<number, string>>({});
-  const [dirtySteps, setDirtySteps] = useState<Record<number, boolean>>({});
-  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved');
   const [approving, setApproving] = useState(false);
 
   // Pi streaming state
@@ -250,14 +254,7 @@ export function ScriptArchiveDrawer({
   const [selfcheckOpen, setSelfcheckOpen] = useState(true);
   const [selfcheckItems, setSelfcheckItems] = useState<unknown[]>([]);
 
-  const autosaveTimerRef = useRef<number | null>(null);
   const prevProjectIdRef = useRef<string | null>(null);
-  const dirtyStepsRef = useRef<Record<number, boolean>>({});
-  const wasOpenRef = useRef(false);
-
-  useEffect(() => {
-    dirtyStepsRef.current = dirtySteps;
-  }, [dirtySteps]);
 
   const currentStepDef = SCREENPLAY_STEPS[activeStep - 1] ?? SCREENPLAY_STEPS[0];
   const currentContent = drafts[activeStep] ?? '';
@@ -267,65 +264,35 @@ export function ScriptArchiveDrawer({
   );
   const isStepDone = project?.doneSteps?.includes(activeStep) ?? false;
 
-  // Sync drafts from project without clobbering locally dirty steps of the same project
+  // Show the project's latest text, unsaved edits included
   useEffect(() => {
-    const pid = project?.projectId ?? null;
-    const isNewProject = pid !== prevProjectIdRef.current;
-    const justOpened = open && !wasOpenRef.current;
-    wasOpenRef.current = open;
-
+    const isNewProject = (project?.projectId ?? null) !== prevProjectIdRef.current;
+    prevProjectIdRef.current = project?.projectId ?? null;
     if (!project) {
-      prevProjectIdRef.current = null;
-      dirtyStepsRef.current = {};
       setDrafts({});
-      setDirtySteps({});
-      setSaveState('saved');
       return;
     }
+    if (!open && !isNewProject) return;
+
+    const latest = withUnsavedEdits(project);
+    const next: Record<number, string> = {};
+    for (let i = 1; i <= 8; i++) {
+      next[i] = extractStepText(latest, i);
+    }
+    if (!next[5] && project.init?.importedScript) {
+      next[5] = project.init.importedScript;
+    }
+    setDrafts(next);
 
     if (isNewProject) {
-      prevProjectIdRef.current = pid;
-      dirtyStepsRef.current = {};
-      const next: Record<number, string> = {};
-      for (let i = 1; i <= 8; i++) {
-        next[i] = extractStepText(project, i);
-      }
-      if (!next[5] && project.init?.importedScript) {
-        next[5] = project.init.importedScript;
-      }
-      setDrafts(next);
-      setDirtySteps({});
-      setSaveState('saved');
-      const target = Math.min(8, Math.max(1, project.currentStep || 1));
-      setActiveStep(target);
+      setActiveStep(Math.min(8, Math.max(1, project.currentStep || 1)));
       setThinkingText('');
       setStreamDurationSec(null);
       setInstruction('');
-      return;
-    }
-
-    if (justOpened || Object.keys(dirtyStepsRef.current).length === 0) {
-      setDrafts((prev) => {
-        const next: Record<number, string> = { ...prev };
-        for (let i = 1; i <= 8; i++) {
-          if (!dirtyStepsRef.current[i]) {
-            next[i] = extractStepText(project, i);
-          }
-        }
-        return next;
-      });
     }
   }, [project, open]);
 
-  // Global Escape handler
-  useEffect(() => {
-    if (!open) return;
-    const onEsc = () => onClose();
-    window.addEventListener('cineforge:escape', onEsc);
-    return () => window.removeEventListener('cineforge:escape', onEsc);
-  }, [open, onClose]);
-
-  // Cleanup timer & stream when drawer closes or unmounts
+  // Cleanup stream when drawer closes or unmounts
   useEffect(() => {
     if (!open && streamHandleRef.current) {
       void streamHandleRef.current.abort();
@@ -334,7 +301,6 @@ export function ScriptArchiveDrawer({
 
   useEffect(() => {
     return () => {
-      if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
       if (streamHandleRef.current) {
         void streamHandleRef.current.abort();
       }
@@ -396,70 +362,33 @@ export function ScriptArchiveDrawer({
     }
   }, [open, versionsOpen, project, activeStep, loadVersions]);
 
-  const persistStep = useCallback(
-    async (
-      pid: string,
-      stepNum: number,
-      text: string,
-      opts?: { createVersion?: boolean; label?: string; refresh?: boolean }
-    ): Promise<boolean> => {
-      setSaveState('saving');
-      try {
-        const res = await screenplayUpdateStepStructured({
-          projectId: pid,
-          stepNumber: stepNum,
-          structured: {
-            content: text,
-            title: SCREENPLAY_STEPS[stepNum - 1]?.label ?? `步骤 ${stepNum}`,
-            updatedAt: new Date().toISOString(),
-          },
-          createVersion: opts?.createVersion,
-          label: opts?.label,
-        });
-        if (res && res.success === false) {
-          setSaveState('dirty');
-          onToast('保存失败，请重试', 'error');
-          return false;
-        }
-        setDirtySteps((prev) => {
-          const next = { ...prev };
-          delete next[stepNum];
-          return next;
-        });
-        setSaveState('saved');
-        if (opts?.refresh) {
-          await onRefreshProject();
-        }
-        return true;
-      } catch {
-        setSaveState('dirty');
-        onToast('保存失败，请重试', 'error');
-        return false;
-      }
-    },
-    [onRefreshProject, onToast]
-  );
+  // Always closes: failed saves stay unsaved in the main view, and the user is told when the refresh fails
+  const handleClose = useCallback(async () => {
+    await onRefreshProject();
+    onClose();
+  }, [onClose, onRefreshProject]);
+
+  // Global Escape handler
+  useEffect(() => {
+    if (!open) return;
+    const onEsc = () => void handleClose();
+    window.addEventListener('cineforge:escape', onEsc);
+    return () => window.removeEventListener('cineforge:escape', onEsc);
+  }, [open, handleClose]);
+
+  const saveStep = (projectId: string, text: string, versionLabel?: string) =>
+    onSaveScript({ projectId, taskId: null, stepNumber: activeStep, text, versionLabel });
 
   const handleContentChange = (nextValue: string) => {
     setDrafts((prev) => ({ ...prev, [activeStep]: nextValue }));
-    setDirtySteps((prev) => ({ ...prev, [activeStep]: true }));
-    setSaveState('dirty');
-    if (!project) return;
-    if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
-    const pid = project.projectId;
-    const stepNum = activeStep;
-    autosaveTimerRef.current = window.setTimeout(() => {
-      void persistStep(pid, stepNum, nextValue);
-    }, 650);
+    if (project) void saveStep(project.projectId, nextValue);
   };
 
   const handleManualSave = async () => {
     if (!project) return;
-    if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
-    const ok = await persistStep(project.projectId, activeStep, currentContent, {
-      refresh: true,
-    });
-    if (ok) {
+    if (!(await saveStep(project.projectId, currentContent))) {
+      onToast('保存失败，请重试', 'error');
+    } else if (await onRefreshProject()) {
       onToast(`已保存「${currentStepDef.code} ${currentStepDef.label}」`, 'ok');
     }
   };
@@ -468,17 +397,11 @@ export function ScriptArchiveDrawer({
     if (!project) return;
     setApproving(true);
     try {
-      if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
-      if (dirtySteps[activeStep] && currentContent.trim()) {
-        const saved = await persistStep(project.projectId, activeStep, currentContent);
-        if (!saved) return;
-      }
+      const { projectId } = project;
       const nextStep = Math.min(8, activeStep + 1);
-      await screenplayApproveStep({
-        projectId: project.projectId,
-        stepNumber: activeStep,
-        nextStep,
-      });
+      await saveThen(projectId, () =>
+        screenplayApproveStep({ projectId, stepNumber: activeStep, nextStep })
+      );
       await onRefreshProject();
       if (activeStep < 8) {
         setActiveStep(nextStep);
@@ -500,16 +423,10 @@ export function ScriptArchiveDrawer({
     if (!project) return;
     setRestoringVersionId(versionId);
     try {
-      await screenplayRestoreVersion({
-        projectId: project.projectId,
-        stepNumber: activeStep,
-        versionId,
-      });
-      setDirtySteps((prev) => {
-        const next = { ...prev };
-        delete next[activeStep];
-        return next;
-      });
+      const { projectId } = project;
+      await saveThen(projectId, () =>
+        screenplayRestoreVersion({ projectId, stepNumber: activeStep, versionId })
+      );
       await onRefreshProject();
       await loadVersions(project.projectId, activeStep);
       onToast('已恢复所选历史版本', 'ok');
@@ -590,6 +507,7 @@ export function ScriptArchiveDrawer({
       const durationSec = (Date.now() - streamStartRef.current) / 1000;
       setStreamDurationSec(durationSec);
       const finalText = result.text || '';
+      let saved = true;
 
       if (result.thinking) {
         setThinkingText(result.thinking);
@@ -600,14 +518,12 @@ export function ScriptArchiveDrawer({
           mode === 'continue' && baseContent
             ? `${baseContent.replace(/\s+$/, '')}\n\n${finalText.replace(/^\s+/, '')}`
             : finalText;
-        setDrafts((prev) => ({ ...prev, [activeStep]: merged }));
-        await persistStep(project.projectId, activeStep, merged, {
-          createVersion: true,
-          label: `${activeModel || 'AI'} · ${new Date().toLocaleTimeString('zh-CN', {
-            hour12: false,
-          })}`,
-          refresh: true,
-        });
+        if (prevProjectIdRef.current === project.projectId) {
+          setDrafts((prev) => ({ ...prev, [activeStep]: merged }));
+        }
+        const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+        saved = await saveStep(project.projectId, merged, `${activeModel || 'AI'} · ${time}`);
+        await onRefreshProject();
         if (mode === 'instruct') setInstruction('');
         if (versionsOpen) {
           void loadVersions(project.projectId, activeStep);
@@ -629,7 +545,8 @@ export function ScriptArchiveDrawer({
       if (result.status === 'aborted') {
         onToast('已中断当前生成', 'info');
       } else if (finalText.trim()) {
-        onToast('已生成新版本并保存至档案', 'ok');
+        if (saved) onToast('已生成新版本并保存至档案', 'ok');
+        else onToast('已生成新版本，但还没有保存成功', 'error');
       } else {
         onToast('模型返回了空内容，请重试', 'warn');
       }
@@ -659,7 +576,7 @@ export function ScriptArchiveDrawer({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.2, ease: DIRECTOR_EASE }}
-            onClick={onClose}
+            onClick={() => void handleClose()}
             className="absolute inset-0 bg-black/30 backdrop-blur-[2px]"
           />
 
@@ -681,9 +598,9 @@ export function ScriptArchiveDrawer({
                   {project?.init?.duration ? (
                     <StatusPill tone="neutral">{project.init.duration}</StatusPill>
                   ) : null}
-                  {saveState === 'saving' ? (
+                  {saveStatus === 'saving' ? (
                     <StatusPill tone="warn">保存中…</StatusPill>
-                  ) : saveState === 'dirty' ? (
+                  ) : saveStatus === 'failed' ? (
                     <StatusPill tone="accent">未保存</StatusPill>
                   ) : project ? (
                     <StatusPill tone="ok">已归档</StatusPill>
@@ -698,7 +615,7 @@ export function ScriptArchiveDrawer({
 
               <button
                 type="button"
-                onClick={onClose}
+                onClick={() => void handleClose()}
                 aria-label="关闭历史与草稿"
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-paper-muted)] hover:text-[var(--color-ink)] cursor-pointer"
               >
@@ -850,7 +767,7 @@ export function ScriptArchiveDrawer({
                       <EditorialButton
                         variant="secondary"
                         size="sm"
-                        disabled={!dirtySteps[activeStep] || isStreaming}
+                        disabled={saveStatus !== 'failed' || isStreaming}
                         icon={<Save className="h-3.5 w-3.5" />}
                         onClick={() => void handleManualSave()}
                       >

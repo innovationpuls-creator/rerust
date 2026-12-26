@@ -280,6 +280,11 @@ export function ShotCard({
               </>
             )}
           </button>
+          {expanded && shot.noteArea.trim() && (
+            <p className="mt-1.5 whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--color-ink-muted)]">
+              {shot.noteArea}
+            </p>
+          )}
         </div>
       </div>
     </motion.article>

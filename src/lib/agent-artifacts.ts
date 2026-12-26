@@ -80,18 +80,63 @@ function toAssetRecords(
     .map(([assetType, items]) => ({ assetType, assetDataJson: JSON.stringify(items) }));
 }
 
-function toSeedanceUnits(artifacts: AgentRunArtifacts): SeedanceUnit[] {
-  const { script, storyboard } = artifacts;
-  if (typeof storyboard === 'string') {
-    return storyboard.trim()
-      ? [{ unitIndex: 0, durationSec: 10, copyArea: storyboard, status: 'completed' }]
-      : [];
-  }
-  // Missing numbers parse to NaN, which indexOf never matches
-  const toNumber = (value: unknown) => parseInt(String(value), 10);
-  const sceneNumbers = asRecords(asRecord(script).scenes).map((s) => toNumber(s.sceneNumber));
+// Missing numbers parse to NaN, which indexOf never matches
+function toNumber(value: unknown): number {
+  return parseInt(String(value), 10);
+}
 
-  return asRecords(asRecord(storyboard).shots).map((shot, idx) => {
+function toPromptNote(prompt: JsonRecord): string {
+  const line = (label: string, value: unknown) => text(value) && `${label}：${text(value)}`;
+  return joinText(
+    [
+      line('画面提示词', prompt.imagePrompt),
+      line('视频提示词', prompt.videoPrompt),
+      line('负面提示词', prompt.negativePrompt),
+      line('画幅', prompt.aspectRatio),
+    ],
+    '\n'
+  );
+}
+
+/** The media prompts of each shot, as text for its note. */
+function toShotNotes(shots: JsonRecord[], artifact: AgentRunArtifacts['mediaPrompts']): string[] {
+  if (typeof artifact === 'string') return [text(artifact)];
+  const prompts = asRecords(asRecord(artifact).prompts);
+  const shotNumbers = shots.map((s) => toNumber(s.shotNumber));
+  // Numbers that repeat, for example because they restart in every scene, cannot tell shots apart
+  const isNumbered = new Set(shotNumbers).size === shots.length;
+  return shots.map((_, idx) => {
+    const byNumber = prompts.find((p) => toNumber(p.shotNumber) === shotNumbers[idx]);
+    if (isNumbered && byNumber) return toPromptNote(byNumber);
+    const byOrder = asRecord(prompts[idx]);
+    const isOtherShots = isNumbered && shotNumbers.indexOf(toNumber(byOrder.shotNumber)) >= 0;
+    return isOtherShots ? '' : toPromptNote(byOrder);
+  });
+}
+
+function toSeedanceUnits(artifacts: AgentRunArtifacts): SeedanceUnit[] {
+  const { script, storyboard, mediaPrompts } = artifacts;
+  if (typeof storyboard === 'string') {
+    if (!storyboard.trim()) return [];
+    const note =
+      typeof mediaPrompts === 'string'
+        ? text(mediaPrompts)
+        : asRecords(asRecord(mediaPrompts).prompts).map(toPromptNote).join('\n\n');
+    return [
+      {
+        unitIndex: 0,
+        durationSec: 10,
+        copyArea: storyboard,
+        noteAreaJson: note ? JSON.stringify({ note }) : undefined,
+        status: 'completed',
+      },
+    ];
+  }
+  const sceneNumbers = asRecords(asRecord(script).scenes).map((s) => toNumber(s.sceneNumber));
+  const shots = asRecords(asRecord(storyboard).shots);
+  const notes = toShotNotes(shots, mediaPrompts);
+
+  return shots.map((shot, idx) => {
     const visual = text(shot.visual);
     const dialogue = text(shot.dialogue);
     const sound = text(shot.sound);
@@ -111,6 +156,7 @@ function toSeedanceUnits(artifacts: AgentRunArtifacts): SeedanceUnit[] {
       noteAreaJson: JSON.stringify({
         title: `镜头 ${idx + 1}`,
         summary: visual,
+        note: notes[idx] || undefined,
         sceneIndex: sceneIndex >= 0 ? sceneIndex : undefined,
       }),
       status: 'completed',
@@ -166,14 +212,6 @@ export function buildArchiveFromAgentArtifacts(params: {
           }
         : null,
     seedanceUnits,
-    promptOutput: artifacts.mediaPrompts
-      ? {
-          outputJson:
-            typeof artifacts.mediaPrompts === 'string'
-              ? artifacts.mediaPrompts
-              : JSON.stringify(artifacts.mediaPrompts),
-        }
-      : null,
     mediaGenerations: [],
   };
 }

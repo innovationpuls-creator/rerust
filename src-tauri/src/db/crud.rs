@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use uuid::Uuid;
 
+use crate::services::screenplay::extract_script_from_steps;
+use crate::services::screenplay_store;
+
 fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
@@ -532,28 +535,46 @@ pub fn save_script_generation(
     }
 }
 
-pub fn update_script_body(conn: &Connection, task_id: &str, new_body: &str) {
-    let output_id: Option<String> = conn
-        .query_row(
-            "SELECT id FROM script_outputs WHERE task_id = ?1 ORDER BY created_at DESC LIMIT 1",
-            params![task_id],
-            |row| row.get(0),
-        )
-        .ok();
-    if let Some(ref oid) = output_id {
-        if let Err(e) = conn.execute(
-            "UPDATE script_outputs SET script_body = ?1, plot_outline = ?1 WHERE id = ?2",
-            params![new_body, oid],
-        ) {
-            log::error!("update_script_body output update failed for {}: {}", task_id, e);
+/// Save the latest script text of a task. Returns false when the task does not exist.
+/// `raw_response` keeps what the model originally returned.
+pub fn update_script_body(conn: &Connection, task_id: &str, new_body: &str) -> Result<bool, String> {
+    let t = now();
+    (|| -> rusqlite::Result<bool> {
+        let tx = conn.unchecked_transaction()?;
+        let tasks = tx.execute(
+            "UPDATE script_tasks SET updated_at = ?1 WHERE id = ?2",
+            params![t, task_id],
+        )?;
+        if tasks == 0 {
+            return Ok(false);
         }
+        write_newest_script_body(&tx, task_id, new_body, &t)?;
+        tx.commit()?;
+        Ok(true)
+    })()
+    .map_err(|e| format!("保存剧本失败：{}", e))
+}
+
+/// Set the text of a task's newest output, or add its first one.
+fn write_newest_script_body(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    body: &str,
+    created_at: &str,
+) -> rusqlite::Result<()> {
+    let outputs = tx.execute(
+        "UPDATE script_outputs SET script_body = ?1, plot_outline = ?1
+         WHERE id = (SELECT id FROM script_outputs WHERE task_id = ?2 ORDER BY created_at DESC LIMIT 1)",
+        params![body, task_id],
+    )?;
+    if outputs == 0 {
+        tx.execute(
+            "INSERT INTO script_outputs (id, task_id, characters_json, plot_outline, script_body, created_at)
+             VALUES (?1, ?2, '[]', ?3, ?3, ?4)",
+            params![uuid(), task_id, body, created_at],
+        )?;
     }
-    if let Err(e) = conn.execute(
-        "UPDATE script_tasks SET updated_at = ?1 WHERE id = ?2",
-        params![now(), task_id],
-    ) {
-        log::error!("update_script_body task update failed for {}: {}", task_id, e);
-    }
+    Ok(())
 }
 
 // ── Import Existing Script ──
@@ -3013,30 +3034,31 @@ pub fn list_media_generations(
     let clean_kind = kind.map(str::trim).filter(|s| !s.is_empty());
     let clean_task_id = task_id.map(str::trim).filter(|s| !s.is_empty());
 
-    let sql = "SELECT id, kind, task_id, unit_index, prompt, model, provider, status,
-                      job_id, file_path, data_url, video_url, mime_type, error_message,
-                      created_at, updated_at
-               FROM media_generations
-               WHERE (?1 IS NULL OR kind = ?1)
-                 AND (?2 IS NULL OR task_id = ?2)
-               ORDER BY created_at DESC, rowid DESC
-               LIMIT 200";
+    query_media_generations(conn, clean_kind, clean_task_id, 200).unwrap_or_else(|e| {
+        log::error!("list_media_generations failed: {}", e);
+        Vec::new()
+    })
+}
 
-    let mut stmt = match conn.prepare(sql) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("list_media_generations prepare failed: {}", e);
-            return Vec::new();
-        }
-    };
-    let rows = match stmt.query_map(params![clean_kind, clean_task_id], row_to_media_generation) {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("list_media_generations query failed: {}", e);
-            return Vec::new();
-        }
-    };
-    rows.filter_map(|r| r.ok()).collect()
+/// Newest first. A negative limit returns every row.
+fn query_media_generations(
+    conn: &Connection,
+    kind: Option<&str>,
+    task_id: Option<&str>,
+    limit: i64,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, task_id, unit_index, prompt, model, provider, status,
+                job_id, file_path, data_url, video_url, mime_type, error_message,
+                created_at, updated_at
+         FROM media_generations
+         WHERE (?1 IS NULL OR kind = ?1)
+           AND (?2 IS NULL OR task_id = ?2)
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![kind, task_id, limit], row_to_media_generation)?;
+    rows.collect()
 }
 
 pub fn delete_media_generation(conn: &Connection, id: &str) -> Result<(), String> {
@@ -3052,26 +3074,54 @@ pub fn delete_media_generation(conn: &Connection, id: &str) -> Result<(), String
 fn find_matching_screenplay_project(
     project_id: Option<&str>,
     task_id: Option<&str>,
-) -> serde_json::Value {
-    let recent = crate::services::screenplay_store::list_recent_projects(100);
+) -> Option<screenplay_store::ProjectRecord> {
+    let recent = screenplay_store::list_recent_projects(usize::MAX);
     for item in recent {
         let Some(sp_id) = item.get("projectId").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(rec) = crate::services::screenplay_store::load_project(sp_id) else {
+        let Some(rec) = screenplay_store::load_project(sp_id) else {
             continue;
         };
         let task_match = task_id.is_some() && rec.linked_script_task_id.as_deref() == task_id;
         let project_match = project_id == Some(rec.project_id.as_str());
         if task_match || project_match {
-            if let Ok(val) = serde_json::to_value(&rec) {
-                return val;
-            }
+            return Some(rec);
         }
     }
-    serde_json::Value::Null
+    None
 }
 
+/// Read one row for an archive: null when there is none, an error when it cannot be read.
+fn query_archive_row(
+    conn: &Connection,
+    sql: &str,
+    id: Option<&str>,
+    to_json: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let row = query_archive_rows(conn, sql, id, to_json)?.into_iter().next();
+    Ok(row.unwrap_or(serde_json::Value::Null))
+}
+
+/// Read all rows for an archive. An archive must never miss rows silently, so any error is returned.
+fn query_archive_rows(
+    conn: &Connection,
+    sql: &str,
+    id: Option<&str>,
+    to_json: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(id) = id else {
+        return Ok(Vec::new());
+    };
+    (|| -> rusqlite::Result<Vec<serde_json::Value>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![id], to_json)?;
+        rows.collect()
+    })()
+    .map_err(|e| format!("读取项目数据失败：{}", e))
+}
+
+/// `project_id` may be the id of a screenplay record or of a row in `projects`.
 pub fn export_project_archive(
     conn: &Connection,
     project_id: Option<&str>,
@@ -3084,225 +3134,193 @@ pub fn export_project_archive(
         return Err("请提供 projectId 或 taskId 以导出项目归档".to_string());
     }
 
-    let mut resolved_project_id: Option<String> = req_project_id.map(String::from);
-    let mut resolved_task_id: Option<String> = req_task_id.map(String::from);
+    let direct_record = req_project_id.and_then(screenplay_store::load_project);
+    let linked_task_id = direct_record
+        .as_ref()
+        .and_then(|rec| rec.linked_script_task_id.as_deref());
 
-    if let Some(tid) = resolved_task_id.as_deref() {
-        if resolved_project_id.is_none() {
-            resolved_project_id = conn
-                .query_row(
-                    "SELECT project_id FROM script_tasks WHERE id = ?1",
-                    params![tid],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok();
+    let find_task = |sql: &str, id: &str| -> Result<Option<(String, String)>, String> {
+        conn.query_row(sql, params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(|e| format!("读取剧本任务失败：{}", e))
+    };
+    let mut task: Option<(String, String)> = None;
+    for tid in [req_task_id, linked_task_id].into_iter().flatten() {
+        if task.is_none() {
+            task = find_task("SELECT id, project_id FROM script_tasks WHERE id = ?1", tid)?;
         }
-    } else if let Some(pid) = resolved_project_id.as_deref() {
-        resolved_task_id = conn
-            .query_row(
-                "SELECT id FROM script_tasks WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1",
-                params![pid],
-                |row| row.get::<_, String>(0),
-            )
-            .ok();
     }
+    if task.is_none() {
+        if let Some(pid) = req_project_id {
+            task = find_task(
+                "SELECT id, project_id FROM script_tasks WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                pid,
+            )?;
+        }
+    }
+    let (resolved_task_id, resolved_project_id) = match task {
+        Some((tid, pid)) => (Some(tid), Some(pid)),
+        None => (None, req_project_id.map(String::from)),
+    };
+    let screenplay_record = direct_record.or_else(|| {
+        find_matching_screenplay_project(resolved_project_id.as_deref(), resolved_task_id.as_deref())
+    });
 
-    let project = resolved_project_id
-        .as_deref()
-        .and_then(|pid| {
-            conn.query_row(
-                "SELECT id, name, module_type, status, created_at, updated_at
-                 FROM projects WHERE id = ?1",
-                params![pid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "id": row.get::<_, String>(0)?,
-                        "name": row.get::<_, String>(1)?,
-                        "moduleType": row.get::<_, String>(2)?,
-                        "status": row.get::<_, String>(3)?,
-                        "createdAt": row.get::<_, String>(4)?,
-                        "updatedAt": row.get::<_, String>(5)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+    let project = query_archive_row(
+        conn,
+        "SELECT id, name, module_type, status, created_at, updated_at
+         FROM projects WHERE id = ?1",
+        resolved_project_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "moduleType": row.get::<_, String>(2)?,
+                "status": row.get::<_, String>(3)?,
+                "createdAt": row.get::<_, String>(4)?,
+                "updatedAt": row.get::<_, String>(5)?,
+            }))
+        },
+    )?;
 
-    let script_task = resolved_task_id
-        .as_deref()
-        .and_then(|tid| {
-            conn.query_row(
-                "SELECT id, project_id, mode, input_summary, genre, style, duration, stage, created_at, updated_at
-                 FROM script_tasks WHERE id = ?1",
-                params![tid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "id": row.get::<_, String>(0)?,
-                        "projectId": row.get::<_, String>(1)?,
-                        "mode": row.get::<_, String>(2)?,
-                        "inputSummary": row.get::<_, Option<String>>(3)?,
-                        "genre": row.get::<_, Option<String>>(4)?,
-                        "style": row.get::<_, Option<String>>(5)?,
-                        "duration": row.get::<_, Option<String>>(6)?,
-                        "stage": row.get::<_, String>(7)?,
-                        "createdAt": row.get::<_, String>(8)?,
-                        "updatedAt": row.get::<_, String>(9)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+    let script_task = query_archive_row(
+        conn,
+        "SELECT id, project_id, mode, input_summary, genre, style, duration, stage, created_at, updated_at
+         FROM script_tasks WHERE id = ?1",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "projectId": row.get::<_, String>(1)?,
+                "mode": row.get::<_, String>(2)?,
+                "inputSummary": row.get::<_, Option<String>>(3)?,
+                "genre": row.get::<_, Option<String>>(4)?,
+                "style": row.get::<_, Option<String>>(5)?,
+                "duration": row.get::<_, Option<String>>(6)?,
+                "stage": row.get::<_, String>(7)?,
+                "createdAt": row.get::<_, String>(8)?,
+                "updatedAt": row.get::<_, String>(9)?,
+            }))
+        },
+    )?;
 
-    if project.is_null() && script_task.is_null() {
+    if project.is_null() && script_task.is_null() && screenplay_record.is_none() {
         return Err("未找到对应的项目或剧本任务，无法导出归档".to_string());
     }
 
-    let script_outputs: Vec<serde_json::Value> = resolved_task_id
-        .as_deref()
-        .map(|tid| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, task_id, characters_json, plot_outline, script_body, hook_opening, storyboard_base, raw_response, created_at
-                 FROM script_outputs WHERE task_id = ?1 ORDER BY created_at DESC",
-            ) else {
-                return Vec::new();
-            };
-            let Ok(rows) = stmt.query_map(params![tid], |row| {
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "taskId": row.get::<_, String>(1)?,
-                    "charactersJson": row.get::<_, Option<String>>(2)?,
-                    "plotOutline": row.get::<_, Option<String>>(3)?,
-                    "scriptBody": row.get::<_, Option<String>>(4)?,
-                    "hookOpening": row.get::<_, Option<String>>(5)?,
-                    "storyboardBase": row.get::<_, Option<String>>(6)?,
-                    "rawResponse": row.get::<_, Option<String>>(7)?,
-                    "createdAt": row.get::<_, String>(8)?,
-                }))
-            }) else {
-                return Vec::new();
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        })
-        .unwrap_or_default();
-
-    let assets: Vec<serde_json::Value> = resolved_task_id
-        .as_deref()
-        .map(|tid| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, task_id, asset_type, asset_data_json, created_at
-                 FROM asset_records WHERE task_id = ?1 ORDER BY created_at ASC",
-            ) else {
-                return Vec::new();
-            };
-            let Ok(rows) = stmt.query_map(params![tid], |row| {
-                let raw: String = row.get(3)?;
-                let parsed = serde_json::from_str::<serde_json::Value>(&raw)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "taskId": row.get::<_, String>(1)?,
-                    "assetType": row.get::<_, String>(2)?,
-                    "assetDataJson": raw,
-                    "assetData": parsed,
-                    "createdAt": row.get::<_, String>(4)?,
-                }))
-            }) else {
-                return Vec::new();
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        })
-        .unwrap_or_default();
-
-    let seedance_analysis = resolved_task_id
-        .as_deref()
-        .and_then(|tid| {
-            conn.query_row(
-                "SELECT task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at
-                 FROM seedance_analysis WHERE task_id = ?1",
-                params![tid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "taskId": row.get::<_, String>(0)?,
-                        "paragraphIndexJson": row.get::<_, String>(1)?,
-                        "structureType": row.get::<_, Option<String>>(2)?,
-                        "emotionMapJson": row.get::<_, String>(3)?,
-                        "unitsPlanJson": row.get::<_, String>(4)?,
-                        "totalSec": row.get::<_, Option<i64>>(5)?,
-                        "totalUnits": row.get::<_, Option<i64>>(6)?,
-                        "createdAt": row.get::<_, String>(7)?,
-                        "updatedAt": row.get::<_, String>(8)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
-
-    let seedance_units: Vec<serde_json::Value> = resolved_task_id
-        .as_deref()
-        .map(|tid| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, error_message, created_at, updated_at
-                 FROM seedance_units WHERE task_id = ?1 ORDER BY unit_index ASC",
-            ) else {
-                return Vec::new();
-            };
-            let Ok(rows) = stmt.query_map(params![tid], |row| {
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "taskId": row.get::<_, String>(1)?,
-                    "unitIndex": row.get::<_, i64>(2)?,
-                    "durationSec": row.get::<_, Option<i64>>(3)?,
-                    "sceneType": row.get::<_, Option<String>>(4)?,
-                    "subShotCount": row.get::<_, Option<i64>>(5)?,
-                    "copyArea": row.get::<_, Option<String>>(6)?,
-                    "noteAreaJson": row.get::<_, Option<String>>(7)?,
-                    "status": row.get::<_, String>(8)?,
-                    "retryCount": row.get::<_, i64>(9)?,
-                    "errorMessage": row.get::<_, Option<String>>(10)?,
-                    "createdAt": row.get::<_, String>(11)?,
-                    "updatedAt": row.get::<_, String>(12)?,
-                }))
-            }) else {
-                return Vec::new();
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        })
-        .unwrap_or_default();
-
-    let prompt_output = resolved_task_id
-        .as_deref()
-        .and_then(|tid| {
-            conn.query_row(
-                "SELECT id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at
-                 FROM prompt_output_records WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![tid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "id": row.get::<_, String>(0)?,
-                        "taskId": row.get::<_, String>(1)?,
-                        "gridGroupsJson": row.get::<_, String>(2)?,
-                        "seedanceGroupsJson": row.get::<_, String>(3)?,
-                        "generationModel": row.get::<_, Option<String>>(4)?,
-                        "createdAt": row.get::<_, String>(5)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
-
-    let media_generations = resolved_task_id
-        .as_deref()
-        .map(|tid| list_media_generations(conn, None, Some(tid)))
-        .unwrap_or_default();
-
-    let screenplay_project = find_matching_screenplay_project(
-        resolved_project_id.as_deref(),
+    let script_outputs = query_archive_rows(
+        conn,
+        "SELECT id, task_id, characters_json, plot_outline, script_body, hook_opening, storyboard_base, raw_response, created_at
+         FROM script_outputs WHERE task_id = ?1 ORDER BY created_at DESC",
         resolved_task_id.as_deref(),
-    );
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "charactersJson": row.get::<_, Option<String>>(2)?,
+                "plotOutline": row.get::<_, Option<String>>(3)?,
+                "scriptBody": row.get::<_, Option<String>>(4)?,
+                "hookOpening": row.get::<_, Option<String>>(5)?,
+                "storyboardBase": row.get::<_, Option<String>>(6)?,
+                "rawResponse": row.get::<_, Option<String>>(7)?,
+                "createdAt": row.get::<_, String>(8)?,
+            }))
+        },
+    )?;
+
+    let assets = query_archive_rows(
+        conn,
+        "SELECT id, task_id, asset_type, asset_data_json, created_at
+         FROM asset_records WHERE task_id = ?1 ORDER BY created_at ASC",
+        resolved_task_id.as_deref(),
+        |row| {
+            let raw: String = row.get(3)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "assetType": row.get::<_, String>(2)?,
+                "assetDataJson": raw,
+                "assetData": parsed,
+                "createdAt": row.get::<_, String>(4)?,
+            }))
+        },
+    )?;
+
+    let seedance_analysis = query_archive_row(
+        conn,
+        "SELECT task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at
+         FROM seedance_analysis WHERE task_id = ?1",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "taskId": row.get::<_, String>(0)?,
+                "paragraphIndexJson": row.get::<_, String>(1)?,
+                "structureType": row.get::<_, Option<String>>(2)?,
+                "emotionMapJson": row.get::<_, String>(3)?,
+                "unitsPlanJson": row.get::<_, String>(4)?,
+                "totalSec": row.get::<_, Option<i64>>(5)?,
+                "totalUnits": row.get::<_, Option<i64>>(6)?,
+                "createdAt": row.get::<_, String>(7)?,
+                "updatedAt": row.get::<_, String>(8)?,
+            }))
+        },
+    )?;
+
+    let seedance_units = query_archive_rows(
+        conn,
+        "SELECT id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, error_message, created_at, updated_at
+         FROM seedance_units WHERE task_id = ?1 ORDER BY unit_index ASC",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "unitIndex": row.get::<_, i64>(2)?,
+                "durationSec": row.get::<_, Option<i64>>(3)?,
+                "sceneType": row.get::<_, Option<String>>(4)?,
+                "subShotCount": row.get::<_, Option<i64>>(5)?,
+                "copyArea": row.get::<_, Option<String>>(6)?,
+                "noteAreaJson": row.get::<_, Option<String>>(7)?,
+                "status": row.get::<_, String>(8)?,
+                "retryCount": row.get::<_, i64>(9)?,
+                "errorMessage": row.get::<_, Option<String>>(10)?,
+                "createdAt": row.get::<_, String>(11)?,
+                "updatedAt": row.get::<_, String>(12)?,
+            }))
+        },
+    )?;
+
+    let prompt_output = query_archive_row(
+        conn,
+        "SELECT id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at
+         FROM prompt_output_records WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "gridGroupsJson": row.get::<_, String>(2)?,
+                "seedanceGroupsJson": row.get::<_, String>(3)?,
+                "generationModel": row.get::<_, Option<String>>(4)?,
+                "createdAt": row.get::<_, String>(5)?,
+            }))
+        },
+    )?;
+
+    let mut media_generations = match resolved_task_id.as_deref() {
+        Some(tid) => query_media_generations(conn, None, Some(tid), -1)
+            .map_err(|e| format!("读取媒体记录失败：{}", e))?,
+        None => Vec::new(),
+    };
+    for media in &mut media_generations {
+        // A path on this computer means nothing elsewhere
+        media["filePath"] = serde_json::Value::Null;
+    }
+
+    let screenplay_project = serde_json::to_value(&screenplay_record)
+        .map_err(|e| format!("读取剧本项目失败：{}", e))?;
 
     Ok(serde_json::json!({
         "version": "3.1.0",
@@ -3367,14 +3385,14 @@ pub fn import_project_archive(
     let project_name = proj_val
         .and_then(|p| opt_non_empty_str(p, &["name"]))
         .or_else(|| {
-            task_val
-                .and_then(|t| opt_non_empty_str(t, &["inputSummary", "input_summary"]))
-                .map(|s| s.chars().take(28).collect())
-        })
-        .or_else(|| {
             obj.get("screenplayProject")
                 .and_then(|sp| sp.get("init"))
                 .and_then(|init| opt_non_empty_str(init, &["name"]))
+        })
+        .or_else(|| {
+            task_val
+                .and_then(|t| opt_non_empty_str(t, &["inputSummary", "input_summary"]))
+                .map(|s| s.chars().take(28).collect())
         })
         .unwrap_or_else(|| "导入项目".to_string());
 
@@ -3511,6 +3529,25 @@ pub fn import_project_archive(
                 ],
             )
             .map_err(|e| format!("导入剧本输出失败：{}", e))?;
+        }
+    }
+
+    let screenplay_record = build_imported_screenplay_project(
+        obj.get("screenplayProject"),
+        &new_project_id,
+        &new_task_id,
+        &project_name,
+        &input_summary,
+        &duration,
+        &genre,
+        first_script_body.as_deref(),
+    );
+    // The archived outputs can be older than the record, or missing
+    let script = extract_script_from_steps(&screenplay_record, &SCRIPT_STEPS);
+    if script != first_script_body {
+        if let Some(body) = script {
+            write_newest_script_body(&tx, &new_task_id, &body, &ts)
+                .map_err(|e| format!("导入剧本输出失败：{}", e))?;
         }
     }
 
@@ -3665,7 +3702,8 @@ pub fn import_project_archive(
     }
 
     if let Some(media_list) = obj.get("mediaGenerations").and_then(|v| v.as_array()) {
-        for item in media_list {
+        // Archives list the newest row first; insert oldest first so that order survives equal timestamps
+        for item in media_list.iter().rev() {
             if !item.is_object() {
                 continue;
             }
@@ -3679,14 +3717,22 @@ pub fn import_project_archive(
                 .to_string();
             let model = opt_non_empty_str(item, &["model"]);
             let provider = opt_non_empty_str(item, &["provider"]);
+            // Local paths and jobs belong to the computer that exported the archive
+            let data_url = opt_non_empty_str(item, &["dataUrl", "data_url"])
+                .filter(|url| is_inline_image(url));
+            let video_url = opt_non_empty_str(item, &["videoUrl", "video_url"])
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+            let mime_type = opt_non_empty_str(item, &["mimeType", "mime_type"]);
             let status =
                 opt_non_empty_str(item, &["status"]).unwrap_or_else(|| "completed".to_string());
-            let job_id = opt_non_empty_str(item, &["jobId", "job_id"]);
-            let file_path = opt_non_empty_str(item, &["filePath", "file_path"]);
-            let data_url = opt_non_empty_str(item, &["dataUrl", "data_url"]);
-            let video_url = opt_non_empty_str(item, &["videoUrl", "video_url"]);
-            let mime_type = opt_non_empty_str(item, &["mimeType", "mime_type"]);
-            let error_message = opt_non_empty_str(item, &["errorMessage", "error_message", "error"]);
+            let (status, error_message) =
+                if matches!(status.as_str(), "completed" | "done" | "succeeded" | "failed") {
+                    let error = opt_non_empty_str(item, &["errorMessage", "error_message", "error"]);
+                    (status, error)
+                } else {
+                    let error = "导出时还没有生成完，导入后无法继续，请重新生成".to_string();
+                    ("failed".to_string(), Some(error))
+                };
             let created_at = opt_non_empty_str(item, &["createdAt", "created_at"])
                 .unwrap_or_else(|| ts.clone());
             let updated_at = opt_non_empty_str(item, &["updatedAt", "updated_at"])
@@ -3695,9 +3741,8 @@ pub fn import_project_archive(
             tx.execute(
                 "INSERT INTO media_generations (
                     id, kind, task_id, unit_index, prompt, model, provider, status,
-                    job_id, file_path, data_url, video_url, mime_type, error_message,
-                    created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    data_url, video_url, mime_type, error_message, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     uuid(),
                     kind,
@@ -3707,8 +3752,6 @@ pub fn import_project_archive(
                     model,
                     provider,
                     status,
-                    job_id,
-                    file_path,
                     data_url,
                     video_url,
                     mime_type,
@@ -3721,19 +3764,18 @@ pub fn import_project_archive(
         }
     }
 
-    tx.commit()
-        .map_err(|e| format!("提交导入事务失败：{}", e))?;
-
-    persist_imported_screenplay_project(
-        obj.get("screenplayProject"),
-        &new_project_id,
-        &new_task_id,
-        &project_name,
-        &input_summary,
-        &duration,
-        &genre,
-        first_script_body.as_deref(),
-    );
+    // The script file goes first: if either write fails, neither side keeps the project
+    let has_store = screenplay_store::is_initialized();
+    if has_store {
+        screenplay_store::save_project_record_checked(&screenplay_record)
+            .map_err(|e| format!("写入剧本文件失败：{}", e))?;
+    }
+    tx.commit().map_err(|e| {
+        if has_store {
+            screenplay_store::delete_project_file(&new_project_id);
+        }
+        format!("提交导入事务失败：{}", e)
+    })?;
 
     Ok(serde_json::json!({
         "projectId": new_project_id,
@@ -3742,8 +3784,22 @@ pub fn import_project_archive(
     }))
 }
 
+fn is_inline_image(url: &str) -> bool {
+    url.strip_prefix("data:image/")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .is_some_and(|(format, data)| {
+            matches!(format, "png" | "jpeg" | "webp" | "gif")
+                && data
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
+}
+
+/// The steps that hold a full script, latest first.
+const SCRIPT_STEPS: [u8; 2] = [8, 5];
+
 #[allow(clippy::too_many_arguments)]
-fn persist_imported_screenplay_project(
+fn build_imported_screenplay_project(
     screenplay_val: Option<&serde_json::Value>,
     new_project_id: &str,
     new_task_id: &str,
@@ -3752,13 +3808,7 @@ fn persist_imported_screenplay_project(
     duration: &str,
     genre: &str,
     script_body: Option<&str>,
-) {
-    use crate::services::screenplay_store;
-
-    if !screenplay_store::is_initialized() {
-        return;
-    }
-
+) -> screenplay_store::ProjectRecord {
     let has_existing_sp = screenplay_val.is_some_and(|v| v.is_object());
     let mut rec = if let Some(sp) = screenplay_val.filter(|v| v.is_object()) {
         match serde_json::from_value::<screenplay_store::ProjectRecord>(sp.clone()) {
@@ -3835,7 +3885,9 @@ fn persist_imported_screenplay_project(
         fresh
     };
 
-    if let Some(body) = script_body.filter(|s| !s.trim().is_empty()) {
+    // The database copy can be older than the record, so it only fills in for a missing script
+    let record_script = extract_script_from_steps(&rec, &SCRIPT_STEPS);
+    if let Some(body) = record_script.as_deref().or(script_body) {
         for step in [5u8, 8u8] {
             let has_step_content = rec.steps.get(&step.to_string()).is_some_and(|bucket| {
                 bucket.versions.iter().any(|v| {
@@ -3869,13 +3921,7 @@ fn persist_imported_screenplay_project(
         }
     }
 
-    if let Err(e) = screenplay_store::save_project_record_checked(&rec) {
-        log::warn!(
-            "Failed to persist screenplay project for imported archive {}: {}",
-            new_project_id,
-            e
-        );
-    }
+    rec
 }
 
 #[cfg(test)]
@@ -5320,5 +5366,383 @@ mod tests {
 
         crate::services::screenplay_store::set_test_dir(prev_dir);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A temporary screenplay store for one test.
+    struct TempProjects {
+        dir: std::path::PathBuf,
+        prev: Option<std::path::PathBuf>,
+    }
+
+    impl TempProjects {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("cineforge-archive-test-{}", uuid()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prev = screenplay_store::set_test_dir(Some(dir.clone()));
+            Self { dir, prev }
+        }
+    }
+
+    impl Drop for TempProjects {
+        fn drop(&mut self) {
+            screenplay_store::set_test_dir(self.prev.take());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn draft_task(conn: &Connection) -> ScriptDraftResult {
+        save_script_draft(
+            conn,
+            &ScriptDraftInput {
+                mode: "plot".into(),
+                input_summary: "末班地铁的失物招领".into(),
+                genre: None,
+                style: None,
+                duration: None,
+            },
+        )
+    }
+
+    /// A screenplay record as the app creates it, with a script in step 5.
+    fn screenplay_with_script(name: &str, script: &str) -> String {
+        let init = serde_json::from_value(serde_json::json!({ "name": name })).unwrap();
+        let rec = screenplay_store::create_project(init);
+        assert!(screenplay_store::update_active_step_structured(
+            &rec.project_id,
+            5,
+            serde_json::json!({ "content": script })
+        ));
+        rec.project_id
+    }
+
+    fn table_counts(conn: &Connection) -> Vec<i64> {
+        [
+            "projects",
+            "script_tasks",
+            "script_outputs",
+            "asset_records",
+            "seedance_analysis",
+            "seedance_units",
+            "prompt_output_records",
+            "media_generations",
+        ]
+        .iter()
+        .map(|table| {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {}", table), [], |r| r.get(0))
+                .unwrap()
+        })
+        .collect()
+    }
+
+    /// An archive with at least one row for every table.
+    fn full_archive() -> String {
+        serde_json::json!({
+            "version": "3.1.0",
+            "project": { "name": "怀表" },
+            "scriptTask": { "mode": "plot" },
+            "scriptOutputs": [{ "scriptBody": "第一场 · 站台" }],
+            "assets": [{ "assetType": "prop", "assetDataJson": "[]" }],
+            "seedanceAnalysis": { "structureType": "linear" },
+            "seedanceUnits": [{ "unitIndex": 0, "copyArea": "推近" }],
+            "promptOutput": { "gridGroupsJson": "[]" },
+            "mediaGenerations": [{ "kind": "image", "prompt": "站台" }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn update_script_body_inserts_updates_and_rejects_missing_task() {
+        let conn = setup_memory_db();
+        let task_id = draft_task(&conn).task_id;
+        let bodies = || -> Vec<(String, Option<String>)> {
+            conn.prepare(
+                "SELECT script_body, raw_response FROM script_outputs ORDER BY created_at DESC",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+
+        // A task without any output gets its first row
+        assert!(update_script_body(&conn, &task_id, "初稿").unwrap());
+        assert_eq!(bodies(), [("初稿".to_string(), None)]);
+
+        // With several rows only the newest changes, and the model's response stays
+        conn.execute(
+            "INSERT INTO script_outputs (id, task_id, script_body, raw_response, created_at)
+             VALUES ('newest', ?1, '二稿', 'model text', '2999-01-01T00:00:00.000Z')",
+            params![task_id],
+        )
+        .unwrap();
+        assert!(update_script_body(&conn, &task_id, "二稿改").unwrap());
+        assert_eq!(
+            bodies(),
+            [
+                ("二稿改".to_string(), Some("model text".to_string())),
+                ("初稿".to_string(), None),
+            ]
+        );
+
+        // A missing task is an answer, a database error is not
+        assert!(!update_script_body(&conn, "missing", "丢失").unwrap());
+        assert_eq!(bodies().len(), 2);
+        conn.execute_batch("DROP TABLE script_outputs").unwrap();
+        assert!(update_script_body(&conn, &task_id, "三稿").is_err());
+    }
+
+    #[test]
+    fn export_accepts_screenplay_ids() {
+        let _projects = TempProjects::new();
+        let conn = setup_memory_db();
+        let script = "第一场 · 站台 · 夜 · 内\n\n林晚拾起一只停摆的怀表。";
+        let sp_id = screenplay_with_script("末班地铁", script);
+
+        // Without a linked task the screenplay record is the whole project
+        let unlinked = export_project_archive(&conn, Some(&sp_id), None).unwrap();
+        assert!(unlinked["project"].is_null());
+        assert_eq!(unlinked["screenplayProject"]["projectId"], sp_id);
+        let imported = import_project_archive(&conn, &unlinked.to_string()).unwrap();
+        assert_eq!(imported["projectName"], "末班地铁");
+        let new_id = imported["projectId"].as_str().unwrap();
+        let rec = screenplay_store::load_project(new_id).unwrap();
+        assert_eq!(rec.init.name.as_deref(), Some("末班地铁"));
+        assert_eq!(extract_script_from_steps(&rec, &[5]).as_deref(), Some(script));
+        assert_eq!(extract_script_from_steps(&rec, &[8]).as_deref(), Some(script));
+        let task = load_script_task(&conn, imported["taskId"].as_str().unwrap()).unwrap();
+        assert_eq!(task["outputs"][0]["scriptBody"], script);
+
+        // With one, the task is found with or without being named
+        let linked = crate::services::screenplay::finalize_to_script_task(&conn, &sp_id).unwrap();
+        let task_id = linked["scriptTaskId"].as_str().unwrap();
+        for requested_task in [Some(task_id), None] {
+            let archive = export_project_archive(&conn, Some(&sp_id), requested_task).unwrap();
+            assert_eq!(archive["project"]["id"], linked["projectId"]);
+            assert_eq!(archive["project"]["name"], "末班地铁");
+            assert_eq!(archive["scriptTask"]["id"], task_id);
+            assert_eq!(archive["screenplayProject"]["projectId"], sp_id);
+        }
+
+        // When the task is gone, the screenplay record is still exported
+        delete_script_task(&conn, task_id);
+        let archive = export_project_archive(&conn, Some(&sp_id), Some(task_id)).unwrap();
+        assert!(archive["scriptTask"].is_null());
+        assert_eq!(archive["screenplayProject"]["projectId"], sp_id);
+
+        assert!(export_project_archive(&conn, Some("sp_missing"), None).is_err());
+    }
+
+    #[test]
+    fn import_prefers_the_screenplay_record_over_older_copies() {
+        let _projects = TempProjects::new();
+        let conn = setup_memory_db();
+        let sp_id = screenplay_with_script("怀表", "改过的剧本");
+        let mut archive = export_project_archive(&conn, Some(&sp_id), None).unwrap();
+        archive["scriptTask"] = serde_json::json!({ "inputSummary": "一段梗概" });
+        archive["scriptOutputs"] = serde_json::json!([{ "scriptBody": "较早的剧本" }]);
+
+        let imported = import_project_archive(&conn, &archive.to_string()).unwrap();
+        assert_eq!(imported["projectName"], "怀表");
+        let rec = screenplay_store::load_project(imported["projectId"].as_str().unwrap()).unwrap();
+        assert_eq!(extract_script_from_steps(&rec, &[8, 5]).as_deref(), Some("改过的剧本"));
+        let task = load_script_task(&conn, imported["taskId"].as_str().unwrap()).unwrap();
+        assert_eq!(task["outputs"].as_array().unwrap().len(), 1);
+        assert_eq!(task["outputs"][0]["scriptBody"], "改过的剧本");
+    }
+
+    #[test]
+    fn export_fails_when_a_table_cannot_be_read() {
+        let _projects = TempProjects::new();
+        for table in [
+            "script_outputs",
+            "asset_records",
+            "seedance_analysis",
+            "seedance_units",
+            "prompt_output_records",
+            "media_generations",
+        ] {
+            let conn = setup_memory_db();
+            let draft = draft_task(&conn);
+            let export = || export_project_archive(&conn, Some(&draft.project_id), None);
+            assert!(export().is_ok());
+            conn.execute_batch(&format!("DROP TABLE {}", table)).unwrap();
+            assert!(export().is_err(), "{} was skipped", table);
+        }
+    }
+
+    #[test]
+    fn export_includes_every_media_row_without_local_paths() {
+        let _projects = TempProjects::new();
+        let conn = setup_memory_db();
+        let draft = draft_task(&conn);
+        for i in 0..205 {
+            save_media_generation(
+                &conn,
+                &serde_json::json!({
+                    "id": format!("img-{}", i),
+                    "kind": "image",
+                    "taskId": draft.task_id,
+                    "filePath": "/Users/someone/img.png",
+                    "dataUrl": "data:image/png;base64,AAAA"
+                }),
+            )
+            .unwrap();
+        }
+
+        let archive = export_project_archive(&conn, Some(&draft.project_id), None).unwrap();
+        let media = archive["mediaGenerations"].as_array().unwrap();
+        assert_eq!(media.len(), 205);
+        assert!(media.iter().all(|m| m["filePath"].is_null() && m["dataUrl"].is_string()));
+        assert_eq!(list_media_generations(&conn, None, Some(&draft.task_id)).len(), 200);
+    }
+
+    #[test]
+    fn import_drops_untrusted_media_fields() {
+        let _projects = TempProjects::new();
+        let conn = setup_memory_db();
+        let archive = serde_json::json!({
+            "project": { "name": "怀表" },
+            "mediaGenerations": [
+                {
+                    "prompt": "svg", "status": "completed", "jobId": "job-1", "filePath": "/etc/passwd",
+                    "dataUrl": "data:image/svg+xml;base64,AAAA", "videoUrl": "file:///etc/passwd"
+                },
+                {
+                    "prompt": "good", "status": "completed",
+                    "dataUrl": "data:image/webp;base64,AA+/==", "videoUrl": "https://example.com/v.mp4"
+                },
+                { "prompt": "bad data", "status": "failed", "error": "超时", "dataUrl": "data:image/png;base64,\"><b>" },
+                { "prompt": "running", "kind": "video", "status": "processing", "jobId": "job-2" }
+            ]
+        });
+        let imported = import_project_archive(&conn, &archive.to_string()).unwrap();
+        // Same timestamps, so this also checks that the order survives
+        let media = list_media_generations(&conn, None, imported["taskId"].as_str());
+        let prompts: Vec<_> = media.iter().map(|m| m["prompt"].as_str().unwrap()).collect();
+        assert_eq!(prompts, ["svg", "good", "bad data", "running"]);
+        assert!(media.iter().all(|m| m["jobId"].is_null() && m["filePath"].is_null()));
+        assert!(media[0]["dataUrl"].is_null() && media[0]["videoUrl"].is_null());
+        assert_eq!(media[1]["dataUrl"], "data:image/webp;base64,AA+/==");
+        assert_eq!(media[1]["videoUrl"], "https://example.com/v.mp4");
+        assert!(media[2]["dataUrl"].is_null());
+        assert_eq!(media[2]["errorMessage"], "超时");
+        assert_eq!(media[3]["status"], "failed");
+        assert!(media[3]["errorMessage"].is_string());
+    }
+
+    #[test]
+    fn import_leaves_nothing_behind_when_the_script_file_fails() {
+        let projects = TempProjects::new();
+        let conn = setup_memory_db();
+        // The store's folder cannot be created below a regular file
+        let blocker = projects.dir.join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        screenplay_store::set_test_dir(Some(blocker.join("store")));
+
+        assert!(import_project_archive(&conn, &full_archive()).is_err());
+        assert_eq!(table_counts(&conn), [0; 8]);
+
+        screenplay_store::set_test_dir(Some(projects.dir.clone()));
+        import_project_archive(&conn, &full_archive()).unwrap();
+        assert_eq!(table_counts(&conn), [1; 8]);
+    }
+
+    #[test]
+    fn import_removes_the_script_file_when_the_commit_fails() {
+        let projects = TempProjects::new();
+        let db_path = projects.dir.join("test.db");
+        let conn = init_database(&db_path).unwrap();
+        // Without WAL, an open read blocks the commit but not the inserts before it
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=0;")
+            .unwrap();
+        let reader = Connection::open(&db_path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM projects;")
+            .unwrap();
+
+        let err = import_project_archive(&conn, &full_archive()).unwrap_err();
+        assert!(err.contains("提交导入事务失败"), "{}", err);
+        reader.execute_batch("COMMIT").unwrap();
+        assert_eq!(table_counts(&conn), [0; 8]);
+        assert!(screenplay_store::list_recent_projects(10).is_empty());
+    }
+
+    #[test]
+    fn archive_roundtrip_keeps_everything_but_ids_and_times() {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for key in [
+                        "id",
+                        "projectId",
+                        "taskId",
+                        "linkedScriptTaskId",
+                        "createdAt",
+                        "updatedAt",
+                        "exportedAt",
+                    ] {
+                        map.remove(key);
+                    }
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+
+        let _projects = TempProjects::new();
+        let conn = setup_memory_db();
+        let sp_id = screenplay_with_script("怀表", "第一场 · 站台\n\n初稿");
+        assert!(screenplay_store::update_active_step_structured(
+            &sp_id,
+            8,
+            serde_json::json!({ "content": "第一场 · 站台\n\n定稿", "title": "终稿润色" })
+        ));
+        let task_id = draft_task(&conn).task_id;
+        screenplay_store::set_linked_script_task_id(&sp_id, &task_id).unwrap();
+        assert!(update_script_body(&conn, &task_id, "第一场 · 站台\n\n定稿").unwrap());
+        update_assets(&conn, &task_id, r#"[{"name":"林晚"}]"#, r#"[{"name":"站台"}]"#, r#"[{"name":"怀表"}]"#);
+        let t = now();
+        conn.execute(
+            "INSERT INTO seedance_analysis (task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at)
+             VALUES (?1, '[1]', 'linear', '[2]', '[3]', 15, 2, ?2, ?2)",
+            params![task_id, t],
+        )
+        .unwrap();
+        for (index, note) in [(0, r#"{"title":"镜头 1","note":"画面提示词：雨夜"}"#), (1, "{}")] {
+            conn.execute(
+                "INSERT INTO seedance_units (id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 15, '叙事', 2, '分镜内容', ?4, 'completed', 1, ?5, ?5)",
+                params![uuid(), task_id, index, note, t],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO prompt_output_records (id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at)
+             VALUES (?1, ?2, '[{\"title\":\"G1\"}]', '[]', 'gpt-4.1', ?3)",
+            params![uuid(), task_id, t],
+        )
+        .unwrap();
+        for prompt in ["首帧一", "首帧二"] {
+            save_media_generation(
+                &conn,
+                &serde_json::json!({
+                    "kind": "image", "taskId": task_id, "unitIndex": 0, "prompt": prompt,
+                    "model": "gpt-image-1", "provider": "openai",
+                    "dataUrl": "data:image/png;base64,AAAA", "mimeType": "image/png"
+                }),
+            )
+            .unwrap();
+        }
+
+        let mut before = export_project_archive(&conn, Some(&sp_id), Some(&task_id)).unwrap();
+        let imported = import_project_archive(&conn, &before.to_string()).unwrap();
+        let new_id = imported["projectId"].as_str();
+        let mut after = export_project_archive(&conn, new_id, None).unwrap();
+        assert_eq!(after["screenplayProject"]["projectId"].as_str(), new_id);
+        strip(&mut before);
+        strip(&mut after);
+        assert_eq!(before, after);
     }
 }
