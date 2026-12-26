@@ -218,6 +218,29 @@ function parseStageOutput(stage, rawText) {
   return parsed ?? String(rawText || "").trim();
 }
 
+/**
+ * A rework can come back with only the scenes it changed. Unless its numbers run 1..n, put the scenes it
+ * lacks back from the previous version. A shorter script that is numbered 1..n is an intended cut.
+ */
+function restoreMissingScenes(script, previous) {
+  if (!Array.isArray(script?.scenes) || !Array.isArray(previous?.scenes)) {
+    return script;
+  }
+  // Missing numbers parse to NaN: such scenes cannot be matched
+  const numberOf = (scene) => parseInt(scene?.sceneNumber, 10);
+  const numbers = script.scenes.map(numberOf);
+  if (numbers.includes(NaN) || numbers.every((n, idx) => n === idx + 1)) {
+    return script;
+  }
+  const missing = previous.scenes.filter((s) => !numbers.includes(numberOf(s)));
+  return {
+    ...script,
+    scenes: [...missing, ...script.scenes].sort(
+      (a, b) => numberOf(a) - numberOf(b),
+    ),
+  };
+}
+
 function buildStagePrompt(stage, context) {
   return buildAgentStageUserPrompt(stage, {
     ...context,
@@ -591,7 +614,7 @@ export class AgentPipelineManager {
           attempt,
         });
 
-        const { output, usage } = await this._runSingleStage(
+        const { output: rawOutput, usage } = await this._runSingleStage(
           run,
           config,
           stage,
@@ -601,6 +624,10 @@ export class AgentPipelineManager {
         );
 
         const key = STAGE_TO_ARTIFACT_KEY[stage];
+        const output =
+          stage === "script"
+            ? restoreMissingScenes(rawOutput, run.artifacts.script)
+            : rawOutput;
         run.artifacts[key] = output;
 
         emit({

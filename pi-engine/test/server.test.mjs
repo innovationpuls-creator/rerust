@@ -696,22 +696,22 @@ test("POST /api/agent/run executes 5-stage pipeline with auto-rework loop and ac
 
         if (sysMsg.includes("电影编剧")) {
           scriptCalls += 1;
+          const scenes = [1, 2].map((sceneNumber) => ({
+            sceneNumber,
+            heading: "内景 旧书店 夜",
+            location: "旧书店",
+            timeOfDay: "夜",
+            action: `第 ${sceneNumber} 场，第 ${scriptCalls} 稿`,
+            dialogue: "这字迹……不可能。",
+          }));
           sendCompletionSse(
             res,
             {
               title: `雨夜来信 v${scriptCalls}`,
               logline: "一封来自十年前的信件改变了两个人的命运。",
               synopsis: "雨夜旧书店中，陈默收到神秘信封。",
-              scenes: [
-                {
-                  sceneNumber: 1,
-                  heading: "内景 旧书店 夜",
-                  location: "旧书店",
-                  timeOfDay: "夜",
-                  action: "陈默拆开信封，眼神凝固。",
-                  dialogue: "这字迹……不可能。",
-                },
-              ],
+              // The rework returns only the scene it changed
+              scenes: scriptCalls === 1 ? scenes : scenes.slice(1),
             },
             { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
           );
@@ -856,6 +856,10 @@ test("POST /api/agent/run executes 5-stage pipeline with auto-rework loop and ac
     assert.equal(scriptCalls, 2);
     assert.equal(reviewCalls, 2);
     assert.equal(doneEvt.artifacts.script.title, "雨夜来信 v2");
+    assert.deepEqual(
+      doneEvt.artifacts.script.scenes.map((s) => s.action),
+      ["第 1 场，第 1 稿", "第 2 场，第 2 稿"],
+    );
     assert.equal(doneEvt.artifacts.review.score, 92);
     assert.ok(doneEvt.artifacts.assets);
     assert.ok(doneEvt.artifacts.storyboard);
@@ -1099,7 +1103,10 @@ test("POST /api/agent/approve/:runId rejects with feedback to rerun stage then a
                     title: `修订版 v${scriptAttempts}`,
                     logline: "l",
                     synopsis: "s",
-                    scenes: [],
+                    // The rework cuts the last scene
+                    scenes: (scriptAttempts === 1 ? [1, 2, 3] : [1, 2]).map(
+                      (sceneNumber) => ({ sceneNumber }),
+                    ),
                   }),
                 },
                 finish_reason: null,
@@ -1194,6 +1201,10 @@ test("POST /api/agent/approve/:runId rejects with feedback to rerun stage then a
     const last = events[events.length - 1];
     assert.equal(last.type, "run_done");
     assert.equal(last.artifacts.script.title, "修订版 v2");
+    assert.deepEqual(last.artifacts.script.scenes, [
+      { sceneNumber: 1 },
+      { sceneNumber: 2 },
+    ]);
     assert.equal(last.totalUsage.totalTokens, 20);
   } finally {
     await new Promise((resolve) => mockServer.close(resolve));
@@ -1808,6 +1819,14 @@ test("prompt-engine v4.0 exports compact high-density stage prompts and injects 
   assert.ok(formatted.includes("左眉尾浅疤"));
   assert.ok(formatted.includes("雨夜旧书店"));
   assert.ok(formatted.includes("火漆牛皮信封"));
+
+  const scriptUser = (attempt) =>
+    buildAgentStageUserPrompt("script", {
+      artifacts: { script: { title: "雨夜来信" } },
+      attempt,
+    });
+  assert.ok(scriptUser(2).includes("必须返回完整剧本"));
+  assert.ok(!scriptUser(1).includes("必须返回完整剧本"));
 
   const storyboardUser = buildAgentStageUserPrompt("storyboard", {
     artifacts: { script: { title: "雨夜来信" }, assets: sampleAssets },
