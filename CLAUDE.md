@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Engineering guide for **CineForge（创剧）v3.1.0** — a Tauri 2 desktop studio for going from screenplay to visual storyboard, generated media, and professional exports.
+Engineering guide for **CineForge（创剧）v3.4.0** — a Tauri 2 desktop studio for going from screenplay to visual storyboard, generated media, and professional exports.
 
 > User-facing overview: [README.md](./README.md)
 
@@ -9,32 +9,32 @@ Engineering guide for **CineForge（创剧）v3.1.0** — a Tauri 2 desktop stud
 ```text
 .
 ├── .github/workflows/ci.yml   # 3-job CI: pi-engine, frontend, rust-tauri
-├── pi-engine/                 # Managed local Node ESM sidecar (@mariozechner/pi-ai + pi-agent-core)
-│   ├── server.mjs             # Loopback HTTP/SSE server (Bearer token auth)
-│   ├── providers.mjs          # 31 built-in providers + custom OpenAI-compatible + secret redaction
-│   ├── oauth.mjs              # OAuth session manager (Anthropic, OpenAI Codex, GitHub Copilot)
-│   ├── auth-store.mjs         # Local credential/defaults persistence
-│   └── test/                  # node --test unit tests
 ├── src/                       # Vite + React 19 + TypeScript + Tailwind v4 frontend
-│   ├── App.tsx                # Direct workspace shell, shortcuts, Pi state orchestration
+│   ├── App.tsx                # Workspace shell: state, shortcuts, generation flows
 │   ├── index.css              # Dual-theme design tokens (warm paper light & dark editing room)
-│   ├── components/            # TopBar, EditorialPrimitives, PiMarginalia
-│   ├── lib/                   # Tauri IPC wrappers, Pi helpers, Fountain/PDF/CSV/archive exports
-│   ├── types/                 # Shared TypeScript interfaces
-│   └── views/                 # Screenplay, Visual Assets, Seedance, Media Prompts, Pipeline, Models & Auth
-└── src-tauri/                 # Tauri 2 Rust core + SQLite (WAL)
-    ├── Cargo.toml             # Rust crate metadata & dependencies
-    ├── tauri.conf.json        # Window, bundle, resources (../pi-engine), frontendDist (../dist)
-    ├── capabilities/          # Tauri capability permissions
-    └── src/
-        ├── main.rs            # Desktop binary entry
-        ├── lib.rs             # Tauri command registration & app lifecycle
-        ├── pi_sidecar.rs      # Spawns, authenticates, proxies, and shuts down pi-engine
-        ├── db/                # SQLite WAL init, schema, CRUD
-        ├── llm/               # Prompt templates & OpenAI-compatible proxy helpers
-        ├── services/          # Screenplay, assets, Seedance, media generation/review, agentic pipeline
-        └── utils/             # Parsers & helpers
+│   ├── components/            # Opening slate, director's table, contact sheet, drawers, modals, shot card
+│   ├── lib/                   # Logic without React, with unit tests beside it (*.test.ts)
+│   │   ├── tauri.ts           # Wrappers for every Tauri command the UI uses
+│   │   ├── script-store.ts    # Save queue for the script and the other steps of a project
+│   │   └── storyboard-store.ts# Save queue for shots, and migration of old localStorage shots
+│   └── types/                 # Shared TypeScript interfaces
+├── pi-engine/                 # Managed local Node ESM sidecar (@mariozechner/pi-ai + pi-agent-core)
+│   ├── server.mjs             # Loopback HTTP/SSE server (Bearer token auth); start here
+│   └── test/                  # node --test unit tests
+├── src-tauri/                 # Tauri 2 Rust core + SQLite (WAL)
+│   ├── tauri.conf.json        # Window, bundle, resources (../pi-engine), frontendDist (../dist)
+│   ├── capabilities/          # Tauri capability permissions
+│   └── src/
+│       ├── lib.rs             # Tauri command registration & app lifecycle
+│       ├── pi_sidecar.rs      # Spawns, authenticates, proxies, and shuts down pi-engine
+│       ├── db/                # SQLite schema, CRUD, project archive export and import
+│       ├── llm/               # Prompt templates & OpenAI-compatible proxy helpers
+│       ├── services/          # Project files (screenplay_store.rs) and domain services
+│       └── utils/             # Parsers & helpers
+└── dist/                      # Committed web build, updated with releases, not in feature PRs
 ```
+
+Some commands registered in `lib.rs` have no caller in the UI any more. `src/lib/tauri.ts` shows which ones do.
 
 ## Dev / Test / Build Commands
 
@@ -49,6 +49,7 @@ node --test           # unit tests
 # 2. Frontend (Vite + React 19 + TS + Tailwind v4)
 npm ci                # or npm install (repo root)
 npm run dev:web       # Vite dev server only
+npm test              # Vitest unit tests
 npm run build:web     # tsc --noEmit && vite build
 
 # 3. Rust / Tauri 2 backend
@@ -69,7 +70,7 @@ If Tauri's bundler skips DMG creation or needs a manual image, package the built
 ```bash
 hdiutil create -volname "CineForge" \
   -srcfolder src-tauri/target/release/bundle/macos/CineForge.app \
-  -ov -format UDZO CineForge-3.1.0.dmg
+  -ov -format UDZO CineForge-3.4.0.dmg
 ```
 
 ## Key Engineering Invariants
@@ -79,9 +80,11 @@ hdiutil create -volname "CineForge" \
 3. **Never hold `Mutex<Connection>` across `.await`**: Scope SQLite locks tightly inside synchronous blocks (e.g., `with_db`) and drop the guard before any async IPC, HTTP, or sidecar call.
 4. **Dual-theme CSS token discipline**: Follow **Stitch Option 3 — Quiet Daylight Editorial Studio** tokens defined in `src/index.css`. Use semantic CSS variables (`--color-paper`, `--color-paper-muted`, `--color-surface`, `--color-border`, `--color-ink`, `--color-ink-muted`, `--color-accent`, status tokens) so both warm paper light and dark editing room themes stay legible. Avoid hardcoding light-only hex colors in views or primitives.
 5. **Tauri JS/Rust minor version alignment**: Keep `@tauri-apps/api`, `@tauri-apps/cli`, and `@tauri-apps/plugin-*` minor versions in `package.json` aligned with the corresponding `tauri` and `tauri-plugin-*` crates in `src-tauri/Cargo.toml`.
-6. **Release version parity**: Keep the version string (`3.1.0`) synchronized across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
-7. **Bounded concurrency & human gates**: Seedance batch runs must use bounded concurrency with quality checks; Pi Agentic Director pipelines must preserve explicit human approval gates before advancing critical stages.
+6. **Release version parity**: Keep the version string (`3.4.0`) synchronized across `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
+7. **Human gates**: The agent pipeline must keep its explicit approval step after each stage.
+8. **Script writes go through `script-store.ts`**: Stage and flush edits there; never call `screenplayUpdateStepStructured` or `updateScriptBody` for an edit from a component. The project file is the source of truth, the SQLite task holds a copy.
+9. **Shots go through `storyboard-store.ts` into SQLite**: localStorage only holds shots of earlier versions until they are migrated.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on `push` to `master` and on `pull_request` with 3 parallel jobs: `pi-engine` (`node --test`), `frontend` (`npm run build:web`), and `rust-tauri` (`macos-latest`, `cargo clippy --all-targets -- -D warnings && cargo test`).
+`.github/workflows/ci.yml` runs on `push` to `master` and on `pull_request` with 3 parallel jobs: `pi-engine` (`node --test`), `frontend` (`npm test`, then `npm run build:web`), and `rust-tauri` (`macos-latest`, `cargo clippy --all-targets -- -D warnings && cargo test`).
