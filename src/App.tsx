@@ -65,6 +65,7 @@ import {
   stageShots,
 } from './lib/storyboard-store';
 import {
+  confirmAction,
   getAssetsByTask,
   getRecentScriptTasks,
   getVersion,
@@ -1542,9 +1543,27 @@ export function App() {
     ]
   );
 
+  const isConfirmingDeleteRef = useRef(false);
   const handleDeleteProject = useCallback(
     async (projectId: string, title: string) => {
-      if (!isTauri()) return;
+      if (!isTauri() || isConfirmingDeleteRef.current) return;
+      isConfirmingDeleteRef.current = true;
+      try {
+        const confirmed = await confirmAction(
+          `删除《${title}》？`,
+          '剧本和历史版本、分镜、资产、图片和视频都将无法再打开。此操作无法撤销。',
+          '删除'
+        );
+        if (!confirmed) return;
+      } catch (err) {
+        showToast(
+          `没有删除，确认窗口打不开：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+        return;
+      } finally {
+        isConfirmingDeleteRef.current = false;
+      }
       try {
         await deleteProject(projectId);
         const list = await refreshRecentProjects();

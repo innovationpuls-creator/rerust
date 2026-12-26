@@ -7,6 +7,7 @@ import {
   Square,
   X,
 } from 'lucide-react';
+import { formatStageOutput } from '../lib/agent-artifacts';
 import {
   DirectorApprovalStamp,
   DIRECTOR_EASE,
@@ -52,16 +53,6 @@ const STAGES: Array<{ id: AgentStageId; label: string }> = [
   { id: 'storyboard', label: 'Seedance 分镜' },
   { id: 'media_prompts', label: '画面提示词' },
 ];
-
-function formatApprovalPreview(output: unknown): string {
-  if (typeof output === 'string') return output;
-  if (output == null) return '';
-  try {
-    return JSON.stringify(output, null, 2);
-  } catch {
-    return String(output);
-  }
-}
 
 export function AgentFilmstripBar({
   visible,
@@ -239,7 +230,7 @@ export function AgentFilmstripBar({
 
               <div className="flex-1 overflow-y-auto px-6 py-5">
                 <pre className="whitespace-pre-wrap rounded-[8px] border border-[var(--color-border)] bg-[var(--color-paper)]/80 p-4 font-display text-[13.5px] leading-[1.85] text-[var(--color-ink)]">
-                  {formatApprovalPreview(pendingApproval.output)}
+                  {formatStageOutput(pendingApproval.stage, pendingApproval.output)}
                 </pre>
               </div>
 
