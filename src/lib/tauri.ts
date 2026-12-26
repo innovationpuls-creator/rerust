@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event';
+import { ask } from '@tauri-apps/plugin-dialog';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import type {
   AgentEvent,
@@ -560,6 +561,11 @@ export function screenplayGetCachedSelfcheck(payload: {
 }
 
 // ── File Pickers & System ──
+
+/** Ask in a system dialog before a step that cannot be undone. Anything but the confirm button is a no. */
+export function confirmAction(title: string, message: string, okLabel: string): Promise<boolean> {
+  return ask(message, { title, kind: 'warning', okLabel, cancelLabel: '取消' });
+}
 
 export function selectTextFile(): Promise<FileSelectTextResult> {
   return invoke<FileSelectTextResult>('select_text_file');
