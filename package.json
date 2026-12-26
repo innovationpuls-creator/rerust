@@ -6,6 +6,7 @@
   "scripts": {
     "dev:web": "vite",
     "build:web": "tsc --noEmit && vite build",
+    "test": "vitest run",
     "dev": "tauri dev",
     "build": "tauri build",
     "tauri": "tauri"
@@ -28,6 +29,7 @@
     "@vitejs/plugin-react": "^4.4.1",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^4.1.12"
   }
 }
