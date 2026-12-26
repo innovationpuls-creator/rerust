@@ -4,7 +4,7 @@ import type { MediaGenerationRecord } from '../types/cineforge';
 import { isPlayable, videoSources } from './media';
 import { setUpDesktop, tearDownDesktop } from './test-env';
 
-function makeVideo(changes: Partial<MediaGenerationRecord> = {}): MediaGenerationRecord {
+function makeRecord(changes: Partial<MediaGenerationRecord> = {}): MediaGenerationRecord {
   return { id: 'm1', kind: 'video', prompt: '', status: 'completed', createdAt: '', ...changes };
 }
 
@@ -21,24 +21,29 @@ afterEach(tearDownDesktop);
 describe('videoSources', () => {
   it('prefers the local copy to the link that expires', () => {
     setUpFileAccess();
-    expect(videoSources(makeVideo({ filePath, videoUrl }))).toEqual([
+    expect(videoSources(makeRecord({ filePath, videoUrl }))).toEqual([
       `asset://localhost/${encodeURIComponent(filePath)}`,
       videoUrl,
     ]);
   });
 
   it('has only the link in a browser, which cannot open local files', () => {
-    expect(videoSources(makeVideo({ filePath, videoUrl }))).toEqual([videoUrl]);
+    expect(videoSources(makeRecord({ filePath, videoUrl }))).toEqual([videoUrl]);
   });
 });
 
 describe('isPlayable', () => {
   it('needs a finished video with a source', () => {
     setUpFileAccess();
-    expect(isPlayable(makeVideo({ filePath }))).toBe(true);
-    expect(isPlayable(makeVideo())).toBe(false);
+    expect(isPlayable(makeRecord({ filePath }))).toBe(true);
+    expect(isPlayable(makeRecord())).toBe(false);
     for (const status of ['processing', 'failed', 'cancelled']) {
-      expect(isPlayable(makeVideo({ status, filePath, videoUrl }))).toBe(false);
+      expect(isPlayable(makeRecord({ status, filePath, videoUrl }))).toBe(false);
     }
+  });
+
+  it('needs the picture itself for an image', () => {
+    expect(isPlayable(makeRecord({ kind: 'image', dataUrl: 'data:image/png;base64,AA==' }))).toBe(true);
+    expect(isPlayable(makeRecord({ kind: 'image' }))).toBe(false);
   });
 });

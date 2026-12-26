@@ -149,6 +149,14 @@ describe('a watched job', () => {
     expect(await pollsDuring(2.5 * SECOND)).toBe(1);
   });
 
+  it('can be watched again after it ended', async () => {
+    poll.mockResolvedValue(job('completed'));
+    watcher.watch('j1');
+    await wait(MINUTE);
+    watcher.watch('j1');
+    expect(await pollsDuring(MINUTE)).toBe(1);
+  });
+
   it.each(['completed', 'failed', 'cancelled'])(
     'reports each change of status once and ends when it is %s',
     async (ending) => {
