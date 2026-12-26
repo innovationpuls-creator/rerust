@@ -746,6 +746,11 @@ async function route(req, res) {
     return sendJson(res, 200, result);
   }
 
+  if (method === "POST" && pathname === "/api/media/cancel") {
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, await mediaGenerator.cancel(body));
+  }
+
   if (method === "GET" && pathname.startsWith("/api/media/video-status/")) {
     const jobId = decodeURIComponent(
       pathname.slice("/api/media/video-status/".length),
