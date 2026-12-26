@@ -10,6 +10,7 @@ import {
   Printer,
   User,
 } from 'lucide-react';
+import { isPlayable } from '../lib/media';
 import { DIRECTOR_EASE } from '../lib/motion';
 import { formatDurationLabel, matchShotsToScene } from '../lib/scenes';
 import type {
@@ -19,6 +20,7 @@ import type {
   ParsedScene,
   ShotCardData,
 } from '../types/cineforge';
+import { VideoPlayer } from './VideoPlayer';
 
 export interface FilmContactSheetViewProps {
   projectTitle: string;
@@ -68,7 +70,7 @@ export function FilmContactSheetView({
   const mediaByUnit = useMemo(() => {
     const map = new Map<number, MediaGenerationRecord>();
     for (const rec of mediaGenerations) {
-      if (rec.status !== 'completed' || typeof rec.unitIndex !== 'number') continue;
+      if (!isPlayable(rec) || typeof rec.unitIndex !== 'number') continue;
       if (!map.has(rec.unitIndex)) {
         map.set(rec.unitIndex, rec);
       }
@@ -193,17 +195,17 @@ export function FilmContactSheetView({
                           className="editorial-card group flex flex-col overflow-hidden rounded-[7px] text-left"
                         >
                           <div className="relative aspect-video w-full overflow-hidden bg-[var(--color-paper-muted)]">
-                            {media?.dataUrl ? (
+                            {media?.kind === 'video' ? (
+                              <VideoPlayer
+                                record={media}
+                                muted
+                                className="h-full w-full object-cover"
+                              />
+                            ) : media?.dataUrl ? (
                               <img
                                 src={media.dataUrl}
                                 alt={shot.title}
                                 className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
-                              />
-                            ) : media?.videoUrl ? (
-                              <video
-                                src={media.videoUrl}
-                                muted
-                                className="h-full w-full object-cover"
                               />
                             ) : (
                               <div className="flex h-full w-full items-center justify-center bg-[var(--color-paper-muted)]/75">

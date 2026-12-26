@@ -326,7 +326,7 @@ export interface MediaGenerationRecord {
   prompt: string;
   model?: string | null;
   provider?: string | null;
-  status: 'queued' | 'running' | 'completed' | 'failed' | string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
   jobId?: string | null;
   filePath?: string | null;
   dataUrl?: string | null;
@@ -340,7 +340,9 @@ export interface MediaGenerationRecord {
 export interface VideoJobStatus {
   id?: string;
   jobId: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | string;
+  /** Only on a cancelled job: whether the upstream service accepted the cancel too */
+  remoteCancelled?: boolean;
   videoUrl?: string | null;
   filePath?: string | null;
   dataUrl?: string | null;
