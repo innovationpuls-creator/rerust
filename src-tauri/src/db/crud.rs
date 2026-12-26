@@ -548,31 +548,33 @@ pub fn update_script_body(conn: &Connection, task_id: &str, new_body: &str) -> R
         if tasks == 0 {
             return Ok(false);
         }
-        let outputs = tx.execute(
-            "UPDATE script_outputs SET script_body = ?1, plot_outline = ?1
-             WHERE id = (SELECT id FROM script_outputs WHERE task_id = ?2 ORDER BY created_at DESC LIMIT 1)",
-            params![new_body, task_id],
-        )?;
-        if outputs == 0 {
-            insert_script_body(&tx, task_id, new_body, &t)?;
-        }
+        write_newest_script_body(&tx, task_id, new_body, &t)?;
         tx.commit()?;
         Ok(true)
     })()
     .map_err(|e| format!("保存剧本失败：{}", e))
 }
 
-fn insert_script_body(
+/// Set the text of a task's newest output, or add its first one.
+fn write_newest_script_body(
     tx: &Transaction<'_>,
     task_id: &str,
     body: &str,
     created_at: &str,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "INSERT INTO script_outputs (id, task_id, characters_json, plot_outline, script_body, created_at)
-         VALUES (?1, ?2, '[]', ?3, ?3, ?4)",
-        params![uuid(), task_id, body, created_at],
-    )
+) -> rusqlite::Result<()> {
+    let outputs = tx.execute(
+        "UPDATE script_outputs SET script_body = ?1, plot_outline = ?1
+         WHERE id = (SELECT id FROM script_outputs WHERE task_id = ?2 ORDER BY created_at DESC LIMIT 1)",
+        params![body, task_id],
+    )?;
+    if outputs == 0 {
+        tx.execute(
+            "INSERT INTO script_outputs (id, task_id, characters_json, plot_outline, script_body, created_at)
+             VALUES (?1, ?2, '[]', ?3, ?3, ?4)",
+            params![uuid(), task_id, body, created_at],
+        )?;
+    }
+    Ok(())
 }
 
 // ── Import Existing Script ──
@@ -3090,6 +3092,35 @@ fn find_matching_screenplay_project(
     None
 }
 
+/// Read one row for an archive: null when there is none, an error when it cannot be read.
+fn query_archive_row(
+    conn: &Connection,
+    sql: &str,
+    id: Option<&str>,
+    to_json: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    let row = query_archive_rows(conn, sql, id, to_json)?.into_iter().next();
+    Ok(row.unwrap_or(serde_json::Value::Null))
+}
+
+/// Read all rows for an archive. An archive must never miss rows silently, so any error is returned.
+fn query_archive_rows(
+    conn: &Connection,
+    sql: &str,
+    id: Option<&str>,
+    to_json: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(id) = id else {
+        return Ok(Vec::new());
+    };
+    (|| -> rusqlite::Result<Vec<serde_json::Value>> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params![id], to_json)?;
+        rows.collect()
+    })()
+    .map_err(|e| format!("读取项目数据失败：{}", e))
+}
+
 /// `project_id` may be the id of a screenplay record or of a row in `projects`.
 pub fn export_project_archive(
     conn: &Connection,
@@ -3135,192 +3166,148 @@ pub fn export_project_archive(
         find_matching_screenplay_project(resolved_project_id.as_deref(), resolved_task_id.as_deref())
     });
 
-    let project = resolved_project_id
-        .as_deref()
-        .and_then(|pid| {
-            conn.query_row(
-                "SELECT id, name, module_type, status, created_at, updated_at
-                 FROM projects WHERE id = ?1",
-                params![pid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "id": row.get::<_, String>(0)?,
-                        "name": row.get::<_, String>(1)?,
-                        "moduleType": row.get::<_, String>(2)?,
-                        "status": row.get::<_, String>(3)?,
-                        "createdAt": row.get::<_, String>(4)?,
-                        "updatedAt": row.get::<_, String>(5)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+    let project = query_archive_row(
+        conn,
+        "SELECT id, name, module_type, status, created_at, updated_at
+         FROM projects WHERE id = ?1",
+        resolved_project_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "moduleType": row.get::<_, String>(2)?,
+                "status": row.get::<_, String>(3)?,
+                "createdAt": row.get::<_, String>(4)?,
+                "updatedAt": row.get::<_, String>(5)?,
+            }))
+        },
+    )?;
 
-    let script_task = resolved_task_id
-        .as_deref()
-        .and_then(|tid| {
-            conn.query_row(
-                "SELECT id, project_id, mode, input_summary, genre, style, duration, stage, created_at, updated_at
-                 FROM script_tasks WHERE id = ?1",
-                params![tid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "id": row.get::<_, String>(0)?,
-                        "projectId": row.get::<_, String>(1)?,
-                        "mode": row.get::<_, String>(2)?,
-                        "inputSummary": row.get::<_, Option<String>>(3)?,
-                        "genre": row.get::<_, Option<String>>(4)?,
-                        "style": row.get::<_, Option<String>>(5)?,
-                        "duration": row.get::<_, Option<String>>(6)?,
-                        "stage": row.get::<_, String>(7)?,
-                        "createdAt": row.get::<_, String>(8)?,
-                        "updatedAt": row.get::<_, String>(9)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+    let script_task = query_archive_row(
+        conn,
+        "SELECT id, project_id, mode, input_summary, genre, style, duration, stage, created_at, updated_at
+         FROM script_tasks WHERE id = ?1",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "projectId": row.get::<_, String>(1)?,
+                "mode": row.get::<_, String>(2)?,
+                "inputSummary": row.get::<_, Option<String>>(3)?,
+                "genre": row.get::<_, Option<String>>(4)?,
+                "style": row.get::<_, Option<String>>(5)?,
+                "duration": row.get::<_, Option<String>>(6)?,
+                "stage": row.get::<_, String>(7)?,
+                "createdAt": row.get::<_, String>(8)?,
+                "updatedAt": row.get::<_, String>(9)?,
+            }))
+        },
+    )?;
 
     if project.is_null() && script_task.is_null() && screenplay_record.is_none() {
         return Err("未找到对应的项目或剧本任务，无法导出归档".to_string());
     }
 
-    let script_outputs: Vec<serde_json::Value> = resolved_task_id
-        .as_deref()
-        .map(|tid| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, task_id, characters_json, plot_outline, script_body, hook_opening, storyboard_base, raw_response, created_at
-                 FROM script_outputs WHERE task_id = ?1 ORDER BY created_at DESC",
-            ) else {
-                return Vec::new();
-            };
-            let Ok(rows) = stmt.query_map(params![tid], |row| {
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "taskId": row.get::<_, String>(1)?,
-                    "charactersJson": row.get::<_, Option<String>>(2)?,
-                    "plotOutline": row.get::<_, Option<String>>(3)?,
-                    "scriptBody": row.get::<_, Option<String>>(4)?,
-                    "hookOpening": row.get::<_, Option<String>>(5)?,
-                    "storyboardBase": row.get::<_, Option<String>>(6)?,
-                    "rawResponse": row.get::<_, Option<String>>(7)?,
-                    "createdAt": row.get::<_, String>(8)?,
-                }))
-            }) else {
-                return Vec::new();
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        })
-        .unwrap_or_default();
+    let script_outputs = query_archive_rows(
+        conn,
+        "SELECT id, task_id, characters_json, plot_outline, script_body, hook_opening, storyboard_base, raw_response, created_at
+         FROM script_outputs WHERE task_id = ?1 ORDER BY created_at DESC",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "charactersJson": row.get::<_, Option<String>>(2)?,
+                "plotOutline": row.get::<_, Option<String>>(3)?,
+                "scriptBody": row.get::<_, Option<String>>(4)?,
+                "hookOpening": row.get::<_, Option<String>>(5)?,
+                "storyboardBase": row.get::<_, Option<String>>(6)?,
+                "rawResponse": row.get::<_, Option<String>>(7)?,
+                "createdAt": row.get::<_, String>(8)?,
+            }))
+        },
+    )?;
 
-    let assets: Vec<serde_json::Value> = resolved_task_id
-        .as_deref()
-        .map(|tid| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, task_id, asset_type, asset_data_json, created_at
-                 FROM asset_records WHERE task_id = ?1 ORDER BY created_at ASC",
-            ) else {
-                return Vec::new();
-            };
-            let Ok(rows) = stmt.query_map(params![tid], |row| {
-                let raw: String = row.get(3)?;
-                let parsed = serde_json::from_str::<serde_json::Value>(&raw)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "taskId": row.get::<_, String>(1)?,
-                    "assetType": row.get::<_, String>(2)?,
-                    "assetDataJson": raw,
-                    "assetData": parsed,
-                    "createdAt": row.get::<_, String>(4)?,
-                }))
-            }) else {
-                return Vec::new();
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        })
-        .unwrap_or_default();
+    let assets = query_archive_rows(
+        conn,
+        "SELECT id, task_id, asset_type, asset_data_json, created_at
+         FROM asset_records WHERE task_id = ?1 ORDER BY created_at ASC",
+        resolved_task_id.as_deref(),
+        |row| {
+            let raw: String = row.get(3)?;
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "assetType": row.get::<_, String>(2)?,
+                "assetDataJson": raw,
+                "assetData": parsed,
+                "createdAt": row.get::<_, String>(4)?,
+            }))
+        },
+    )?;
 
-    let seedance_analysis = resolved_task_id
-        .as_deref()
-        .and_then(|tid| {
-            conn.query_row(
-                "SELECT task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at
-                 FROM seedance_analysis WHERE task_id = ?1",
-                params![tid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "taskId": row.get::<_, String>(0)?,
-                        "paragraphIndexJson": row.get::<_, String>(1)?,
-                        "structureType": row.get::<_, Option<String>>(2)?,
-                        "emotionMapJson": row.get::<_, String>(3)?,
-                        "unitsPlanJson": row.get::<_, String>(4)?,
-                        "totalSec": row.get::<_, Option<i64>>(5)?,
-                        "totalUnits": row.get::<_, Option<i64>>(6)?,
-                        "createdAt": row.get::<_, String>(7)?,
-                        "updatedAt": row.get::<_, String>(8)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+    let seedance_analysis = query_archive_row(
+        conn,
+        "SELECT task_id, paragraph_index_json, structure_type, emotion_map_json, units_plan_json, total_sec, total_units, created_at, updated_at
+         FROM seedance_analysis WHERE task_id = ?1",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "taskId": row.get::<_, String>(0)?,
+                "paragraphIndexJson": row.get::<_, String>(1)?,
+                "structureType": row.get::<_, Option<String>>(2)?,
+                "emotionMapJson": row.get::<_, String>(3)?,
+                "unitsPlanJson": row.get::<_, String>(4)?,
+                "totalSec": row.get::<_, Option<i64>>(5)?,
+                "totalUnits": row.get::<_, Option<i64>>(6)?,
+                "createdAt": row.get::<_, String>(7)?,
+                "updatedAt": row.get::<_, String>(8)?,
+            }))
+        },
+    )?;
 
-    let seedance_units: Vec<serde_json::Value> = resolved_task_id
-        .as_deref()
-        .map(|tid| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, error_message, created_at, updated_at
-                 FROM seedance_units WHERE task_id = ?1 ORDER BY unit_index ASC",
-            ) else {
-                return Vec::new();
-            };
-            let Ok(rows) = stmt.query_map(params![tid], |row| {
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "taskId": row.get::<_, String>(1)?,
-                    "unitIndex": row.get::<_, i64>(2)?,
-                    "durationSec": row.get::<_, Option<i64>>(3)?,
-                    "sceneType": row.get::<_, Option<String>>(4)?,
-                    "subShotCount": row.get::<_, Option<i64>>(5)?,
-                    "copyArea": row.get::<_, Option<String>>(6)?,
-                    "noteAreaJson": row.get::<_, Option<String>>(7)?,
-                    "status": row.get::<_, String>(8)?,
-                    "retryCount": row.get::<_, i64>(9)?,
-                    "errorMessage": row.get::<_, Option<String>>(10)?,
-                    "createdAt": row.get::<_, String>(11)?,
-                    "updatedAt": row.get::<_, String>(12)?,
-                }))
-            }) else {
-                return Vec::new();
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        })
-        .unwrap_or_default();
+    let seedance_units = query_archive_rows(
+        conn,
+        "SELECT id, task_id, unit_index, duration_sec, scene_type, sub_shot_count, copy_area, note_area_json, status, retry_count, error_message, created_at, updated_at
+         FROM seedance_units WHERE task_id = ?1 ORDER BY unit_index ASC",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "unitIndex": row.get::<_, i64>(2)?,
+                "durationSec": row.get::<_, Option<i64>>(3)?,
+                "sceneType": row.get::<_, Option<String>>(4)?,
+                "subShotCount": row.get::<_, Option<i64>>(5)?,
+                "copyArea": row.get::<_, Option<String>>(6)?,
+                "noteAreaJson": row.get::<_, Option<String>>(7)?,
+                "status": row.get::<_, String>(8)?,
+                "retryCount": row.get::<_, i64>(9)?,
+                "errorMessage": row.get::<_, Option<String>>(10)?,
+                "createdAt": row.get::<_, String>(11)?,
+                "updatedAt": row.get::<_, String>(12)?,
+            }))
+        },
+    )?;
 
-    let prompt_output = resolved_task_id
-        .as_deref()
-        .and_then(|tid| {
-            conn.query_row(
-                "SELECT id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at
-                 FROM prompt_output_records WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                params![tid],
-                |row| {
-                    Ok(serde_json::json!({
-                        "id": row.get::<_, String>(0)?,
-                        "taskId": row.get::<_, String>(1)?,
-                        "gridGroupsJson": row.get::<_, String>(2)?,
-                        "seedanceGroupsJson": row.get::<_, String>(3)?,
-                        "generationModel": row.get::<_, Option<String>>(4)?,
-                        "createdAt": row.get::<_, String>(5)?,
-                    }))
-                },
-            )
-            .ok()
-        })
-        .unwrap_or(serde_json::Value::Null);
+    let prompt_output = query_archive_row(
+        conn,
+        "SELECT id, task_id, grid_groups_json, seedance_groups_json, generation_model, created_at
+         FROM prompt_output_records WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        resolved_task_id.as_deref(),
+        |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "taskId": row.get::<_, String>(1)?,
+                "gridGroupsJson": row.get::<_, String>(2)?,
+                "seedanceGroupsJson": row.get::<_, String>(3)?,
+                "generationModel": row.get::<_, Option<String>>(4)?,
+                "createdAt": row.get::<_, String>(5)?,
+            }))
+        },
+    )?;
 
     let mut media_generations = match resolved_task_id.as_deref() {
         Some(tid) => query_media_generations(conn, None, Some(tid), -1)
@@ -3555,9 +3542,11 @@ pub fn import_project_archive(
         &genre,
         first_script_body.as_deref(),
     );
-    if first_script_body.is_none() {
-        if let Some(body) = extract_script_from_steps(&screenplay_record, &SCRIPT_STEPS) {
-            insert_script_body(&tx, &new_task_id, &body, &ts)
+    // The archived outputs can be older than the record, or missing
+    let script = extract_script_from_steps(&screenplay_record, &SCRIPT_STEPS);
+    if script != first_script_body {
+        if let Some(body) = script {
+            write_newest_script_body(&tx, &new_task_id, &body, &ts)
                 .map_err(|e| format!("导入剧本输出失败：{}", e))?;
         }
     }
@@ -5557,6 +5546,29 @@ mod tests {
         assert_eq!(imported["projectName"], "怀表");
         let rec = screenplay_store::load_project(imported["projectId"].as_str().unwrap()).unwrap();
         assert_eq!(extract_script_from_steps(&rec, &[8, 5]).as_deref(), Some("改过的剧本"));
+        let task = load_script_task(&conn, imported["taskId"].as_str().unwrap()).unwrap();
+        assert_eq!(task["outputs"].as_array().unwrap().len(), 1);
+        assert_eq!(task["outputs"][0]["scriptBody"], "改过的剧本");
+    }
+
+    #[test]
+    fn export_fails_when_a_table_cannot_be_read() {
+        let _projects = TempProjects::new();
+        for table in [
+            "script_outputs",
+            "asset_records",
+            "seedance_analysis",
+            "seedance_units",
+            "prompt_output_records",
+            "media_generations",
+        ] {
+            let conn = setup_memory_db();
+            let draft = draft_task(&conn);
+            let export = || export_project_archive(&conn, Some(&draft.project_id), None);
+            assert!(export().is_ok());
+            conn.execute_batch(&format!("DROP TABLE {}", table)).unwrap();
+            assert!(export().is_err(), "{} was skipped", table);
+        }
     }
 
     #[test]

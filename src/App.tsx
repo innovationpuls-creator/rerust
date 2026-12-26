@@ -35,19 +35,19 @@ import {
   createNextSceneTemplate,
   ensureLinkedTaskId,
   extractJsonFromAiText,
-  extractBestScriptText,
   parseAssetRecordsToBible,
   parseScreenplayScenes,
+  readScript,
   rebuildScriptFromScenes,
   replaceSceneContent,
   toSeedanceUnits,
 } from './lib/scenes';
 import {
   copyScriptToTask,
-  discardScript,
+  deleteProject,
+  exportProject,
   flushScript,
   hasUnsavedScript,
-  MissingTaskError,
   readProject,
   stageScript,
   type ScriptEdit,
@@ -63,7 +63,6 @@ import {
   stageShots,
 } from './lib/storyboard-store';
 import {
-  exportProjectArchive,
   getAssetsByTask,
   getRecentScriptTasks,
   getVersion,
@@ -87,7 +86,6 @@ import {
   piVideoStatus,
   runPromptQualityCheck,
   screenplayCreateProject,
-  screenplayDeleteProject,
   screenplayGetProject,
   screenplayListRecentProjects,
   selectTextFile,
@@ -280,27 +278,6 @@ function detectPreviewMode(): PreviewMode {
     // Ignore URL parsing errors
   }
   return null;
-}
-
-function cleanExtractedScriptText(raw: string): string {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      if (
-        parsed &&
-        typeof parsed === 'object' &&
-        typeof parsed.content === 'string' &&
-        Object.keys(parsed).length <= 2
-      ) {
-        return parsed.content.trim() ? parsed.content : '';
-      }
-    } catch {
-      // Keep raw text if not valid JSON
-    }
-  }
-  return raw;
 }
 
 function initialAgentStageStatuses(): Record<AgentStageId, AgentStageStatus> {
@@ -549,6 +526,8 @@ export function App() {
   const saveSavedTimerRef = useRef<number | null>(null);
   const scriptSaveFailedRef = useRef(false);
   const scriptCopyFailedRef = useRef(false);
+  // Counts requests to show a project, so that a slow one cannot replace a later one
+  const openSeqRef = useRef(0);
   const piRefreshSeqRef = useRef(0);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const activeProjectTitleRef = useRef<string | null>(activeProjectTitle);
@@ -570,6 +549,9 @@ export function App() {
 
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
+    // Failures of another project say nothing about this one
+    scriptSaveFailedRef.current = false;
+    scriptCopyFailedRef.current = false;
   }, [activeProjectId]);
 
   useEffect(() => {
@@ -668,18 +650,19 @@ export function App() {
     [showToast]
   );
 
-  /** Save a script edit now. False means it is kept for the next save; the user is told once per run of failures. */
-  const saveScript = useCallback(
-    async (edit: ScriptEdit): Promise<boolean> => {
-      const showStatus = (status: 'saving' | 'saved' | 'failed') => {
-        if (activeProjectIdRef.current === edit.projectId) setSaveStatus(status);
-      };
-      stageScript(edit);
-      showStatus('saving');
+  /** Save a project's edits now. False means some are kept for the next save; the user is told once per run of failures. */
+  const flushEdits = useCallback(
+    async (projectId: string): Promise<boolean> => {
+      const isActive = () => activeProjectIdRef.current === projectId;
+      if (!hasUnsavedScript(projectId)) {
+        if (isActive()) setSaveStatus((prev) => (prev === 'failed' ? 'idle' : prev));
+        return true;
+      }
+      if (isActive()) setSaveStatus('saving');
       try {
-        reportScriptCopy(await flushScript(edit.projectId));
+        reportScriptCopy(await flushScript(projectId));
       } catch (err) {
-        showStatus('failed');
+        if (isActive()) setSaveStatus('failed');
         if (!scriptSaveFailedRef.current) {
           showToast(
             `剧本没有保存成功，改动暂时只在界面上：${err instanceof Error ? err.message : String(err)}`,
@@ -691,8 +674,8 @@ export function App() {
       }
       scriptSaveFailedRef.current = false;
       // A newer edit reports for itself
-      if (hasUnsavedScript(edit.projectId)) return true;
-      showStatus('saved');
+      if (hasUnsavedScript(projectId) || !isActive()) return true;
+      setSaveStatus('saved');
       if (saveSavedTimerRef.current) window.clearTimeout(saveSavedTimerRef.current);
       saveSavedTimerRef.current = window.setTimeout(
         () => setSaveStatus((prev) => (prev === 'saved' ? 'idle' : prev)),
@@ -701,6 +684,14 @@ export function App() {
       return true;
     },
     [reportScriptCopy, showToast]
+  );
+
+  const saveScript = useCallback(
+    (edit: ScriptEdit): Promise<boolean> => {
+      stageScript(edit);
+      return flushEdits(edit.projectId);
+    },
+    [flushEdits]
   );
 
   const handleToggleTheme = useCallback(() => {
@@ -857,6 +848,8 @@ export function App() {
         return;
       }
 
+      const seq = ++openSeqRef.current;
+      const isStale = () => openSeqRef.current !== seq;
       try {
         const outgoingId = activeProjectIdRef.current;
         if (outgoingId && outgoingId !== projectId) {
@@ -869,7 +862,8 @@ export function App() {
         }
         // An edit that still cannot be saved is shown as unsaved below
         await flushScript(projectId).catch(() => {});
-        const { project: proj, edit } = await readProject(projectId);
+        const proj = await readProject(projectId);
+        if (isStale()) return;
         if (!proj) {
           showToast('未找到该项目数据', 'warn');
           return;
@@ -877,12 +871,12 @@ export function App() {
         const resolvedTitle =
           proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本';
         const linkedId = proj.linkedScriptTaskId || options?.fallbackTaskId || null;
-        const stored = extractBestScriptText(proj, null);
-        let text = edit?.text ?? cleanExtractedScriptText(stored.text);
+        const script = readScript(proj, null);
+        let { text } = script;
 
         // Set the script together with the project, so typing never saves one project's text into another
         setScriptText(text);
-        setSourceStep(edit?.stepNumber ?? stored.sourceStep ?? 5);
+        setSourceStep(script.sourceStep);
         setActiveProjectId(proj.projectId);
         activeProjectIdRef.current = proj.projectId;
         setActiveProject(proj);
@@ -892,14 +886,14 @@ export function App() {
         setComposerError(null);
         setComposerErrorCanRetrySlate(false);
         setActiveSceneIndex(0);
-        setSaveStatus(edit ? 'failed' : 'idle');
+        setSaveStatus(hasUnsavedScript(projectId) ? 'failed' : 'idle');
         setActiveTaskId(linkedId);
         setShots([]);
 
         const taskRes = await loadTaskRelatedData(proj.projectId, linkedId);
-        if (activeProjectIdRef.current !== proj.projectId) return;
+        if (isStale()) return;
         if (!text.trim()) {
-          text = cleanExtractedScriptText(extractBestScriptText(null, taskRes).text);
+          text = readScript(null, taskRes).text;
           setScriptText(text);
         }
 
@@ -919,6 +913,7 @@ export function App() {
           setWorkspaceMode('table');
         }
       } catch (err) {
+        if (isStale()) return;
         showToast(
           `加载项目失败：${err instanceof Error ? err.message : String(err)}`,
           'error'
@@ -928,39 +923,32 @@ export function App() {
     [loadTaskRelatedData, showToast]
   );
 
-  /** Save, then show what is stored. Returns the stored script. Throws when any of it fails. */
-  const reloadActiveProject = useCallback(async (): Promise<string> => {
-    if (!activeProjectId) return '';
-    await flushScript(activeProjectId);
-    scriptSaveFailedRef.current = false;
-    const { project: proj, edit } = await readProject(activeProjectId);
-    if (!proj) throw new Error('未找到该项目数据');
-    const stored = extractBestScriptText(proj, null);
-    const text = edit?.text ?? cleanExtractedScriptText(stored.text);
-    if (activeProjectIdRef.current === activeProjectId) {
-      setSaveStatus((prev) => (prev === 'failed' ? 'idle' : prev));
-      setActiveProject(proj);
-      setActiveProjectTitle(proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本');
-      if (text.trim()) {
-        setScriptText(text);
-        setSourceStep(edit?.stepNumber ?? stored.sourceStep ?? 5);
-      }
-    }
-    return text;
-  }, [activeProjectId]);
-
-  /** Bring the main view and the linked task up to date. False means the view may be behind; the user is told. */
+  /**
+   * Save, then bring the main view and the linked task up to date. Edits that cannot be saved are shown as they are.
+   * False means that the project could not be read, so the view may be behind; the user is told.
+   */
   const refreshActiveProject = useCallback(async (): Promise<boolean> => {
     if (!activeProjectId || !isTauri()) return true;
-    let text: string;
+    let script: { text: string; sourceStep: number };
     try {
-      text = await reloadActiveProject();
+      await flushEdits(activeProjectId);
+      const proj = await readProject(activeProjectId);
+      if (!proj) throw new Error('未找到该项目数据');
+      script = readScript(proj, null);
+      if (activeProjectIdRef.current === activeProjectId) {
+        setActiveProject(proj);
+        setActiveProjectTitle(proj.init?.name || proj.init?.concept?.slice(0, 18) || '未命名剧本');
+        if (script.text.trim()) {
+          setScriptText(script.text);
+          setSourceStep(script.sourceStep);
+        }
+      }
     } catch (err) {
       showToast(`刷新项目失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       return false;
     }
-    if (activeTaskId && text.trim()) {
-      await copyScriptToTask(activeProjectId, activeTaskId, text).then(
+    if (activeTaskId && script.text.trim()) {
+      await copyScriptToTask(activeProjectId, activeTaskId, script.sourceStep, script.text).then(
         () => reportScriptCopy(null),
         reportScriptCopy
       );
@@ -970,13 +958,13 @@ export function App() {
   }, [
     activeProjectId,
     activeTaskId,
+    flushEdits,
     refreshRecentProjects,
-    reloadActiveProject,
     reportScriptCopy,
     showToast,
   ]);
 
-  // The drawer edits its own copy of the steps, so it has to start from the latest ones
+  // The drawer shows all steps of the project, so it has to start from the latest ones
   const openArchiveDrawer = useCallback(async () => {
     if (await refreshActiveProject()) setArchiveDrawerOpen(true);
   }, [refreshActiveProject]);
@@ -1046,7 +1034,7 @@ export function App() {
         setPiModalOpen(true);
       } else if (e.key === '\\') {
         e.preventDefault();
-        // The drawer closes itself, after saving
+        // The drawer closes itself, after updating the main view
         if (archiveDrawerOpen) window.dispatchEvent(new CustomEvent('cineforge:escape'));
         else void openArchiveDrawer();
       } else if (e.key === '1' && activeProjectId) {
@@ -1111,7 +1099,7 @@ export function App() {
     const id = await ensureLinkedTaskId(activeProjectId, activeTaskId);
     if (id) {
       if (scriptText.trim()) {
-        await copyScriptToTask(activeProjectId, id, scriptText).then(
+        await copyScriptToTask(activeProjectId, id, sourceStep ?? 5, scriptText).then(
           () => reportScriptCopy(null),
           reportScriptCopy
         );
@@ -1124,7 +1112,15 @@ export function App() {
       if (shots.length > 0) await persistShots(id, (taskId) => saveAllShots(taskId, shots));
     }
     return id;
-  }, [activeProjectId, activeTaskId, persistShots, reportScriptCopy, scriptText, shots]);
+  }, [
+    activeProjectId,
+    activeTaskId,
+    persistShots,
+    reportScriptCopy,
+    scriptText,
+    shots,
+    sourceStep,
+  ]);
 
   // Change Pi defaults
   const handleChangeDefaults = useCallback(
@@ -1240,32 +1236,30 @@ export function App() {
       setIsGeneratingScript(true);
       let targetProjectId: string | null = input.projectId || null;
       let streamedText = '';
+      const seq = ++openSeqRef.current;
+      const isReplaced = () => {
+        if (openSeqRef.current === seq) return false;
+        showToast('已切换到其他项目，没有开始生成剧本', 'info');
+        return true;
+      };
 
       try {
-        let targetTaskId: string | null = null;
-
-        if (targetProjectId) {
-          const existing = await screenplayGetProject(targetProjectId).catch(() => null);
-          if (existing) {
-            setActiveProject(existing);
-            targetTaskId = existing.linkedScriptTaskId || null;
-          } else {
-            targetProjectId = null;
-          }
-        }
-
-        if (!targetProjectId) {
-          const created = await screenplayCreateProject({
+        let project = targetProjectId
+          ? await screenplayGetProject(targetProjectId).catch(() => null)
+          : null;
+        if (!project) {
+          project = await screenplayCreateProject({
             name: input.title,
             concept: input.concept,
             duration: input.duration,
             genres: input.genres,
             chinese: true,
           });
-          targetProjectId = created.projectId;
-          setActiveProject(created);
-          targetTaskId = created.linkedScriptTaskId || null;
         }
+        if (isReplaced()) return;
+        targetProjectId = project.projectId;
+        const targetTaskId = project.linkedScriptTaskId || null;
+        setActiveProject(project);
 
         lastSlateInputRef.current = { ...input, projectId: targetProjectId };
         activeProjectIdRef.current = targetProjectId;
@@ -1288,10 +1282,7 @@ export function App() {
         void refreshRecentProjects();
         // An existing task keeps its assets and shots; show them instead of an empty storyboard
         if (targetTaskId) await loadTaskRelatedData(targetProjectId, targetTaskId);
-        if (activeProjectIdRef.current !== targetProjectId) {
-          showToast('已切换到其他项目，没有开始生成剧本', 'info');
-          return;
-        }
+        if (isReplaced()) return;
 
         setComposerStreaming(true);
         setIsGlobalStreaming(true);
@@ -1445,10 +1436,9 @@ export function App() {
     async (projectId: string, title: string) => {
       if (!isTauri()) return;
       try {
-        await screenplayDeleteProject(projectId);
-        discardScript(projectId);
+        await deleteProject(projectId);
         const list = await refreshRecentProjects();
-        if (activeProjectId === projectId) {
+        if (activeProjectIdRef.current === projectId) {
           if (list.length > 0) {
             await openProject(list[0].projectId, {
               switchToTable: workspaceMode !== 'slate',
@@ -1469,13 +1459,15 @@ export function App() {
         }
         showToast(`已删除《${title}》`, 'info');
       } catch (err) {
+        // The project is still there, and so are its unsaved edits
+        void flushEdits(projectId);
         showToast(
           `删除失败：${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
       }
     },
-    [activeProjectId, openProject, refreshRecentProjects, showToast, workspaceMode]
+    [flushEdits, openProject, refreshRecentProjects, showToast, workspaceMode]
   );
 
   // Pi Agentic pipeline subscription ("pi:agent-event" emitted by src-tauri/src/lib.rs)
@@ -2557,27 +2549,15 @@ export function App() {
     }
     try {
       let taskId = activeTaskId;
-      let isTaskMissing = false;
-      if (activeProjectId) {
-        const script = await reloadActiveProject();
-        // Shots can only be saved, and exported, with a task
-        if (!taskId && shots.length > 0) {
-          taskId = await resolveTaskId();
-          if (!taskId) throw new Error('未能关联剧本任务，分镜还没有保存');
-        }
-        if (taskId && script.trim()) {
-          // Without its task, a project still exports what its file holds. Any other error stops the export.
-          await copyScriptToTask(activeProjectId, taskId, script).catch((err) => {
-            if (!(err instanceof MissingTaskError)) throw err;
-            isTaskMissing = true;
-          });
-        }
+      if (activeProjectId && !(await flushEdits(activeProjectId))) {
+        throw new Error('剧本还没有保存成功');
       }
-      if (taskId && !isTaskMissing) await flushShots(taskId);
-      const archive = await exportProjectArchive(
-        activeProjectId ?? undefined,
-        taskId ?? undefined
-      );
+      // Shots can only be saved, and exported, with a task
+      if (activeProjectId && !taskId && shots.length > 0) {
+        taskId = await resolveTaskId();
+        if (!taskId) throw new Error('未能关联剧本任务，分镜还没有保存');
+      }
+      const { archive, isTaskMissing } = await exportProject(activeProjectId, taskId);
       const res = await exportTextWithDialog({
         defaultName: `${activeProjectTitle || 'project'}.cineforge.json`,
         filterName: 'CineForge Archive',
@@ -2600,7 +2580,7 @@ export function App() {
     activeProjectId,
     activeProjectTitle,
     activeTaskId,
-    reloadActiveProject,
+    flushEdits,
     resolveTaskId,
     shots.length,
     showToast,
@@ -2868,6 +2848,8 @@ export function App() {
           open={archiveDrawerOpen}
           onClose={() => setArchiveDrawerOpen(false)}
           project={activeProject}
+          saveStatus={saveStatus}
+          onSaveScript={saveScript}
           onRefreshProject={refreshActiveProject}
           activeProvider={activeProvider}
           activeModel={activeModel}

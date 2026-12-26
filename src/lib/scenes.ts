@@ -40,8 +40,28 @@ export function formatChineseSceneLabel(indexOneBased: number): string {
   return `第${indexOneBased}场`;
 }
 
-/** Extract the latest usable screenplay text from a ScreenplayProject or ScriptTaskDetail. */
-export function extractBestScriptText(
+function cleanExtractedScriptText(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.content === 'string' &&
+        Object.keys(parsed).length <= 2
+      ) {
+        return parsed.content.trim() ? parsed.content : '';
+      }
+    } catch {
+      // Keep raw text if not valid JSON
+    }
+  }
+  return raw;
+}
+
+function extractBestScriptText(
   project: ScreenplayProject | null,
   task: ScriptTaskDetail | null
 ): { text: string; sourceStep: number | null; source: 'project' | 'task' | 'empty' } {
@@ -96,6 +116,15 @@ export function extractBestScriptText(
   }
 
   return { text: '', sourceStep: null, source: 'empty' };
+}
+
+/** The latest usable screenplay text of a project, else of its task. */
+export function readScript(
+  project: ScreenplayProject | null,
+  task: ScriptTaskDetail | null
+): { text: string; sourceStep: number } {
+  const { text, sourceStep } = extractBestScriptText(project, task);
+  return { text: cleanExtractedScriptText(text), sourceStep: sourceStep ?? 5 };
 }
 
 /** Estimate playback duration in seconds for a Chinese screenplay excerpt. */
