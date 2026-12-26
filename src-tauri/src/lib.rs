@@ -1676,7 +1676,8 @@ mod cmd {
 
     const MEDIA_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const MEDIA_GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-    const VIDEO_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+    // Longer than the sidecar's status query and download together, so polls of one job never overlap
+    const VIDEO_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
     #[tauri::command]
     pub async fn pi_media_get_config(
@@ -1739,7 +1740,7 @@ mod cmd {
             .post_json_with_timeout("/api/media/generate-image", &payload, MEDIA_GENERATION_TIMEOUT)
             .await?;
         let record = merge_media_record("image", "completed", &payload, &response);
-        with_db(&state, |conn| crud::save_media_generation(conn, &record))??;
+        with_db(&state, |conn| crud::save_media_response(conn, &record))??;
         Ok(record)
     }
 
@@ -1753,7 +1754,7 @@ mod cmd {
             .post_json_with_timeout("/api/media/generate-video", &payload, MEDIA_GENERATION_TIMEOUT)
             .await?;
         let record = merge_media_record("video", "queued", &payload, &response);
-        with_db(&state, |conn| crud::save_media_generation(conn, &record))??;
+        with_db(&state, |conn| crud::save_media_response(conn, &record))??;
         Ok(record)
     }
 
@@ -1775,6 +1776,28 @@ mod cmd {
             crud::update_media_generation_status(conn, trimmed, &status_json)
         })??;
         Ok(status_json)
+    }
+
+    #[tauri::command]
+    pub async fn pi_cancel_media(
+        state: State<'_, DbState>,
+        pi_state: State<'_, PiState>,
+        request_id: Option<String>,
+        job_id: Option<String>,
+    ) -> Result<serde_json::Value, String> {
+        let payload = serde_json::json!({ "requestId": request_id, "jobId": job_id });
+        let response = pi_state.post_json("/api/media/cancel", &payload).await;
+        let Some(job_id) = job_id else {
+            return response;
+        };
+        let answer = response.unwrap_or_else(|e| {
+            log::warn!("Media cancel did not reach the sidecar: {}", e);
+            serde_json::json!({ "jobId": job_id, "status": "cancelled", "remoteCancelled": false })
+        });
+        with_db(&state, |conn| {
+            crud::update_media_generation_status(conn, &job_id, &answer)
+        })??;
+        Ok(answer)
     }
 
     #[tauri::command]
@@ -2318,6 +2341,7 @@ pub fn run() {
             cmd::pi_generate_image,
             cmd::pi_generate_video,
             cmd::pi_video_status,
+            cmd::pi_cancel_media,
             cmd::list_media_generations,
             cmd::delete_media_generation,
             cmd::pi_agent_run,

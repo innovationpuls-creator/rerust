@@ -62,7 +62,8 @@ export interface DirectorTableViewProps {
   onRunQualityCheck: () => void;
   onOpenVisualBible: (category?: AssetCategory, highlightId?: string) => void;
   onGenerateShotImage: (shot: ShotCardData) => void;
-  onGenerateShotVideo: (shot: ShotCardData) => void;
+  onGenerateShotVideo: (shot: ShotCardData, firstFrame: string | null) => void;
+  onCancelShotMedia: (shot: ShotCardData, kind: 'image' | 'video') => void;
   onUpdateShotCopy: (unitIndex: number, nextCopy: string) => void;
   onRewriteShot: (shot: ShotCardData) => void;
   onPreviewMedia: (record: MediaGenerationRecord) => void;
@@ -106,6 +107,7 @@ export function DirectorTableView({
   onOpenVisualBible,
   onGenerateShotImage,
   onGenerateShotVideo,
+  onCancelShotMedia,
   onUpdateShotCopy,
   onRewriteShot,
   onPreviewMedia,
@@ -742,6 +744,7 @@ export function DirectorTableView({
                       generatingVideo={generatingVideoUnits.has(shot.unitIndex)}
                       onGenerateImage={onGenerateShotImage}
                       onGenerateVideo={onGenerateShotVideo}
+                      onCancelMedia={onCancelShotMedia}
                       onUpdateCopyArea={onUpdateShotCopy}
                       onRewriteShot={onRewriteShot}
                       onPreviewMedia={onPreviewMedia}

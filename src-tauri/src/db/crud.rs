@@ -2968,6 +2968,15 @@ pub fn save_media_generation(
     Ok(())
 }
 
+/// Save the answer to a generation request. One that was cancelled before it had a job leaves no row.
+pub fn save_media_response(conn: &Connection, record: &serde_json::Value) -> Result<(), String> {
+    if record["status"] == "cancelled" && record["jobId"].is_null() {
+        return Ok(());
+    }
+    save_media_generation(conn, record)
+}
+
+/// A cancelled row stays cancelled, whatever a late answer says.
 pub fn update_media_generation_status(
     conn: &Connection,
     job_id: &str,
@@ -3008,7 +3017,7 @@ pub fn update_media_generation_status(
                  ELSE error_message
              END,
              updated_at = ?8
-         WHERE job_id = ?9 OR id = ?9",
+         WHERE (job_id = ?9 OR id = ?9) AND status != 'cancelled'",
         params![
             status,
             file_path,
@@ -3726,7 +3735,10 @@ pub fn import_project_archive(
             let status =
                 opt_non_empty_str(item, &["status"]).unwrap_or_else(|| "completed".to_string());
             let (status, error_message) =
-                if matches!(status.as_str(), "completed" | "done" | "succeeded" | "failed") {
+                if matches!(
+                    status.as_str(),
+                    "completed" | "done" | "succeeded" | "failed" | "cancelled"
+                ) {
                     let error = opt_non_empty_str(item, &["errorMessage", "error_message", "error"]);
                     (status, error)
                 } else {
@@ -5245,6 +5257,34 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_media_never_comes_back() {
+        let conn = setup_memory_db();
+        save_media_response(
+            &conn,
+            &serde_json::json!({ "id": "img-1", "kind": "image", "status": "cancelled" }),
+        )
+        .unwrap();
+        assert!(list_media_generations(&conn, None, None).is_empty());
+
+        save_media_response(
+            &conn,
+            &serde_json::json!({ "kind": "video", "status": "queued", "jobId": "job-1" }),
+        )
+        .unwrap();
+        for (status, url) in [("cancelled", ""), ("completed", "https://example.com/v.mp4")] {
+            update_media_generation_status(
+                &conn,
+                "job-1",
+                &serde_json::json!({ "status": status, "videoUrl": url }),
+            )
+            .unwrap();
+            let rows = list_media_generations(&conn, None, None);
+            assert_eq!(rows[0]["status"], "cancelled");
+            assert!(rows[0]["videoUrl"].is_null());
+        }
+    }
+
+    #[test]
     fn project_archive_export_import_roundtrip_with_fresh_ids() {
         let tmp_dir = std::env::temp_dir().join(format!("cineforge-archive-test-{}", uuid()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -5613,14 +5653,15 @@ mod tests {
                     "dataUrl": "data:image/webp;base64,AA+/==", "videoUrl": "https://example.com/v.mp4"
                 },
                 { "prompt": "bad data", "status": "failed", "error": "超时", "dataUrl": "data:image/png;base64,\"><b>" },
-                { "prompt": "running", "kind": "video", "status": "processing", "jobId": "job-2" }
+                { "prompt": "running", "kind": "video", "status": "processing", "jobId": "job-2" },
+                { "prompt": "cancelled", "kind": "video", "status": "cancelled", "jobId": "job-3" }
             ]
         });
         let imported = import_project_archive(&conn, &archive.to_string()).unwrap();
         // Same timestamps, so this also checks that the order survives
         let media = list_media_generations(&conn, None, imported["taskId"].as_str());
         let prompts: Vec<_> = media.iter().map(|m| m["prompt"].as_str().unwrap()).collect();
-        assert_eq!(prompts, ["svg", "good", "bad data", "running"]);
+        assert_eq!(prompts, ["svg", "good", "bad data", "running", "cancelled"]);
         assert!(media.iter().all(|m| m["jobId"].is_null() && m["filePath"].is_null()));
         assert!(media[0]["dataUrl"].is_null() && media[0]["videoUrl"].is_null());
         assert_eq!(media[1]["dataUrl"], "data:image/webp;base64,AA+/==");
@@ -5629,6 +5670,8 @@ mod tests {
         assert_eq!(media[2]["errorMessage"], "超时");
         assert_eq!(media[3]["status"], "failed");
         assert!(media[3]["errorMessage"].is_string());
+        assert_eq!(media[4]["status"], "cancelled");
+        assert!(media[4]["errorMessage"].is_null());
     }
 
     #[test]

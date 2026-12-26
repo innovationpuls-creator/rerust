@@ -13,6 +13,7 @@ import { PiControlModal } from './components/PiControlModal';
 import { ScriptArchiveDrawer } from './components/ScriptArchiveDrawer';
 import { SlateOpeningView } from './components/SlateOpeningView';
 import { StudioTopBar } from './components/StudioTopBar';
+import { VideoPlayer } from './components/VideoPlayer';
 import { VisualBibleDrawer } from './components/VisualBibleDrawer';
 import { buildArchiveFromAgentArtifacts } from './lib/agent-artifacts';
 import {
@@ -22,8 +23,9 @@ import {
   exportTextWithDialog,
   triggerScreenplayPrint,
 } from './lib/export';
+import { isInProgress } from './lib/media';
 import { DIRECTOR_EASE, MODAL_VARIANTS } from './lib/motion';
-import { streamPiGeneration, type StreamPiHandle } from './lib/pi';
+import { createRequestId, streamPiGeneration, type StreamPiHandle } from './lib/pi';
 import {
   buildAssetExtractionPrompts,
   buildDirectorRefinePrompts,
@@ -74,6 +76,7 @@ import {
   piAgentAbort,
   piAgentApprove,
   piAgentRun,
+  piCancelMedia,
   piGenerateImage,
   piGenerateVideo,
   piGetAuthStatus,
@@ -91,6 +94,7 @@ import {
   selectTextFile,
   updateAssets,
 } from './lib/tauri';
+import { createVideoJobWatcher } from './lib/video-jobs';
 import type {
   AgentEvent,
   AgentStageId,
@@ -111,6 +115,7 @@ import type {
   ShotCardData,
   ThemeMode,
   ThinkingLevel,
+  VideoJobStatus,
   WorkspaceMode,
 } from './types/cineforge';
 
@@ -383,8 +388,15 @@ function computeLocalQualityReview(shots: ShotCardData[]): MediaReviewResult {
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+// The sidecar takes requests up to 20 MB; the rest is for the prompt
+const MAX_FIRST_FRAME_LENGTH = 19 * 1024 * 1024;
+
+/** A generation request that has not returned yet. */
+interface MediaRequest {
+  id: string;
+  projectId: string | null;
+  unitIndex: number;
+  kind: 'image' | 'video';
 }
 
 export function App() {
@@ -448,8 +460,7 @@ export function App() {
   );
   const [mediaGenerations, setMediaGenerations] = useState<MediaGenerationRecord[]>([]);
   const [freshMediaIds, setFreshMediaIds] = useState<Set<string>>(() => new Set());
-  const [generatingImageUnits, setGeneratingImageUnits] = useState<Set<number>>(() => new Set());
-  const [generatingVideoUnits, setGeneratingVideoUnits] = useState<Set<number>>(() => new Set());
+  const [mediaRequests, setMediaRequests] = useState<MediaRequest[]>([]);
   const [reviewResult, setReviewResult] = useState<MediaReviewResult | null>(null);
   const [isGeneratingScript, setIsGeneratingScript] = useState(false);
   const [isExtractingAssets, setIsExtractingAssets] = useState(false);
@@ -547,6 +558,12 @@ export function App() {
     genres: [],
   });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaGenerationsRef = useRef(mediaGenerations);
+  const cancelledRequestsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    mediaGenerationsRef.current = mediaGenerations;
+  }, [mediaGenerations]);
 
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
@@ -577,6 +594,28 @@ export function App() {
       providers.some((p) => p.connected) ||
       Boolean(authStatus?.providers?.some((p) => p.connected)),
     [authStatus, providers]
+  );
+
+  const visibleRequests = useMemo(
+    () => mediaRequests.filter((r) => r.projectId === activeProjectId),
+    [activeProjectId, mediaRequests]
+  );
+  const runningVideos = useMemo(
+    () => mediaGenerations.filter((m) => m.kind === 'video' && m.jobId && isInProgress(m.status)),
+    [mediaGenerations]
+  );
+  const generatingImageUnits = useMemo(
+    () => new Set(visibleRequests.filter((r) => r.kind === 'image').map((r) => r.unitIndex)),
+    [visibleRequests]
+  );
+  const generatingVideoUnits = useMemo(
+    () =>
+      new Set(
+        [...visibleRequests.filter((r) => r.kind === 'video'), ...runningVideos].map(
+          (item) => item.unitIndex ?? -1
+        )
+      ),
+    [runningVideos, visibleRequests]
   );
 
   const hasImageConfig = Boolean(mediaConfig?.hasImageKey || mediaConfig?.imageEndpoint);
@@ -806,6 +845,70 @@ export function App() {
     }
   }, [refreshMediaConfig, refreshUsage]);
 
+  const updateVideoRecord = useCallback((job: VideoJobStatus) => {
+    // Only the open project's records are in the list, so a job of another project changes nothing here
+    setMediaGenerations((prev) =>
+      prev.map((m) =>
+        m.jobId === job.jobId
+          ? {
+              ...m,
+              status: job.status,
+              videoUrl: job.videoUrl || m.videoUrl,
+              filePath: job.filePath || m.filePath,
+            }
+          : m
+      )
+    );
+  }, []);
+
+  /** Tell the user how a video ended. */
+  const announceVideo = useCallback(
+    (job: VideoJobStatus, unitIndex: number | null | undefined) => {
+      if (job.status === 'completed') {
+        setFreshMediaIds((prev) => new Set(prev).add(job.jobId));
+        showToast(`镜 ${String((unitIndex ?? 0) + 1).padStart(2, '0')} 动态视频已就绪`, 'ok');
+      } else if (job.status === 'cancelled') {
+        showToast('视频任务已取消', 'warn');
+      } else {
+        showToast(
+          `视频生成失败：${job.error || job.errorMessage || '上游没有说明原因'}`,
+          'error'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const reportMediaCancelled = useCallback(
+    (remoteCancelled?: boolean) => {
+      if (remoteCancelled === false) showToast('已停止等待，上游可能仍在生成并计费', 'warn');
+      else showToast('已取消', 'info');
+    },
+    [showToast]
+  );
+
+  // Keeps watching while other projects are open; the result reaches SQLite either way
+  const [videoJobs] = useState(() => {
+    const shownRecord = (jobId: string) =>
+      mediaGenerationsRef.current.find((m) => m.jobId === jobId);
+    return createVideoJobWatcher({
+      poll: piVideoStatus,
+      onStatus: (job) => {
+        const record = shownRecord(job.jobId);
+        if (!record) return;
+        updateVideoRecord(job);
+        if (!isInProgress(job.status)) announceVideo(job, record.unitIndex);
+      },
+      onTrouble: (jobId, err) => {
+        if (!shownRecord(jobId)) return;
+        showToast(
+          `视频进度暂时查不到，会继续重试，也可以取消：${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      },
+    });
+  });
+
   const loadTaskRelatedData = useCallback(async (projectId: string, taskId: string | null) => {
     if (!taskId || !isTauri()) {
       setAssetBible(EMPTY_BIBLE);
@@ -833,8 +936,12 @@ export function App() {
     setAssetBible(parseAssetRecordsToBible(assetRes));
     setShots(shotRes);
     setMediaGenerations(mediaRes);
+    mediaGenerationsRef.current = mediaRes; // A status can arrive before the next render
+    for (const { jobId, status } of mediaRes) {
+      if (jobId && isInProgress(status)) videoJobs.watch(jobId);
+    }
     return taskRes;
-  }, [showToast]);
+  }, [showToast, videoJobs]);
 
   const openProject = useCallback(
     async (
@@ -892,6 +999,8 @@ export function App() {
         setSaveStatus(hasUnsavedScript(projectId) ? 'failed' : 'idle');
         setActiveTaskId(linkedId);
         setShots([]);
+        setMediaGenerations([]);
+        mediaGenerationsRef.current = []; // From here on, the previous project's videos end without a toast
 
         const taskRes = await loadTaskRelatedData(proj.projectId, linkedId);
         if (isStale()) return;
@@ -2327,6 +2436,37 @@ export function App() {
     showToast(`分镜质检完成：${local.score} 分`, local.score >= 80 ? 'ok' : 'warn');
   }, [activeTaskId, reportShotSaveError, shots, showToast]);
 
+  const startMediaRequest = useCallback(
+    (unitIndex: number, kind: MediaRequest['kind']): MediaRequest => {
+      const request = {
+        id: createRequestId(),
+        projectId: activeProjectIdRef.current,
+        unitIndex,
+        kind,
+      };
+      setMediaRequests((prev) => [...prev, request]);
+      return request;
+    },
+    []
+  );
+
+  const endMediaRequest = useCallback(
+    (requestId: string) => {
+      cancelledRequestsRef.current.delete(requestId);
+      setMediaRequests((prev) => prev.filter((r) => r.id !== requestId));
+    },
+    []
+  );
+
+  /** Show the outcome of a request that ended in an error. After a cancel, only its cost is in doubt. */
+  const reportMediaError = useCallback(
+    (requestId: string, label: string, err: unknown) => {
+      if (cancelledRequestsRef.current.has(requestId)) reportMediaCancelled(false);
+      else showToast(`${label}：${err instanceof Error ? err.message : String(err)}`, 'error');
+    },
+    [reportMediaCancelled, showToast]
+  );
+
   // Real image generation with darkroom reveal
   const handleGenerateShotImage = useCallback(
     async (shot: ShotCardData) => {
@@ -2342,37 +2482,48 @@ export function App() {
       const prompt = (shot.copyArea || shot.summary || shot.title).trim();
       if (!prompt) return;
 
-      setGeneratingImageUnits((prev) => new Set(prev).add(shot.unitIndex));
+      const request = startMediaRequest(shot.unitIndex, 'image');
       try {
         const tid = await resolveTaskId();
+        if (cancelledRequestsRef.current.has(request.id)) {
+          reportMediaCancelled();
+          return;
+        }
         const rec = await piGenerateImage({
           prompt,
           aspectRatio: '16:9',
           taskId: tid ?? undefined,
           unitIndex: shot.unitIndex,
+          requestId: request.id,
         });
+        if (rec.status === 'cancelled') {
+          reportMediaCancelled(rec.remoteCancelled);
+          return;
+        }
+        if (activeProjectIdRef.current !== request.projectId) return;
         setMediaGenerations((prev) => [rec, ...prev.filter((m) => m.id !== rec.id)]);
         setFreshMediaIds((prev) => new Set(prev).add(rec.id));
         showToast(`镜 ${String(shot.unitIndex + 1).padStart(2, '0')} 首帧图已显影`, 'ok');
       } catch (err) {
-        showToast(
-          `首帧生图失败：${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        reportMediaError(request.id, '首帧生图失败', err);
       } finally {
-        setGeneratingImageUnits((prev) => {
-          const next = new Set(prev);
-          next.delete(shot.unitIndex);
-          return next;
-        });
+        endMediaRequest(request.id);
       }
     },
-    [hasImageConfig, resolveTaskId, showToast]
+    [
+      endMediaRequest,
+      hasImageConfig,
+      reportMediaCancelled,
+      reportMediaError,
+      resolveTaskId,
+      showToast,
+      startMediaRequest,
+    ]
   );
 
-  // Real video generation + polling piVideoStatus
+  // Real video generation. The watcher follows the job from its first status on
   const handleGenerateShotVideo = useCallback(
-    async (shot: ShotCardData) => {
+    async (shot: ShotCardData, firstFrame: string | null) => {
       if (!hasVideoConfig) {
         setPiModalSection('media');
         setPiModalOpen(true);
@@ -2385,63 +2536,109 @@ export function App() {
       const prompt = (shot.copyArea || shot.summary || shot.title).trim();
       if (!prompt) return;
 
-      setGeneratingVideoUnits((prev) => new Set(prev).add(shot.unitIndex));
+      if (firstFrame && firstFrame.length > MAX_FIRST_FRAME_LENGTH) {
+        showToast('首帧图太大，无法用来生成视频，请把“首帧驱动”切换为“纯文生”', 'warn');
+        return;
+      }
+
+      const request = startMediaRequest(shot.unitIndex, 'video');
       try {
         const tid = await resolveTaskId();
+        if (cancelledRequestsRef.current.has(request.id)) {
+          reportMediaCancelled();
+          return;
+        }
         let job = await piGenerateVideo({
           prompt,
           durationSec: Math.min(Math.max(shot.durationSec || 5, 4), 10),
           aspectRatio: '16:9',
+          imageBase64: firstFrame ?? undefined,
           taskId: tid ?? undefined,
           unitIndex: shot.unitIndex,
+          requestId: request.id,
         });
-
-        const maxAttempts = 60;
-        for (let i = 0; i < maxAttempts; i += 1) {
-          if (job.status === 'completed' || job.status === 'failed') break;
-          await sleep(2500);
-          job = await piVideoStatus(job.jobId);
+        // The submit had already returned when the cancel got there
+        if (cancelledRequestsRef.current.has(request.id) && isInProgress(job.status)) {
+          job = await piCancelMedia({ jobId: job.jobId });
+        }
+        if (job.status === 'cancelled') {
+          reportMediaCancelled(job.remoteCancelled);
+          return;
         }
 
-        if (job.status === 'completed') {
-          const rec: MediaGenerationRecord = {
-            id: job.id || job.jobId,
-            kind: 'video',
-            taskId: tid,
-            unitIndex: shot.unitIndex,
-            prompt,
-            model: job.model,
-            provider: job.provider,
-            status: 'completed',
-            jobId: job.jobId,
-            videoUrl: job.videoUrl,
-            dataUrl: job.dataUrl,
-            filePath: job.filePath,
-            createdAt: job.createdAt || new Date().toISOString(),
-          };
+        const rec: MediaGenerationRecord = {
+          id: job.jobId,
+          kind: 'video',
+          taskId: tid,
+          unitIndex: shot.unitIndex,
+          prompt,
+          model: job.model,
+          provider: job.provider,
+          status: job.status,
+          jobId: job.jobId,
+          videoUrl: job.videoUrl,
+          filePath: job.filePath,
+          createdAt: new Date().toISOString(),
+        };
+        if (activeProjectIdRef.current === request.projectId) {
           setMediaGenerations((prev) => [rec, ...prev.filter((m) => m.id !== rec.id)]);
-          setFreshMediaIds((prev) => new Set(prev).add(rec.id));
-          showToast(`镜 ${String(shot.unitIndex + 1).padStart(2, '0')} 动态视频已就绪`, 'ok');
-        } else {
-          showToast(
-            `视频生成失败：${job.error || job.errorMessage || '任务超时或未完成'}`,
-            'error'
-          );
+          if (!isInProgress(job.status)) announceVideo(job, shot.unitIndex);
         }
+        if (isInProgress(job.status)) videoJobs.watch(job.jobId);
       } catch (err) {
-        showToast(
-          `视频生成失败：${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        reportMediaError(request.id, '视频生成失败', err);
       } finally {
-        setGeneratingVideoUnits((prev) => {
-          const next = new Set(prev);
-          next.delete(shot.unitIndex);
-          return next;
-        });
+        endMediaRequest(request.id);
       }
     },
-    [hasVideoConfig, resolveTaskId, showToast]
+    [
+      announceVideo,
+      endMediaRequest,
+      hasVideoConfig,
+      reportMediaCancelled,
+      reportMediaError,
+      resolveTaskId,
+      showToast,
+      startMediaRequest,
+      videoJobs,
+    ]
+  );
+
+  const cancelVideoJob = useCallback(
+    async (record: MediaGenerationRecord, jobId: string) => {
+      videoJobs.stop(jobId);
+      updateVideoRecord({ jobId, status: 'cancelled' });
+      try {
+        const job = await piCancelMedia({ jobId });
+        updateVideoRecord(job);
+        if (job.status === 'cancelled') reportMediaCancelled(job.remoteCancelled);
+        else announceVideo(job, record.unitIndex);
+      } catch (err) {
+        updateVideoRecord({ jobId, status: record.status });
+        videoJobs.watch(jobId);
+        showToast(`取消失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
+    },
+    [announceVideo, reportMediaCancelled, showToast, updateVideoRecord, videoJobs]
+  );
+
+  const handleCancelShotMedia = useCallback(
+    (shot: ShotCardData, kind: MediaRequest['kind']) => {
+      for (const request of visibleRequests) {
+        if (request.unitIndex !== shot.unitIndex || request.kind !== kind) continue;
+        cancelledRequestsRef.current.add(request.id);
+        setMediaRequests((prev) => prev.filter((r) => r.id !== request.id));
+        // The request itself reports how it ended
+        void piCancelMedia({ requestId: request.id }).catch(() => {});
+      }
+      if (kind !== 'video') return;
+      for (const record of runningVideos) {
+        if (record.unitIndex === shot.unitIndex && record.jobId) {
+          void cancelVideoJob(record, record.jobId);
+        }
+      }
+    },
+    [cancelVideoJob, runningVideos, visibleRequests]
   );
 
   // Reference image generation from VisualBibleDrawer
@@ -2463,6 +2660,7 @@ export function App() {
         item.visualPrompt ||
         `${item.name}，${item.description || '影视设定'}，电影质感设定图，精致光影与材质`
       ).trim();
+      const projectId = activeProjectIdRef.current;
       try {
         const tid = await resolveTaskId();
         const rec = await piGenerateImage({
@@ -2470,6 +2668,7 @@ export function App() {
           aspectRatio: isScene ? '16:9' : '3:4',
           taskId: tid ?? undefined,
         });
+        if (activeProjectIdRef.current !== projectId) return;
         setMediaGenerations((prev) => [rec, ...prev]);
         setLightboxMedia(rec);
         showToast(`已生成「${item.name}」参考设定图`, 'ok');
@@ -2806,7 +3005,10 @@ export function App() {
                 onRunQualityCheck={() => void handleRunQualityCheck()}
                 onOpenVisualBible={handleOpenVisualBible}
                 onGenerateShotImage={(shot) => void handleGenerateShotImage(shot)}
-                onGenerateShotVideo={(shot) => void handleGenerateShotVideo(shot)}
+                onGenerateShotVideo={(shot, firstFrame) =>
+                  void handleGenerateShotVideo(shot, firstFrame)
+                }
+                onCancelShotMedia={handleCancelShotMedia}
                 onUpdateShotCopy={handleUpdateShotCopy}
                 onRewriteShot={(shot) => void handleRewriteShot(shot)}
                 onPreviewMedia={setLightboxMedia}
@@ -2966,16 +3168,16 @@ export function App() {
                 >
                   <X className="h-4 w-4" />
                 </button>
-                {lightboxMedia.kind === 'video' && lightboxMedia.videoUrl ? (
-                  <video
-                    src={lightboxMedia.videoUrl}
+                {lightboxMedia.kind === 'video' ? (
+                  <VideoPlayer
+                    record={lightboxMedia}
                     controls
                     autoPlay
                     className="max-h-[78vh] max-w-[88vw] object-contain"
                   />
                 ) : (
                   <img
-                    src={lightboxMedia.dataUrl || lightboxMedia.videoUrl || ''}
+                    src={lightboxMedia.dataUrl || ''}
                     alt={lightboxMedia.prompt || '预览画面'}
                     className="max-h-[78vh] max-w-[88vw] object-contain"
                   />
