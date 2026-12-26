@@ -96,7 +96,9 @@ test("cancelling an image in flight returns cancelled and writes no file", async
   const running = media.generateImage({ prompt: "雨夜", requestId: "req-1" });
   await until(() => count("POST /v1/images/generations") === 1);
   assert.equal((await media.cancel({ requestId: "req-1" })).status, "cancelled");
-  assert.equal((await running).status, "cancelled");
+  const image = await running;
+  assert.equal(image.status, "cancelled");
+  assert.equal(image.remoteCancelled, false);
   held.open();
   assert.deepEqual(filesIn(media.imagesDir), []);
   assert.equal(media.requests.size, 0);
@@ -108,6 +110,7 @@ test("a cancel that arrives before its request keeps it from being sent", async 
   const image = await media.generateImage({ prompt: "雨夜", requestId: "req-1" });
   const video = await media.generateVideo({ prompt: "推进", requestId: "req-2" });
   assert.equal(image.status, "cancelled");
+  assert.equal(image.remoteCancelled, undefined);
   assert.deepEqual(video, { status: "cancelled" });
   assert.deepEqual(seen, []);
 });
@@ -151,6 +154,29 @@ test("a cancel during the submit cancels the job once its id is known", async ()
   assert.equal(count(DELETE), 1);
 });
 
+test("a video that was finished on submit does not appear after a cancel", async () => {
+  for (const heldRoute of [SUBMIT, FILE]) {
+    const held = gate();
+    routes[SUBMIT] = () => ({ json: { id: "job-1", ...finished().json } });
+    routes[FILE] = () => ({ body: MP4 });
+    const reply = routes[heldRoute];
+    routes[heldRoute] = async () => {
+      await held.opened;
+      return reply();
+    };
+    seen = [];
+    const running = media.generateVideo({ prompt: "推进", requestId: "req-1" });
+    await until(() => count(heldRoute) === 1);
+    await media.cancel({ requestId: "req-1" });
+    held.open();
+    const job = await running;
+    assert.equal(job.status, "cancelled");
+    assert.equal(job.remoteCancelled, false);
+    assert.equal((await newGenerator().getVideoStatus("job-1")).status, "cancelled");
+    assert.deepEqual(filesIn(media.videosDir), []);
+  }
+});
+
 test("a cancel during a status query or a download is not overwritten", async () => {
   for (const heldRoute of [STATUS, FILE]) {
     const held = gate();
@@ -184,18 +210,22 @@ test("cancelling a finished video leaves it alone", async () => {
   assert.ok(fs.existsSync(done.filePath));
 });
 
-test("a failed download is retried on the next poll, without asking for the status again", async () => {
+test("a failed download is an error of the poll, and the next one tries again with a fresh link", async () => {
   routes[STATUS] = finished;
   routes[FILE] = () => ({ status: 503 });
   await media.generateVideo({ prompt: "推进" });
-  assert.equal((await media.getVideoStatus("job-1")).status, "processing");
+  await assert.rejects(media.getVideoStatus("job-1"), { status: 502 });
+  await assert.rejects(media.getVideoStatus("job-1"), { status: 502 });
 
-  routes[FILE] = () => ({ body: MP4 });
+  routes[FILE] = () => ({ status: 403 });
+  routes["GET /files/fresh.mp4"] = () => ({ body: MP4 });
+  routes[STATUS] = () => ({
+    json: { status: "completed", video_url: `${origin}/files/fresh.mp4` },
+  });
   const done = await newGenerator().getVideoStatus("job-1");
   assert.equal(done.status, "completed");
   assert.equal(done.error, "");
   assert.deepEqual(fs.readFileSync(done.filePath), MP4);
-  assert.equal(count(STATUS), 1);
 });
 
 test("a finished video in the submit response also survives a failed download", async () => {
@@ -203,8 +233,18 @@ test("a finished video in the submit response also survives a failed download", 
   routes[FILE] = () => ({ status: 500 });
   const job = await media.generateVideo({ prompt: "推进" });
   assert.equal(job.status, "processing");
+  await assert.rejects(media.getVideoStatus(job.jobId), { status: 502 });
   routes[FILE] = () => ({ body: MP4 });
   assert.equal((await media.getVideoStatus(job.jobId)).status, "completed");
+});
+
+test("an unfinished job that nobody can ask about ends as failed", async () => {
+  routes[SUBMIT] = () => ({ json: { status: "queued", url: `${origin}/files/job-1.mp4` } });
+  const job = await media.generateVideo({ prompt: "推进" });
+  assert.equal(job.status, "queued");
+  const failed = await media.getVideoStatus(job.jobId);
+  assert.equal(failed.status, "failed");
+  assert.ok(failed.error);
 });
 
 test("a download the upstream refuses fails the job", async () => {
@@ -235,6 +275,9 @@ test("a job that is unknown here or gone upstream ends as failed", async () => {
   await media.generateVideo({ prompt: "推进" });
   await assert.rejects(media.getVideoStatus("job-1"), { status: 404 });
   media.jobs.get("job-1").createdAt -= 11 * 60_000;
+  assert.equal((await media.getVideoStatus("job-1")).status, "failed");
+  routes[STATUS] = () => ({ status: 410 });
+  await media.generateVideo({ prompt: "推进" });
   assert.equal((await media.getVideoStatus("job-1")).status, "failed");
 });
 

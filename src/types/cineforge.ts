@@ -333,6 +333,8 @@ export interface MediaGenerationRecord {
   videoUrl?: string | null;
   mimeType?: string | null;
   errorMessage?: string | null;
+  /** Only on a cancelled image: false when the upstream had already been asked for it */
+  remoteCancelled?: boolean;
   createdAt: string;
   updatedAt?: string;
 }

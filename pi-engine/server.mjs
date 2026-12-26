@@ -755,7 +755,7 @@ async function route(req, res) {
     const jobId = decodeURIComponent(
       pathname.slice("/api/media/video-status/".length),
     ).trim();
-    if (!jobId || jobId.includes("/")) {
+    if (!jobId) {
       return sendJson(res, 400, { error: "Invalid jobId" });
     }
     const status = await mediaGenerator.getVideoStatus(jobId);

@@ -529,6 +529,13 @@ export class MediaGenerator {
     return { ...stored };
   }
 
+  /** Like _saveProgress, but a download that has to be tried again is an error of this status query. */
+  _saveDownload(job) {
+    const saved = this._saveProgress(job);
+    if (saved.downloadPending) throw createHttpError(502, saved.error);
+    return saved;
+  }
+
   _findJob(jobId) {
     if (!this.jobs.has(jobId)) this.jobs = this._loadJobs();
     return this.jobs.get(jobId);
@@ -662,7 +669,8 @@ export class MediaGenerator {
     try {
       return await this._generateImage(params, signal);
     } catch (err) {
-      if (signal.aborted) return { id: randomUUID(), status: "cancelled" };
+      // The upstream may finish and bill an image it was already asked for
+      if (signal.aborted) return { id: randomUUID(), status: "cancelled", remoteCancelled: false };
       throw err;
     } finally {
       this.requests.delete(params.requestId);
@@ -689,6 +697,8 @@ export class MediaGenerator {
       typeof params.style === "string" && params.style.trim()
         ? `${prompt}\nStyle: ${params.style.trim()}`
         : prompt;
+
+    if (cancelSignal.aborted) return { id: randomUUID(), status: "cancelled" };
 
     let imageBuffer;
     let headerContentType = "";
@@ -869,7 +879,7 @@ export class MediaGenerator {
     return filePath;
   }
 
-  /** Fetch the file of a finished job. After a network or server problem, the next status query tries again. */
+  /** Fetch the file of a finished job. After a network or server problem, downloadPending asks for another try. */
   async _downloadFinishedVideo(job, secrets) {
     try {
       const filePath = await this._downloadVideoToFile(job.jobId, job.videoUrl, secrets);
@@ -914,7 +924,7 @@ export class MediaGenerator {
     const { signal } = this._requestController(params.requestId);
     try {
       const job = await this._generateVideo(params, signal);
-      return signal.aborted && job.jobId ? await this.cancel({ jobId: job.jobId }) : job;
+      return signal.aborted && job.jobId ? await this._cancelJob(job) : job;
     } finally {
       this.requests.delete(params.requestId);
     }
@@ -1046,7 +1056,7 @@ export class MediaGenerator {
       job.unitIndex = params.unitIndex;
     }
 
-    if (status === "completed" && job.videoUrl) {
+    if (status === "completed" && job.videoUrl && !cancelSignal.aborted) {
       job = await this._downloadFinishedVideo(job, secrets);
     }
 
@@ -1073,13 +1083,17 @@ export class MediaGenerator {
 
     const { secrets, headers } = await this._resolveJobAuth(job);
 
-    if (job.downloadPending) {
-      return this._saveProgress(
-        await this._downloadFinishedVideo({ ...job, updatedAt: Date.now() }, secrets),
-      );
-    }
     if (!job.statusUrl) {
-      return { ...job };
+      if (job.status === "completed") return { ...job };
+      if (job.downloadPending) {
+        return this._saveDownload(await this._downloadFinishedVideo(job, secrets));
+      }
+      return this._saveProgress({
+        ...job,
+        status: "failed",
+        error: "上游没有返回任务 ID，无法查询这个视频的进度。",
+        updatedAt: Date.now(),
+      });
     }
 
     let data;
@@ -1091,8 +1105,8 @@ export class MediaGenerator {
       });
 
       if (
-        [404, 410].includes(response.status) &&
-        Date.now() - job.createdAt > JOB_GONE_AFTER_MS
+        response.status === 410 ||
+        (response.status === 404 && Date.now() - job.createdAt > JOB_GONE_AFTER_MS)
       ) {
         return this._saveProgress({
           ...job,
@@ -1147,6 +1161,7 @@ export class MediaGenerator {
       ...job,
       status: nextStatus,
       videoUrl: typeof nextVideoUrl === "string" ? nextVideoUrl : "",
+      downloadPending: false,
       updatedAt: Date.now(),
     };
 
@@ -1159,7 +1174,7 @@ export class MediaGenerator {
       updated = await this._downloadFinishedVideo(updated, secrets);
     }
 
-    return this._saveProgress(updated);
+    return this._saveDownload(updated);
   }
 
   /**
@@ -1183,8 +1198,21 @@ export class MediaGenerator {
     if (job.status === "completed" || job.status === "failed") {
       return { ...job };
     }
-    const cancelled = this._saveJob({ ...job, status: "cancelled", updatedAt: Date.now() });
-    return { ...cancelled, remoteCancelled: await this._cancelUpstream(job) };
+    return this._cancelJob(job);
+  }
+
+  async _cancelJob(job) {
+    if (job.filePath) rmSync(job.filePath, { force: true });
+    const cancelled = this._saveJob({
+      ...job,
+      status: "cancelled",
+      filePath: "",
+      downloadPending: false,
+      updatedAt: Date.now(),
+    });
+    // A video the upstream has already made cannot be cancelled there any more
+    const finished = job.status === "completed" || job.downloadPending;
+    return { ...cancelled, remoteCancelled: !finished && (await this._cancelUpstream(job)) };
   }
 
   async _cancelUpstream(job) {

@@ -4,7 +4,8 @@ import type { VideoJobStatus } from '../types/cineforge';
 const FAST_INTERVAL_MS = 2_500;
 const SLOW_INTERVAL_MS = 10_000;
 const FAST_PHASE_MS = 120_000;
-const MAX_ERRORS_IN_A_ROW = 5;
+const TROUBLE_INTERVAL_MS = 60_000;
+const TROUBLE_AFTER_ERRORS = 5;
 
 export interface VideoJobWatcher {
   watch: (jobId: string) => void;
@@ -13,12 +14,13 @@ export interface VideoJobWatcher {
 
 /**
  * Follows video jobs until they end, however long that takes. `onStatus` gets every change of status.
- * `onGiveUp` is called when the status cannot be read several times in a row; the job can be watched again.
+ * When the status cannot be read several times in a row, `onTrouble` is called once and the job is asked
+ * about less often until that works again.
  */
 export function createVideoJobWatcher(options: {
   poll: (jobId: string) => Promise<VideoJobStatus>;
   onStatus: (job: VideoJobStatus) => void;
-  onGiveUp: (jobId: string, error: unknown) => void;
+  onTrouble: (jobId: string, error: unknown) => void;
 }): VideoJobWatcher {
   // One token per watch, so an answer that arrives after stop() is dropped
   const watches = new Map<string, symbol>();
@@ -28,8 +30,8 @@ export function createVideoJobWatcher(options: {
     let lastStatus: string | null = null;
     let errors = 0;
     for (;;) {
-      const interval =
-        Date.now() - startedAt < FAST_PHASE_MS ? FAST_INTERVAL_MS : SLOW_INTERVAL_MS;
+      let interval = Date.now() - startedAt < FAST_PHASE_MS ? FAST_INTERVAL_MS : SLOW_INTERVAL_MS;
+      if (errors >= TROUBLE_AFTER_ERRORS) interval = TROUBLE_INTERVAL_MS;
       await new Promise((resolve) => setTimeout(resolve, interval));
       if (watches.get(jobId) !== token) return;
 
@@ -39,10 +41,8 @@ export function createVideoJobWatcher(options: {
       } catch (err) {
         if (watches.get(jobId) !== token) return;
         errors += 1;
-        if (errors < MAX_ERRORS_IN_A_ROW) continue;
-        watches.delete(jobId);
-        options.onGiveUp(jobId, err);
-        return;
+        if (errors === TROUBLE_AFTER_ERRORS) options.onTrouble(jobId, err);
+        continue;
       }
       if (watches.get(jobId) !== token) return;
 

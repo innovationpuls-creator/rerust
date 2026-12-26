@@ -632,6 +632,14 @@ test("POST /api/media/generate-video + GET /api/media/video-status/:jobId downlo
     });
     assert.equal(emptyCancelRes.status, 400);
 
+    // An upstream may use slashes in its job ids
+    const slashRes = await apiFetch(
+      `/api/media/video-status/${encodeURIComponent("operations/job 7")}`,
+      { headers: authHeaders() },
+    );
+    assert.equal(slashRes.status, 200);
+    assert.equal((await slashRes.json()).jobId, "operations/job 7");
+
     // Ensure persisted job map does not leak videoKey
     const jobsFile = path.join(dataDir, "generated-media", "video-jobs.json");
     assert.ok(fs.existsSync(jobsFile));

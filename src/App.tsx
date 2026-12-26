@@ -388,6 +388,9 @@ function computeLocalQualityReview(shots: ShotCardData[]): MediaReviewResult {
   };
 }
 
+// The sidecar takes requests up to 20 MB; the rest is for the prompt
+const MAX_FIRST_FRAME_LENGTH = 19 * 1024 * 1024;
+
 /** A generation request that has not returned yet. */
 interface MediaRequest {
   id: string;
@@ -896,10 +899,10 @@ export function App() {
         updateVideoRecord(job);
         if (!isInProgress(job.status)) announceVideo(job, record.unitIndex);
       },
-      onGiveUp: (jobId, err) => {
+      onTrouble: (jobId, err) => {
         if (!shownRecord(jobId)) return;
         showToast(
-          `视频进度连续查询失败，已暂停，重新打开项目会继续：${err instanceof Error ? err.message : String(err)}`,
+          `视频进度暂时查不到，会继续重试，也可以取消：${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
       },
@@ -933,6 +936,7 @@ export function App() {
     setAssetBible(parseAssetRecordsToBible(assetRes));
     setShots(shotRes);
     setMediaGenerations(mediaRes);
+    mediaGenerationsRef.current = mediaRes; // A status can arrive before the next render
     for (const { jobId, status } of mediaRes) {
       if (jobId && isInProgress(status)) videoJobs.watch(jobId);
     }
@@ -995,6 +999,8 @@ export function App() {
         setSaveStatus(hasUnsavedScript(projectId) ? 'failed' : 'idle');
         setActiveTaskId(linkedId);
         setShots([]);
+        setMediaGenerations([]);
+        mediaGenerationsRef.current = []; // From here on, the previous project's videos end without a toast
 
         const taskRes = await loadTaskRelatedData(proj.projectId, linkedId);
         if (isStale()) return;
@@ -2491,7 +2497,7 @@ export function App() {
           requestId: request.id,
         });
         if (rec.status === 'cancelled') {
-          reportMediaCancelled();
+          reportMediaCancelled(rec.remoteCancelled);
           return;
         }
         if (activeProjectIdRef.current !== request.projectId) return;
@@ -2529,6 +2535,11 @@ export function App() {
       }
       const prompt = (shot.copyArea || shot.summary || shot.title).trim();
       if (!prompt) return;
+
+      if (firstFrame && firstFrame.length > MAX_FIRST_FRAME_LENGTH) {
+        showToast('首帧图太大，无法用来生成视频，请把“首帧驱动”切换为“纯文生”', 'warn');
+        return;
+      }
 
       const request = startMediaRequest(shot.unitIndex, 'video');
       try {
