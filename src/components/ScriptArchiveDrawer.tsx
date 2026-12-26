@@ -362,9 +362,10 @@ export function ScriptArchiveDrawer({
     }
   }, [open, versionsOpen, project, activeStep, loadVersions]);
 
-  // Edits that cannot be saved stay unsaved in the main view, so they do not keep the drawer open
+  // Always closes: failed saves stay unsaved in the main view, and the user is told when the refresh fails
   const handleClose = useCallback(async () => {
-    if (await onRefreshProject()) onClose();
+    await onRefreshProject();
+    onClose();
   }, [onClose, onRefreshProject]);
 
   // Global Escape handler

@@ -524,8 +524,9 @@ export function App() {
   // Refs
   const toastTimerRef = useRef<number | null>(null);
   const saveSavedTimerRef = useRef<number | null>(null);
-  const scriptSaveFailedRef = useRef(false);
-  const scriptCopyFailedRef = useRef(false);
+  // Projects whose last script save, or copy to their task, failed and was reported
+  const scriptSaveFailedRef = useRef(new Set<string>());
+  const scriptCopyFailedRef = useRef(new Set<string>());
   // Counts requests to show a project, so that a slow one cannot replace a later one
   const openSeqRef = useRef(0);
   const piRefreshSeqRef = useRef(0);
@@ -549,9 +550,9 @@ export function App() {
 
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
-    // Failures of another project say nothing about this one
-    scriptSaveFailedRef.current = false;
-    scriptCopyFailedRef.current = false;
+    // Report again after coming back to a project
+    scriptSaveFailedRef.current.clear();
+    scriptCopyFailedRef.current.clear();
   }, [activeProjectId]);
 
   useEffect(() => {
@@ -638,14 +639,16 @@ export function App() {
 
   /** Report the result of copying a saved script to its task, once per run of failures. Null means it worked. */
   const reportScriptCopy = useCallback(
-    (err: unknown) => {
-      if (err && !scriptCopyFailedRef.current) {
+    (projectId: string, err: unknown) => {
+      const failed = scriptCopyFailedRef.current;
+      if (err && !failed.has(projectId)) {
         showToast(
           `剧本已保存，但没能同步到关联的剧本任务：${err instanceof Error ? err.message : String(err)}`,
           'error'
         );
       }
-      scriptCopyFailedRef.current = Boolean(err);
+      if (err) failed.add(projectId);
+      else failed.delete(projectId);
     },
     [showToast]
   );
@@ -660,19 +663,19 @@ export function App() {
       }
       if (isActive()) setSaveStatus('saving');
       try {
-        reportScriptCopy(await flushScript(projectId));
+        reportScriptCopy(projectId, await flushScript(projectId));
       } catch (err) {
         if (isActive()) setSaveStatus('failed');
-        if (!scriptSaveFailedRef.current) {
+        if (!scriptSaveFailedRef.current.has(projectId)) {
           showToast(
             `剧本没有保存成功，改动暂时只在界面上：${err instanceof Error ? err.message : String(err)}`,
             'error'
           );
         }
-        scriptSaveFailedRef.current = true;
+        scriptSaveFailedRef.current.add(projectId);
         return false;
       }
-      scriptSaveFailedRef.current = false;
+      scriptSaveFailedRef.current.delete(projectId);
       // A newer edit reports for itself
       if (hasUnsavedScript(projectId) || !isActive()) return true;
       setSaveStatus('saved');
@@ -949,8 +952,8 @@ export function App() {
     }
     if (activeTaskId && script.text.trim()) {
       await copyScriptToTask(activeProjectId, activeTaskId, script.sourceStep, script.text).then(
-        () => reportScriptCopy(null),
-        reportScriptCopy
+        () => reportScriptCopy(activeProjectId, null),
+        (err) => reportScriptCopy(activeProjectId, err)
       );
     }
     await refreshRecentProjects();
@@ -1100,14 +1103,12 @@ export function App() {
     if (id) {
       if (scriptText.trim()) {
         await copyScriptToTask(activeProjectId, id, sourceStep ?? 5, scriptText).then(
-          () => reportScriptCopy(null),
-          reportScriptCopy
+          () => reportScriptCopy(activeProjectId, null),
+          (err) => reportScriptCopy(activeProjectId, err)
         );
       }
-      if (activeProjectIdRef.current === activeProjectId) {
-        setActiveTaskId(id);
-        setActiveProject((prev) => (prev ? { ...prev, linkedScriptTaskId: id } : prev));
-      }
+      // activeProject is only ever set to a fresh read: the drawer would show the old steps of a changed copy
+      if (activeProjectIdRef.current === activeProjectId) setActiveTaskId(id);
       // Shots generated while the project had no task could not be saved until now
       if (shots.length > 0) await persistShots(id, (taskId) => saveAllShots(taskId, shots));
     }
