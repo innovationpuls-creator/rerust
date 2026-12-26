@@ -219,24 +219,28 @@ function parseStageOutput(stage, rawText) {
 }
 
 /**
- * A rework can come back with only the scenes it changed. Unless its numbers run 1..n, put the scenes it
- * lacks back from the previous version. A shorter script that is numbered 1..n is an intended cut.
+ * A rework can come back with only the scenes it changed, or with none. Put those into the previous version
+ * instead of losing the others. A shorter script that is numbered 1..n is an intended cut.
  */
-function restoreMissingScenes(script, previous) {
+export function restoreMissingScenes(script, previous) {
   if (!Array.isArray(script?.scenes) || !Array.isArray(previous?.scenes)) {
     return script;
   }
-  // Missing numbers parse to NaN: such scenes cannot be matched
+  // Missing numbers parse to NaN, which indexOf never matches
   const numberOf = (scene) => parseInt(scene?.sceneNumber, 10);
   const numbers = script.scenes.map(numberOf);
-  if (numbers.includes(NaN) || numbers.every((n, idx) => n === idx + 1)) {
-    return script;
-  }
-  const missing = previous.scenes.filter((s) => !numbers.includes(numberOf(s)));
+  const previousNumbers = previous.scenes.map(numberOf);
+  const isPart =
+    numbers.length < previousNumbers.length &&
+    new Set(numbers).size === numbers.length &&
+    numbers.every((n) => previousNumbers.indexOf(n) >= 0) &&
+    (numbers.length === 0 || numbers.some((n, idx) => n !== idx + 1));
+  if (!isPart) return script;
   return {
     ...script,
-    scenes: [...missing, ...script.scenes].sort(
-      (a, b) => numberOf(a) - numberOf(b),
+    scenes: previous.scenes.map(
+      (scene, idx) =>
+        script.scenes[numbers.indexOf(previousNumbers[idx])] ?? scene,
     ),
   };
 }

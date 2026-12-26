@@ -1103,9 +1103,9 @@ test("POST /api/agent/approve/:runId rejects with feedback to rerun stage then a
                     title: `修订版 v${scriptAttempts}`,
                     logline: "l",
                     synopsis: "s",
-                    // The rework cuts the last scene
-                    scenes: (scriptAttempts === 1 ? [1, 2, 3] : [1, 2]).map(
-                      (sceneNumber) => ({ sceneNumber }),
+                    // The rework returns only the scene it changed
+                    scenes: (scriptAttempts === 1 ? [1, 2] : [2]).map(
+                      (sceneNumber) => ({ sceneNumber, draft: scriptAttempts }),
                     ),
                   }),
                 },
@@ -1202,8 +1202,8 @@ test("POST /api/agent/approve/:runId rejects with feedback to rerun stage then a
     assert.equal(last.type, "run_done");
     assert.equal(last.artifacts.script.title, "修订版 v2");
     assert.deepEqual(last.artifacts.script.scenes, [
-      { sceneNumber: 1 },
-      { sceneNumber: 2 },
+      { sceneNumber: 1, draft: 1 },
+      { sceneNumber: 2, draft: 2 },
     ]);
     assert.equal(last.totalUsage.totalTokens, 20);
   } finally {
@@ -1728,6 +1728,44 @@ test("POST /api/auth/apikey auto-activates provider and model when unset, matchi
       isoChild.kill("SIGTERM");
     });
     fs.rmSync(isoDir, { recursive: true, force: true });
+  }
+});
+
+test("restoreMissingScenes completes a partial rework and leaves every other one alone", async () => {
+  const { restoreMissingScenes } = await import("../agent-pipeline.mjs");
+  const draft = (name, numbers) => ({
+    scenes: numbers.map((sceneNumber) => ({ sceneNumber, name })),
+  });
+
+  for (const [before, after, expected] of [
+    [[1, 2], [2], ["old", "new"]],
+    [[1, 2, 3], ["3", 1], ["new", "old", "new"]],
+    [[1, 2], [], ["old", "old"]],
+  ]) {
+    const { scenes } = restoreMissingScenes(draft("new", after), draft("old", before));
+    assert.deepEqual(
+      scenes.map((s) => s.name),
+      expected,
+      `[${after}] after [${before}]`,
+    );
+  }
+
+  for (const [before, after] of [
+    [[1, 2, 3], [1, 2]],
+    [[1, 2, 3], [1, 2, 2]],
+    [[1, 2, 3], [2, 2]],
+    [[1, 2], [2, 1]],
+    [[1, 2, 3], [0, 1]],
+    [[1, 2, 3], [101, 102]],
+    [["一", "二"], [2]],
+    [["一", "二"], ["二"]],
+  ]) {
+    const script = draft("new", after);
+    assert.equal(
+      restoreMissingScenes(script, draft("old", before)),
+      script,
+      `[${after}] after [${before}]`,
+    );
   }
 });
 
