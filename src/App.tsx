@@ -410,7 +410,7 @@ export function App() {
     }
     return 'slate';
   });
-  const [appVersion, setAppVersion] = useState<string>('3.4.0');
+  const [appVersion, setAppVersion] = useState<string>('3.5.0');
 
   // Active project & linked data
   const [recentProjects, setRecentProjects] = useState<ScreenplayProjectSummary[]>(() =>
@@ -1095,10 +1095,10 @@ export function App() {
         refreshPiState(),
         screenplayListRecentProjects(20).catch(() => []),
         getRecentScriptTasks().catch(() => []),
-        getVersion().catch(() => '3.4.0'),
+        getVersion().catch(() => '3.5.0'),
       ]);
 
-      setAppVersion(ver || '3.4.0');
+      setAppVersion(ver || '3.5.0');
       setRecentProjects(spList);
 
       if (spList.length > 0) {

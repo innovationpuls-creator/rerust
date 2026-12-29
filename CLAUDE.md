@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Engineering guide for **CineForge（创剧）v3.4.0** — a Tauri 2 desktop studio for going from screenplay to visual storyboard, generated media, and professional exports.
+Engineering guide for **CineForge（创剧）v3.5.0** — a Tauri 2 desktop studio for going from screenplay to visual storyboard, generated media, and professional exports.
 
 > User-facing overview: [README.md](./README.md)
 
@@ -71,7 +71,7 @@ If Tauri's bundler skips DMG creation or needs a manual image, package the built
 ```bash
 hdiutil create -volname "CineForge" \
   -srcfolder src-tauri/target/release/bundle/macos/CineForge.app \
-  -ov -format UDZO CineForge-3.4.0.dmg
+  -ov -format UDZO CineForge-3.5.0.dmg
 ```
 
 ## Key Engineering Invariants
@@ -81,7 +81,7 @@ hdiutil create -volname "CineForge" \
 3. **Never hold `Mutex<Connection>` across `.await`**: Scope SQLite locks tightly inside synchronous blocks (e.g., `with_db`) and drop the guard before any async IPC, HTTP, or sidecar call.
 4. **Dual-theme CSS token discipline**: Follow **Stitch Option 3 — Quiet Daylight Editorial Studio** tokens defined in `src/index.css`. Use semantic CSS variables (`--color-paper`, `--color-paper-muted`, `--color-surface`, `--color-border`, `--color-ink`, `--color-ink-muted`, `--color-accent`, status tokens) so both warm paper light and dark editing room themes stay legible. Avoid hardcoding light-only hex colors in views or primitives.
 5. **Tauri JS/Rust minor version alignment**: Keep `@tauri-apps/api`, `@tauri-apps/cli`, and `@tauri-apps/plugin-*` minor versions in `package.json` aligned with the corresponding `tauri` and `tauri-plugin-*` crates in `src-tauri/Cargo.toml`.
-6. **Release version parity**: Keep the version string (`3.4.0`) synchronized across `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
+6. **Release version parity**: Keep the version string (`3.5.0`) synchronized across `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json`.
 7. **Human gates**: The agent pipeline must keep its explicit approval step after each stage.
 8. **Script writes go through `script-store.ts`**: Stage and flush edits there; never call `screenplayUpdateStepStructured` or `updateScriptBody` for an edit from a component. The project file is the source of truth, the SQLite task holds a copy.
 9. **Shots go through `storyboard-store.ts` into SQLite**: localStorage only holds shots of earlier versions until they are migrated, the backups of those shots, and the theme.

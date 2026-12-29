@@ -1,4 +1,4 @@
-# CineForge 创剧 v3.4.0
+# CineForge 创剧 v3.5.0
 
 从剧本到成片的桌面级 AI 创作工作室。基于 **Tauri 2 + SQLite (WAL) + 受控 Node ESM Pi AI SDK Sidecar + React 19** 构建，采用 **Stitch Option 3 — Quiet Daylight Editorial Studio** 双主题设计（暖纸日间模式 / 暗房剪辑室夜间模式）。
 

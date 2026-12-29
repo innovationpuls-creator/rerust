@@ -184,7 +184,7 @@ export function buildArchiveFromAgentArtifacts(params: {
   const seedanceUnits = toSeedanceUnits(artifacts);
 
   return {
-    version: '3.4.0',
+    version: '3.5.0',
     exportedAt: new Date().toISOString(),
     project: {
       name: title,
